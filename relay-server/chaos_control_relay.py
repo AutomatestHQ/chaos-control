@@ -7942,7 +7942,12 @@ async def _handle_ws(
                     await _send_ws_frame_locked(state, writer, 0x1, json.dumps(res).encode("utf-8"))
             elif mtype in ("stream.start", "stream.stop", "stream.frame", "stream.input", "stream.status") and authed:
                 res = await _handle_ws_stream_message(
-                    state, writer, ws_slot, msg, authed_device_id=ws_device_id
+                    state,
+                    writer,
+                    ws_slot,
+                    msg,
+                    authed_device_id=ws_device_id,
+                    ws_nickname=ws_nickname,
                 )
                 if res is not None:
                     await _send_ws_frame_locked(state, writer, 0x1, json.dumps(res).encode("utf-8"))
@@ -8729,12 +8734,26 @@ _STREAM_CERT_RESP_ALLOWLIST: tuple[str, ...] = (
 )
 
 
+def _resolve_mobile_authoritative_nickname(
+    state: RelayState,
+    sender_writer: asyncio.StreamWriter,
+    ws_nickname: str = "",
+) -> str:
+    """Return server-authoritative mobile nickname for an authenticated mobile WS writer."""
+    is_registered_mobile_ws = sender_writer is state.phone_writer or any(
+        w is sender_writer for w in state.mobile_writers.values()
+    )
+    if is_registered_mobile_ws:
+        return str(state._nickname_for_mobile_writer(sender_writer, fallback=ws_nickname) or "").strip()
+    return ""
+
+
 def _resolve_mobile_subslot_for_writer(
     state: RelayState,
     sender_writer: asyncio.StreamWriter,
     ws_nickname: str = "",
 ) -> str:
-    cur_mnick = state._nickname_for_mobile_writer(sender_writer, fallback=ws_nickname)
+    cur_mnick = _resolve_mobile_authoritative_nickname(state, sender_writer, ws_nickname)
     if cur_mnick:
         msess = state.mobile_sessions.get(cur_mnick)
         if isinstance(msess, dict):
@@ -8846,8 +8865,9 @@ async def _handle_ws_stream_cert_message(
         fwd = {k: msg[k] for k in _STREAM_CERT_REQ_ALLOWLIST if k in msg}
         fwd["type"] = "stream.cert_request"
         fwd["src_device_id"] = resolved_src
-        if ws_nickname:
-            fwd["src_nickname"] = ws_nickname
+        auth_nick = _resolve_mobile_authoritative_nickname(state, sender_writer, ws_nickname)
+        if auth_nick:
+            fwd["src_nickname"] = auth_nick
         subslot_id = _resolve_mobile_subslot_for_writer(state, sender_writer, ws_nickname)
         if subslot_id:
             fwd["src_subslot_device_id"] = subslot_id
@@ -8891,6 +8911,7 @@ async def _handle_ws_stream_message(
     msg: dict[str, Any],
     *,
     authed_device_id: str = "",
+    ws_nickname: str = "",
     preverified_env_v3: dict[str, Any] | None = None,
     preverified_peer_cert: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -9021,12 +9042,18 @@ async def _handle_ws_stream_message(
         target_w = state.resolve_writer_for_device(host_id)
         if target_w is not None and target_w is not sender_writer:
             fwd = dict(msg)
+            fwd.pop("src_nickname", None)
+            fwd.pop("src_subslot_device_id", None)
+            fwd.pop("subslot_device_id", None)
             fwd["src_device_id"] = viewer_id
             fwd["viewer_device_id"] = viewer_id
             fwd["dst_device_id"] = host_id
             fwd["generation_epoch"] = sess["generation_epoch"]
             if sender_slot == "mobile":
-                subslot_id = _resolve_mobile_subslot_for_writer(state, sender_writer)
+                auth_nick = _resolve_mobile_authoritative_nickname(state, sender_writer, ws_nickname)
+                if auth_nick:
+                    fwd["src_nickname"] = auth_nick
+                subslot_id = _resolve_mobile_subslot_for_writer(state, sender_writer, ws_nickname)
                 if subslot_id:
                     fwd["src_subslot_device_id"] = subslot_id
             await _safe_send_ws_json(state, target_w, fwd)
@@ -9053,7 +9080,11 @@ async def _handle_ws_stream_message(
         await state.save_devices_state_async()
         target_w = state.resolve_writer_for_device(host_id)
         if (was_viewer or is_takeover) and target_w is not None and target_w is not sender_writer:
-            await _safe_send_ws_json(state, target_w, {**msg, "src_device_id": viewer_id, "viewer_device_id": viewer_id, "dst_device_id": host_id})
+            fwd_stop = {**msg, "src_device_id": viewer_id, "viewer_device_id": viewer_id, "dst_device_id": host_id}
+            fwd_stop.pop("src_nickname", None)
+            fwd_stop.pop("src_subslot_device_id", None)
+            fwd_stop.pop("subslot_device_id", None)
+            await _safe_send_ws_json(state, target_w, fwd_stop)
         return {"type": "stream.status", "ok": True, **dict(sess)}
 
     if mtype == "stream.input":
@@ -9096,11 +9127,11 @@ async def _handle_ws_stream_message(
         target_w = state.resolve_writer_for_device(host_id)
         routed = False
         if target_w is not None and target_w is not sender_writer:
-            routed = await _safe_send_ws_json(
-                state,
-                target_w,
-                {**msg, "src_device_id": sender_id, "sender_device_id": sender_id, "dst_device_id": host_id, "host_device_id": host_id},
-            )
+            fwd_in = {**msg, "src_device_id": sender_id, "sender_device_id": sender_id, "dst_device_id": host_id, "host_device_id": host_id}
+            fwd_in.pop("src_nickname", None)
+            fwd_in.pop("src_subslot_device_id", None)
+            fwd_in.pop("subslot_device_id", None)
+            routed = await _safe_send_ws_json(state, target_w, fwd_in)
         return {
             "type": "stream.status",
             "ok": True,
