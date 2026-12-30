@@ -1,5 +1,8 @@
-# DEPRECATED (pre-ADR-003): legacy Cloudflare Worker relay is disabled (HTTP 410).
-# Deploy relay-server/chaos_control_relay.py (v1.3.0+, ADR-003 MAX_APPROVALS=1) instead.
+# DEPRECATED (pre-ADR-003): legacy Cloudflare Worker relay is disabled by default (HTTP 410).
+# Deploy relay-server/chaos_control_relay.py (v1.3.0+, ADR-003 MAX_APPROVALS=1) for primary hosting,
+# or opt into blind-E2EE edge parity mode by setting CHAOS_EDGE_RELAY_ENABLED = "1" with
+# commit-derived CalVer CHAOS_RELAY_VERSION / CHAOS_RELAY_COMMIT_SHA and Wrangler secrets
+# (CHAOS_RELAY_SECRET, CHAOS_OWNER_PUB_SPKI_B64, CHAOS_EXPECTED_OWNER_HASH).
 
 name = "chaos-control"
 main = "src/index.mjs"

@@ -957,7 +957,10 @@ def render_html() -> str:
       </div>
     </header>
 
-    <div id="auth-banner" class="toast-banner hidden" role="alert"></div>
+    <div id="auth-banner" class="toast-banner hidden" role="alert">
+      <span id="auth-banner-text" class="toast-banner-text"></span>
+      <button id="auth-banner-close" type="button" class="btn btn-secondary btn-close-overlay" aria-label="Close notification">✕</button>
+    </div>
 
     <main class="workspace" role="main">
       <aside class="fleet-rail card-surface" aria-label="Connected fleet devices">
@@ -988,6 +991,17 @@ def render_html() -> str:
             <input id="pair-code" name="pairing_code" type="text" placeholder="Optional code">
             <button type="submit" class="btn btn-primary">Pair Device</button>
           </form>
+        </details>
+        <details id="advanced-disclosure" class="disclosure-panel">
+          <summary id="advanced-summary">Advanced ▸</summary>
+          <div class="sealed-fields" aria-label="Sealed read-only configuration">
+            <label for="adv-relay-sealed">Relay Endpoint (Sealed)</label>
+            <input id="adv-relay-sealed" type="text" value="Sealed in local vault" readonly>
+            <label for="adv-spki-sealed">Device SPKI Pin (Masked)</label>
+            <input id="adv-spki-sealed" type="text" value="sha256:sealed" readonly>
+            <label for="adv-approval-law">Approval Law (Read-Only)</label>
+            <input id="adv-approval-law" type="text" value="MAX_APPROVALS = 1 (zero mid-run popups)" readonly>
+          </div>
         </details>
       </aside>
 
@@ -1022,7 +1036,10 @@ def render_html() -> str:
         <section class="doctor-card card-surface" aria-label="Connection Doctor">
           <div class="section-head">
             <h2>Connection Doctor</h2>
-            <button id="refresh-doctor-btn" type="button" class="btn btn-secondary btn-sm">Run Check</button>
+            <div class="section-actions">
+              <button id="open-diagnostics-sheet-btn" type="button" class="btn btn-secondary btn-sm">Details</button>
+              <button id="refresh-doctor-btn" type="button" class="btn btn-secondary btn-sm">Run Check</button>
+            </div>
           </div>
           <div id="doctor-grid" class="doctor-grid tabular">
             <div class="metric-tile"><span class="metric-label">RSS Memory</span><span id="doc-rss" class="metric-value">-- MiB</span></div>
@@ -1036,6 +1053,18 @@ def render_html() -> str:
         </section>
       </section>
     </main>
+  </div>
+
+  <div id="diagnostics-modal" class="modal-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="diagnostics-modal-title">
+    <div class="modal-sheet card-surface">
+      <div class="modal-header">
+        <h2 id="diagnostics-modal-title">Companion Diagnostics</h2>
+        <button id="diagnostics-modal-close" type="button" class="btn btn-secondary btn-close-overlay" aria-label="Close diagnostics dialog">✕</button>
+      </div>
+      <div id="diagnostics-modal-body" class="modal-body tabular">
+        <p class="empty-note">Sealed local companion diagnostics (Caliber v2.1, MAX_APPROVALS = 1).</p>
+      </div>
+    </div>
   </div>
   <script src="/app.js" defer></script>
 </body>
@@ -1064,11 +1093,15 @@ def render_css() -> str:
     disclosure_spec = caliber_kit.build_desktop_component_spec("CaliberDisclosurePanel", "default", theme="dark")
     metric_spec = caliber_kit.build_desktop_component_spec("CaliberMetricTile", "default", theme="dark")
     toast_spec = caliber_kit.build_desktop_component_spec("CaliberToastBanner", "default", theme="dark")
+    caliber_kit.assert_sc1411_border_contrast("dark")
+    caliber_kit.assert_sc1411_border_contrast("light")
     surface_errs = caliber_kit.validate_desktop_surface(
         caliber_kit.build_tray_surface_spec("dark", os_theme="dark")
     )
     if surface_errs:
         raise RuntimeError("Caliber desktop surface invalid: " + "; ".join(surface_errs))
+    close_min = caliber_kit.CLOSE_BUTTON_MIN_TOUCH_PX
+    dot_px = caliber_kit.STATUS_DOT_SIZE_PX
     return f"""/* Caliber Design System v{caliber_kit.CALIBER_VERSION} stylesheet generated from caliber_desktop_kit.py */
 :root,
 [data-theme="dark"] {{
@@ -1088,6 +1121,7 @@ def render_css() -> str:
   --pill-warn-fg: {dark["pill_warn_fg"]};
   --pill-err-bg: {dark["pill_err_bg"]};
   --pill-err-fg: {dark["pill_err_fg"]};
+  --scrim-bg: rgba(15, 23, 42, 0.60);
   --motion-pulse: {pulse_ms}ms;
   --motion-morph: {morph_ms}ms;
   --motion-swap: {swap_ms}ms;
@@ -1115,6 +1149,7 @@ def render_css() -> str:
   --pill-warn-fg: {light["pill_warn_fg"]};
   --pill-err-bg: {light["pill_err_bg"]};
   --pill-err-fg: {light["pill_err_fg"]};
+  --scrim-bg: rgba(15, 23, 42, 0.40);
 }}
 
 *,
@@ -1135,10 +1170,6 @@ body {{
   font-weight: var(--body-weight);
   line-height: 1.4;
   text-align: {text_align};
-}}
-
-.hidden {{
-  display: none;
 }}
 
 .tabular {{
@@ -1322,15 +1353,26 @@ body {{
 .calm-pill {{
   display: inline-flex;
   align-items: center;
+  gap: 6px;
   padding: 4px {pill_spec.padding_px + 2}px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 600;
   border: {pill_spec.border_width_px}px solid var(--border);
   background-color: var(--pill-ok-bg);
   color: var(--pill-ok-fg);
   opacity: {pill_spec.opacity};
   transition-duration: var(--motion-zero);
+}}
+
+.calm-pill::before {{
+  content: "";
+  display: inline-block;
+  width: {dot_px}px;
+  height: {dot_px}px;
+  border-radius: 50%;
+  background-color: currentColor;
+  flex-shrink: 0;
 }}
 
 .calm-pill.warn {{
@@ -1535,13 +1577,105 @@ canvas:focus-visible {{
 }}
 
 .toast-banner {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   background-color: var(--pill-err-bg);
   color: var(--pill-err-fg);
   border: {toast_spec.border_width_px}px solid var(--primary-cta);
   border-radius: {toast_spec.outer_radius_px}px;
   padding: {toast_spec.padding_px}px 14px;
-  font-size: 13px;
+  font-size: 12.5px;
   transition: opacity var(--motion-scrim) ease, background-color var(--motion-reveal) ease;
+}}
+
+.toast-banner-text {{
+  flex: 1;
+  min-width: 0;
+}}
+
+.btn-close-overlay {{
+  min-width: {close_min}px;
+  min-height: {close_min}px;
+  width: {close_min}px;
+  height: {close_min}px;
+  padding: 0;
+  flex-shrink: 0;
+  font-size: 14px;
+  line-height: 1;
+}}
+
+.section-actions {{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}}
+
+.sealed-fields {{
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}}
+
+.sealed-fields label {{
+  font-size: 11px;
+  color: var(--text-secondary);
+}}
+
+.sealed-fields input {{
+  min-height: {fitts}px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background-color: var(--bg-l0);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}}
+
+.modal-scrim {{
+  position: fixed;
+  inset: 0;
+  background-color: var(--scrim-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 100;
+  transition: opacity var(--motion-scrim) ease;
+}}
+
+.modal-sheet {{
+  width: min(520px, 100%);
+  max-height: 80svh;
+  overflow-y: auto;
+  background-color: var(--bg-l1);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}}
+
+.modal-header {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}}
+
+.modal-header h2 {{
+  margin: 0;
+  font-size: 14px;
+}}
+
+.modal-body {{
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }}
 
 .empty-note {{
@@ -1564,7 +1698,8 @@ canvas:focus-visible {{
   .disclosure-panel summary,
   .pair-form input,
   .pair-form select,
-  .rename-row input {{
+  .rename-row input,
+  .sealed-fields input {{
     min-height: 48px;
   }}
 }}
@@ -1621,6 +1756,10 @@ canvas:focus-visible {{
     scroll-behavior: auto !important;
   }}
 }}
+
+.hidden {{
+  display: none !important;
+}}
 """
 
 
@@ -1635,7 +1774,9 @@ def render_js() -> str:
     displayIndex: 0,
     frameCount: 0,
     lastFps: 0,
-    pointerDown: false
+    pointerDown: false,
+    lastDoctor: null,
+    lastModalTrigger: null
   };
 
   function el(id) {
@@ -1644,14 +1785,66 @@ def render_js() -> str:
 
   function showBanner(msg) {
     var b = el("auth-banner");
+    var txt = el("auth-banner-text");
     if (!b) return;
     if (!msg) {
-      b.textContent = "";
+      if (txt) txt.textContent = "";
       b.classList.add("hidden");
       return;
     }
-    b.textContent = String(msg);
+    if (txt) {
+      txt.textContent = String(msg);
+    } else {
+      b.textContent = String(msg);
+    }
     b.classList.remove("hidden");
+  }
+
+  function renderDiagnosticsModalBody() {
+    var body = el("diagnostics-modal-body");
+    if (!body) return;
+    body.textContent = "";
+    var d = state.lastDoctor || {};
+    var rows = [
+      ["Caliber Spec", "v" + String(d.caliber_version || "2.1") + " (" + String(d.caliber_data_geometry || "caliber-v1") + ")"],
+      ["Approval Law", "MAX_APPROVALS = 1 (zero mid-run popups)"],
+      ["Relay Version", String(d.relay_version || "standalone")],
+      ["Transport", String(d.transport_banner || d.transport_mode || "standalone")],
+      ["Crypto Backend", String(d.crypto_backend || "unknown")],
+      ["RSS Memory", String(d.daemon_rss_mib || 0) + " MiB"],
+      ["Session Epoch", String(d.active_session_epoch || 0)]
+    ];
+    rows.forEach(function (pair) {
+      var row = document.createElement("div");
+      row.className = "metric-tile";
+      var lbl = document.createElement("span");
+      lbl.className = "metric-label";
+      lbl.textContent = pair[0];
+      var val = document.createElement("span");
+      val.className = "metric-value";
+      val.textContent = pair[1];
+      row.appendChild(lbl);
+      row.appendChild(val);
+      body.appendChild(row);
+    });
+  }
+
+  function setDiagnosticsModalOpen(open) {
+    var modal = el("diagnostics-modal");
+    if (!modal) return;
+    if (open) {
+      state.lastModalTrigger = document.activeElement;
+      renderDiagnosticsModalBody();
+      modal.classList.remove("hidden");
+      var closeBtn = el("diagnostics-modal-close");
+      if (closeBtn) closeBtn.focus();
+    } else {
+      modal.classList.add("hidden");
+      if (state.lastModalTrigger && typeof state.lastModalTrigger.focus === "function") {
+        state.lastModalTrigger.focus();
+      }
+      state.lastModalTrigger = null;
+    }
   }
 
   function setConnPill(label, cls) {
@@ -1833,6 +2026,7 @@ def render_js() -> str:
     return apiFetch("/api/doctor", "GET").then(function (res) {
       if (!res.ok || !res.data || !res.data.ok) return;
       var d = res.data;
+      state.lastDoctor = d;
       if (el("doc-rss")) el("doc-rss").textContent = String(d.daemon_rss_mib || 0) + " MiB";
       if (el("doc-crypto")) el("doc-crypto").textContent = String(d.crypto_backend || "unknown");
       if (el("doc-x11")) el("doc-x11").textContent = (d.x11 && d.x11.ready) ? "Ready" : "Unavailable";
@@ -2063,6 +2257,61 @@ def render_js() -> str:
     }
     if (el("refresh-doctor-btn")) {
       el("refresh-doctor-btn").addEventListener("click", loadDoctor);
+    }
+    if (el("auth-banner-close")) {
+      el("auth-banner-close").addEventListener("click", function () {
+        showBanner("");
+      });
+    }
+    if (el("open-diagnostics-sheet-btn")) {
+      el("open-diagnostics-sheet-btn").addEventListener("click", function () {
+        setDiagnosticsModalOpen(true);
+      });
+    }
+    if (el("diagnostics-modal-close")) {
+      el("diagnostics-modal-close").addEventListener("click", function () {
+        setDiagnosticsModalOpen(false);
+      });
+    }
+    var diagModal = el("diagnostics-modal");
+    if (diagModal) {
+      diagModal.addEventListener("click", function (ev) {
+        if (ev.target === diagModal) {
+          setDiagnosticsModalOpen(false);
+        }
+      });
+    }
+    document.addEventListener("keydown", function (ev) {
+      var modal = el("diagnostics-modal");
+      if (!modal || modal.classList.contains("hidden")) return;
+      if (ev.key === "Escape") {
+        setDiagnosticsModalOpen(false);
+        return;
+      }
+      if (ev.key === "Tab") {
+        var focusables = modal.querySelectorAll("button, [href], input, select, textarea, [tabindex]:not([tabindex='-1'])");
+        if (focusables.length > 0) {
+          var first = focusables[0];
+          var last = focusables[focusables.length - 1];
+          if (!modal.contains(document.activeElement)) {
+            ev.preventDefault();
+            (ev.shiftKey ? last : first).focus();
+          } else if (ev.shiftKey && document.activeElement === first) {
+            ev.preventDefault();
+            last.focus();
+          } else if (!ev.shiftKey && document.activeElement === last) {
+            ev.preventDefault();
+            first.focus();
+          }
+        }
+      }
+    });
+    var advDetails = el("advanced-disclosure");
+    var advSummary = el("advanced-summary");
+    if (advDetails && advSummary) {
+      advDetails.addEventListener("toggle", function () {
+        advSummary.textContent = advDetails.open ? "Advanced ▾" : "Advanced ▸";
+      });
     }
     if (el("nav-back")) {
       el("nav-back").addEventListener("click", function () {

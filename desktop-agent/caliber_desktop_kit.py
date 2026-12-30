@@ -34,6 +34,10 @@ PRODUCTION_TUNER_ENABLED = False
 RUBBER_BAND_CONSTANT = 0.55
 MIN_ENTER_SCALE = 0.92
 DESKTOP_FITTS_MIN_PX = 36
+CLOSE_BUTTON_MIN_TOUCH_PX = 48
+STATUS_DOT_SIZE_PX = 6
+CHROME_TYPE_SCALE_SP = (14.0, 12.5, 11.0)
+SC_1411_MIN_CONTRAST = 3.0
 MAX_PRIMARY_CTA_PER_SURFACE = 1
 DOHERTY_ACK_BUDGET_MS = 100
 DOHERTY_SETTLE_BUDGET_MS = 380
@@ -197,6 +201,20 @@ def relative_luminance(hex_color: str) -> float:
 def contrast_ratio(fg: str, bg: str) -> float:
     l1, l2 = sorted((relative_luminance(fg), relative_luminance(bg)), reverse=True)
     return (l1 + 0.05) / (l2 + 0.05)
+
+
+def assert_sc1411_border_contrast(theme: str = "dark") -> dict[str, float]:
+    """Verify WCAG 2.2 SC 1.4.11 (>= 3.0:1) non-text border contrast across L0/L1/L2 surfaces."""
+    toks = DARK_TOKENS if theme == "dark" else LIGHT_TOKENS
+    ratios: dict[str, float] = {}
+    for key in ("bg_l0_page", "bg_l1_card", "bg_l2_elevated"):
+        ratio = contrast_ratio(toks["border"], toks[key])
+        if ratio < SC_1411_MIN_CONTRAST:
+            raise ValueError(
+                f"WCAG 2.2 SC 1.4.11 border contrast fail ({theme} {toks['border']} on {key}={toks[key]}): {ratio:.2f}:1"
+            )
+        ratios[key] = round(ratio, 3)
+    return ratios
 
 
 def rubber_band_boundary(displacement: float, dimension: float) -> float:

@@ -2,8 +2,10 @@ package org.automatest.chaoscontrol;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.view.ContextThemeWrapper;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Insets;
@@ -466,12 +468,80 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     }
 
     private void showTextInputDialog() {
-        final EditText input = new EditText(this);
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        final ThemePalette p = currentPalette();
+        final CaliberComponentKit.Tokens tokens = CaliberComponentKit.tokens(p.dark);
+        final int themeRes = p.dark
+                ? android.R.style.Theme_DeviceDefault_Dialog_Alert
+                : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert;
+        final Context dialogCtx = new ContextThemeWrapper(this, themeRes);
+        final int fittsMinPx = dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP);
+
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        final LinearLayout header = new LinearLayout(dialogCtx);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(20), dp(14), dp(12), dp(8));
+
+        final TextView titleTv = new TextView(dialogCtx);
+        titleTv.setText("Send Text");
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextColor(tokens.textPrimary);
+        titleTv.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(titleTv);
+
+        final Button closeBtn = new Button(dialogCtx);
+        closeBtn.setText("✕");
+        closeBtn.setAllCaps(false);
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        closeBtn.setIncludeFontPadding(false);
+        closeBtn.setTextColor(p.btnSecondaryFg);
+        closeBtn.setContentDescription("Close dialog");
+        closeBtn.setGravity(Gravity.CENTER);
+        closeBtn.setPadding(0, 0, 0, 0);
+        closeBtn.setMinWidth(fittsMinPx);
+        closeBtn.setMinimumWidth(fittsMinPx);
+        closeBtn.setMinHeight(fittsMinPx);
+        closeBtn.setMinimumHeight(fittsMinPx);
+        closeBtn.setLayoutParams(new LinearLayout.LayoutParams(fittsMinPx, fittsMinPx));
+        GradientDrawable closeBg = new GradientDrawable();
+        closeBg.setColor(p.btnSecondaryBg);
+        closeBg.setStroke(Math.max(1, dp(1)), p.border);
+        closeBg.setCornerRadius(dp(10));
+        closeBtn.setBackground(closeBg);
+        closeBtn.setOnClickListener(v -> {
+            if (dialogRef[0] != null && dialogRef[0].isShowing()) {
+                dialogRef[0].dismiss();
+            }
+        });
+        header.addView(closeBtn);
+
+        final LinearLayout content = new LinearLayout(dialogCtx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(8), dp(20), dp(8));
+
+        final EditText input = new EditText(dialogCtx);
         input.setHint("Text to send to remote host");
         input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        new AlertDialog.Builder(this)
-                .setTitle("Send Text")
-                .setView(input)
+        input.setTextColor(tokens.textPrimary);
+        input.setHintTextColor(tokens.textSecondary);
+        input.setMinimumHeight(fittsMinPx);
+        GradientDrawable inputBg = new GradientDrawable();
+        inputBg.setColor(p.bgInput);
+        inputBg.setStroke(Math.max(1, dp(1)), p.border);
+        inputBg.setCornerRadius(dp(10));
+        input.setBackground(inputBg);
+        input.setPadding(dp(12), dp(10), dp(12), dp(10));
+        content.addView(input);
+
+        AlertDialog dialog = new AlertDialog.Builder(dialogCtx, themeRes)
+                .setCustomTitle(header)
+                .setView(content)
                 .setPositiveButton("Send", (d, w) -> {
                     String txt = input.getText() == null ? "" : input.getText().toString();
                     if (!txt.isEmpty()) {
@@ -490,7 +560,16 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     }
                 })
                 .setNegativeButton("Cancel", null)
-                .show();
+                .create();
+        dialogRef[0] = dialog;
+        if (dialog.getWindow() != null) {
+            GradientDrawable winBg = new GradientDrawable();
+            winBg.setColor(tokens.bgL1Card);
+            winBg.setStroke(Math.max(1, dp(1)), p.border);
+            winBg.setCornerRadius(dp(16));
+            dialog.getWindow().setBackgroundDrawable(winBg);
+        }
+        dialog.show();
     }
 
     private RectF computeRenderedImageRect() {

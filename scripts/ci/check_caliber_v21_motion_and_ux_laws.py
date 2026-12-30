@@ -598,12 +598,18 @@ def check_repo(repo_root: Path, *, run_javac: bool = True) -> list[str]:
             "caliber_kit.build_desktop_component_spec(",
             "caliber_kit.validate_desktop_surface(",
             "caliber_kit.resolve_motion_duration_ms(",
+            "caliber_kit.assert_sc1411_border_contrast(",
             "100svh",
             "prefers-reduced-motion: reduce",
             "FONT_VARIANT_NUMERIC",
+            "Advanced ▸",
+            "btn-close-overlay",
         ):
             if req not in du_txt:
                 errs.append(f"{desk_ui_rel}: missing required Caliber v2.1 marker {req!r}")
+        for forbidden_term in ("Open Chaos Terminal", "Open ChaosTerminal", "chaosterm://"):
+            if forbidden_term in du_txt:
+                errs.append(f"{desk_ui_rel}: forbidden ChaosTerminal launcher marker {forbidden_term!r}")
 
     if run_javac and motion_rel in texts and kit_rel in texts and tp_rel in texts:
         _check_java_compile(repo_root, errs)

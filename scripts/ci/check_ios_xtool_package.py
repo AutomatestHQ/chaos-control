@@ -164,9 +164,11 @@ def audit_ios_xtool_package(repo_root: Path) -> list[str]:
     app_swift = ios_dir / "Sources" / "ChaosControlApp" / "ChaosControlApp.swift"
     tokens_swift = ios_dir / "Sources" / "ChaosControlCore" / "CaliberDesignTokens.swift"
     contracts_swift = ios_dir / "Sources" / "ChaosControlCore" / "ChaosControlContracts.swift"
+    ext_contracts_swift = ios_dir / "Sources" / "ChaosControlCore" / "ChaosAppleExtensionContracts.swift"
     tests_swift = ios_dir / "Tests" / "ChaosControlCoreTests" / "ChaosControlCoreTests.swift"
+    ext_tests_swift = ios_dir / "Tests" / "ChaosControlCoreTests" / "ChaosAppleExtensionContractsTests.swift"
 
-    for req_file in (app_swift, tokens_swift, contracts_swift, tests_swift):
+    for req_file in (app_swift, tokens_swift, contracts_swift, ext_contracts_swift, tests_swift, ext_tests_swift):
         if not req_file.is_file():
             errors.append(f"Missing required Swift file: {req_file.relative_to(repo_root)}")
 
@@ -174,6 +176,24 @@ def audit_ios_xtool_package(repo_root: Path) -> list[str]:
         app_txt = app_swift.read_text(encoding="utf-8")
         if "@main" not in app_txt or "struct ChaosControlApp: App" not in app_txt:
             errors.append("ChaosControlApp.swift must declare `@main ... struct ChaosControlApp: App`")
+        if "Open Chaos Terminal" in app_txt or "openURL" in app_txt:
+            errors.append("ChaosControlApp.swift must NOT include ChaosTerminal launcher button (#381 boundary)")
+        for ui_tok in ('Text("✕")', "Advanced ▸", "iosFittsMinPt", "accessibilityReduceMotion"):
+            if ui_tok not in app_txt:
+                errors.append(f"ChaosControlApp.swift missing Caliber v2.1 UI parity token: {ui_tok}")
+
+    if ext_contracts_swift.is_file():
+        ext_txt = ext_contracts_swift.read_text(encoding="utf-8")
+        for ext_tok in (
+            "ChaosBroadcastUploadExt",
+            "ChaosLiveActivityExt",
+            "hardJetsamBytes",
+            "safeWorkingCeilingBytes",
+            "maxPayloadBytes",
+            "USER_TAKEOVER_EPOCH_REVOKED",
+        ):
+            if ext_tok not in ext_txt:
+                errors.append(f"ChaosAppleExtensionContracts.swift missing required contract token: {ext_tok}")
 
     if tokens_swift.is_file():
         tok_txt = tokens_swift.read_text(encoding="utf-8")
@@ -203,12 +223,15 @@ def audit_ios_xtool_package(repo_root: Path) -> list[str]:
             if required_law not in c_txt:
                 errors.append(f"ChaosControlContracts.swift missing required invariant: {required_law}")
 
+    rfc1918_re = re.compile(r"\b(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)\b")
     for swift_file in sorted(ios_dir.rglob("*.swift")):
         txt = swift_file.read_text(encoding="utf-8")
         low = txt.lower()
         rel = swift_file.relative_to(repo_root)
         if _FORBIDDEN_HEX_BLUE.lower() in low:
             errors.append(f"Caliber v2.1 violation: forbidden legacy blue hex in {rel}")
+        if swift_file.parent.name != "ChaosControlCoreTests" and rfc1918_re.search(txt):
+            errors.append(f"RFC 1918 placeholder forbidden in {rel}")
         for bad in _FORBIDDEN_PROD_STRINGS:
             if bad in low:
                 errors.append(f"Caliber v2.1 violation: forbidden prod string {bad!r} in {rel}")

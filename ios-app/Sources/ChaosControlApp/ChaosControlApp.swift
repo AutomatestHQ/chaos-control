@@ -13,7 +13,6 @@ public struct ChaosControlApp: App {
     public var body: some Scene {
         WindowGroup {
             ChaosControlRootView()
-                .preferredColorScheme(.dark)
         }
     }
 }
@@ -21,7 +20,7 @@ public struct ChaosControlApp: App {
 @MainActor
 public struct ChaosControlRootView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var relayURLInput: String = ""
     @State private var spkiPinInput: String = ""
@@ -30,8 +29,27 @@ public struct ChaosControlRootView: View {
     @State private var roster: [ChaosDeviceRosterEntry] = []
     @State private var pendingLease: ChaosCampaignLeaseSummary?
     @State private var approvalMessage: String = "Single upfront approval law active (MAX_APPROVALS = 1, zero mid-run popups)."
+    @State private var advancedExpanded: Bool = false
+    @State private var showDiagnosticsSheet: Bool = false
 
-    private let tokens = CaliberTokens.dark
+    private var isDark: Bool {
+        colorScheme != .light
+    }
+
+    private var tokens: CaliberTokens {
+        CaliberTokens.resolve(dark: isDark)
+    }
+
+    private var transportDotHex: UInt32 {
+        if transportBanner.hasPrefix("Connected") {
+            return tokens.pillOkFgHex
+        }
+        if transportBanner.hasPrefix("Offline") || transportBanner.hasPrefix("Error") {
+            return tokens.pillErrFgHex
+        }
+        return tokens.pillWarnFgHex
+    }
+
     @State private var failover = ChaosMultiTransportFailover()
 
     public init() {}
@@ -42,6 +60,7 @@ public struct ChaosControlRootView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     headerCard
                     pairingCard
+                    advancedSealedCard
                     rosterCard
                     approvalGateCard
                 }
@@ -52,6 +71,9 @@ public struct ChaosControlRootView: View {
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
+        }
+        .sheet(isPresented: $showDiagnosticsSheet) {
+            diagnosticsSheetView
         }
         .dynamicTypeSize(.xSmall ... .accessibility3)
     }
@@ -64,16 +86,21 @@ public struct ChaosControlRootView: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
                 Spacer()
-                Text(transportBanner)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(Color(caliberHex: tokens.pillOkFgHex))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Color(caliberHex: tokens.bgL2ElevatedHex))
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(Color(caliberHex: tokens.borderHex), lineWidth: 1)
-                    )
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color(caliberHex: transportDotHex))
+                        .frame(width: 6, height: 6)
+                    Text(transportBanner)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(caliberHex: tokens.bgL2ElevatedHex))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule().strokeBorder(Color(caliberHex: tokens.borderHex), lineWidth: 1)
+                )
             }
             Text("Tier-1 Zero-Trust E2EE Companion · Caliber v\(CaliberControlMeta.caliberVersion)")
                 .font(.footnote)
@@ -87,7 +114,7 @@ public struct ChaosControlRootView: View {
 
     private var pairingCard: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let actionSpec = CaliberControlKit.spec(id: .actionButton, state: .normal, dark: true)
+        let actionSpec = CaliberControlKit.spec(id: .actionButton, state: .normal, dark: isDark)
         return VStack(alignment: .leading, spacing: 12) {
             Text("Relay & E2EE Pairing")
                 .font(.headline.weight(.semibold))
@@ -158,6 +185,63 @@ public struct ChaosControlRootView: View {
         .overlay(shape.strokeBorder(Color(caliberHex: tokens.borderHex), lineWidth: 1))
     }
 
+    private var advancedSealedCard: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        return VStack(alignment: .leading, spacing: 10) {
+            Button(action: {
+                let dur = CaliberMotionLaw.opticalIconSwap.durationSeconds(reduceMotion: reduceMotion)
+                if let anim = CaliberMotionPhysics.animation(for: .opticalIconSwap, duration: dur) {
+                    withAnimation(anim) {
+                        advancedExpanded.toggle()
+                    }
+                } else {
+                    advancedExpanded.toggle()
+                }
+            }) {
+                HStack {
+                    Text(advancedExpanded ? "Advanced ▾" : "Advanced ▸")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
+                    Spacer()
+                    Text("Sealed Read-Only")
+                        .font(.caption)
+                        .foregroundStyle(Color(caliberHex: tokens.textSecondaryHex))
+                }
+                .frame(minHeight: CaliberControlMeta.iosFittsMinPt)
+            }
+            .buttonStyle(.plain)
+
+            if advancedExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    sealedFieldRow(label: "Relay Endpoint", value: relayURLInput.isEmpty ? "Unconfigured" : "Sealed (wss://)")
+                    sealedFieldRow(label: "SPKI Pin", value: spkiPinInput.isEmpty ? "Optional" : "sha256:sealed")
+                    sealedFieldRow(label: "Approval Law", value: "MAX_APPROVALS = \(ChaosSingleApprovalLaw.maxApprovals)")
+                    sealedFieldRow(label: "Caliber Spec", value: "v\(CaliberControlMeta.caliberVersion)")
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(caliberHex: tokens.bgL1CardHex))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Color(caliberHex: tokens.borderHex), lineWidth: 1))
+    }
+
+    private func sealedFieldRow(label: String, value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(Color(caliberHex: tokens.textSecondaryHex))
+            Spacer()
+            Text(value)
+                .font(.caption.monospaced())
+                .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 10)
+        .background(Color(caliberHex: tokens.bgL2ElevatedHex))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
     private var rosterCard: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         return VStack(alignment: .leading, spacing: 12) {
@@ -166,14 +250,12 @@ public struct ChaosControlRootView: View {
                     .font(.headline.weight(.semibold))
                     .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
                 Spacer()
-                Button("Open Chaos Terminal") {
-                    if let url = URL(string: ChaosLocalHostTerminalContract.preferredURI) {
-                        openURL(url)
-                    }
+                Button("Diagnostics") {
+                    showDiagnosticsSheet = true
                 }
                 .font(.footnote.weight(.medium))
                 .frame(minHeight: CaliberControlMeta.iosFittsMinPt)
-                .foregroundStyle(Color(caliberHex: tokens.pillOkFgHex))
+                .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
             }
             if roster.isEmpty {
                 Text("No enrolled peers yet. Pair via QR or enter your self-hosted relay endpoint above.")
@@ -211,7 +293,7 @@ public struct ChaosControlRootView: View {
 
     private var approvalGateCard: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        let actionSpec = CaliberControlKit.spec(id: .actionButton, state: .normal, dark: true)
+        let actionSpec = CaliberControlKit.spec(id: .actionButton, state: .normal, dark: isDark)
         return VStack(alignment: .leading, spacing: 12) {
             Text("Single-Upfront Approval Gate")
                 .font(.headline.weight(.semibold))
@@ -241,6 +323,41 @@ public struct ChaosControlRootView: View {
         .background(Color(caliberHex: tokens.bgL1CardHex))
         .clipShape(shape)
         .overlay(shape.strokeBorder(Color(caliberHex: tokens.borderHex), lineWidth: 1))
+    }
+
+    private var diagnosticsSheetView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text("Companion Diagnostics")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
+                    Spacer()
+                    Button(action: { showDiagnosticsSheet = false }) {
+                        Text("✕")
+                            .font(.body.weight(.semibold))
+                            .frame(
+                                minWidth: CaliberControlMeta.iosFittsMinPt,
+                                minHeight: CaliberControlMeta.iosFittsMinPt
+                            )
+                            .foregroundStyle(Color(caliberHex: tokens.textPrimaryHex))
+                            .background(Color(caliberHex: tokens.bgL2ElevatedHex))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color(caliberHex: tokens.borderHex), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close")
+                }
+                sealedFieldRow(label: "Transport Status", value: transportBanner)
+                sealedFieldRow(label: "Caliber Version", value: CaliberControlMeta.caliberVersion)
+                sealedFieldRow(label: "Mid-Run Approvals", value: "\(ChaosSingleApprovalLaw.midRunApprovalsAllowed)")
+            }
+            .padding(16)
+        }
+        .background(Color(caliberHex: tokens.bgL0PageHex).ignoresSafeArea())
     }
 
     private func applyManualRelayCandidate() {
