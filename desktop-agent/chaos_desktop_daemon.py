@@ -21,6 +21,7 @@ import asyncio
 import base64
 import collections
 import concurrent.futures
+import errno
 import gc
 import hashlib
 import hmac
@@ -75,6 +76,9 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _NAMED_DEVICE_NICK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
 _STREAM_CERT_REQ_MAX_SKEW_MS = 120_000
 _STREAM_CERT_DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000
+_STREAM_VIEWER_SPKI_BINDINGS_FILE = "stream_viewer_spki_bindings.json"
+_MAX_STREAM_VIEWER_SPKI_BINDINGS = 64
+_MAX_STREAM_VIEWER_SPKI_BINDINGS_BYTES = 65_536
 
 
 def _read_private_secret_file(path: Path, *, limit: int) -> bytes | None:
@@ -118,25 +122,28 @@ def _normalize_mobile_viewer_aliases(raw_ident: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(x for x in out if x))
 
 
-def _load_named_mobile_e2ee_keys(
+def _load_named_mobile_e2ee_catalog(
     secrets_dir: Path,
     registry: DeviceRegistry,
     *,
     owner_hash: str,
     primary_key: bytes,
-) -> tuple[dict[str, bytes], set[str]]:
+) -> tuple[dict[str, bytes], set[str], dict[str, str], dict[str, bytes]]:
     """Load isolated 32-byte E2EE keys for active non-revoked named mobile devices.
 
-    Returns (active_keys_by_ident, all_named_mobile_idents). Any identifier in
-    all_named_mobile_idents must NEVER fall back to primary_key if its isolated vault
-    is missing, tampered, or revoked.
+    Returns (active_keys_by_ident, all_named_mobile_idents, ident_to_nick, nick_to_key).
+    Any identifier in all_named_mobile_idents must NEVER fall back to primary_key if its
+    isolated vault is missing, tampered, or revoked.
     """
     active_keys: dict[str, bytes] = {}
     all_named_idents: set[str] = set()
+    ident_to_nick: dict[str, str] = {}
+    nick_to_key: dict[str, bytes] = {}
+    ambiguous_idents: set[str] = set()
     raw_data = getattr(registry, "_data", None)
     named = raw_data.get("named_devices") if isinstance(raw_data, dict) else None
     if not isinstance(named, dict) or not named:
-        return active_keys, all_named_idents
+        return active_keys, all_named_idents, ident_to_nick, nick_to_key
 
     revoked_spkis = {str(x).strip().lower() for x in getattr(registry, "revoked_spkis", ()) if str(x).strip()}
     expected_oh = str(owner_hash or "").strip().lower()
@@ -210,10 +217,130 @@ def _load_named_mobile_e2ee_keys(
         if any(hmac.compare_digest(dev_key, prev) for prev in seen_keys):
             continue
         seen_keys.append(dev_key)
+        nick_to_key[nick] = dev_key
         for ident in idents:
-            active_keys[ident] = dev_key
+            if ident in active_keys and not hmac.compare_digest(active_keys[ident], dev_key):
+                ambiguous_idents.add(ident)
+                active_keys.pop(ident, None)
+                ident_to_nick.pop(ident, None)
+            elif ident not in ambiguous_idents:
+                active_keys[ident] = dev_key
+                ident_to_nick[ident] = nick
 
+    return active_keys, all_named_idents, ident_to_nick, nick_to_key
+
+
+def _load_named_mobile_e2ee_keys(
+    secrets_dir: Path,
+    registry: DeviceRegistry,
+    *,
+    owner_hash: str,
+    primary_key: bytes,
+) -> tuple[dict[str, bytes], set[str]]:
+    """Load isolated 32-byte E2EE keys for active non-revoked named mobile devices."""
+    active_keys, all_named_idents, _ident_to_nick, _nick_to_key = _load_named_mobile_e2ee_catalog(
+        secrets_dir,
+        registry,
+        owner_hash=owner_hash,
+        primary_key=primary_key,
+    )
     return active_keys, all_named_idents
+
+
+def _load_stream_viewer_spki_bindings(secrets_dir: Path) -> tuple[dict[str, dict[str, Any]], bool]:
+    """Read stream_viewer_spki_bindings.json with 0600 + O_NOFOLLOW checks.
+
+    Returns (bindings, ok). Missing file returns ({}, True). Symlinks, unsafe permissions,
+    non-regular files, oversized files, or malformed records fail closed with ({}, False).
+    """
+    path = secrets_dir / _STREAM_VIEWER_SPKI_BINDINGS_FILE
+    if is_link_or_junction(path):
+        return {}, False
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return {}, True
+    except OSError:
+        return {}, False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {}, False
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                return {}, False
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                return {}, False
+        raw = _read_fd_bounded(fd, _MAX_STREAM_VIEWER_SPKI_BINDINGS_BYTES)
+        if raw is None:
+            return {}, False
+    except OSError:
+        return {}, False
+    finally:
+        os.close(fd)
+
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}, False
+    if not isinstance(doc, dict):
+        return {}, False
+
+    validated: dict[str, dict[str, Any]] = {}
+    for spki, rec in doc.items():
+        if not isinstance(spki, str) or not _HEX64_RE.fullmatch(spki):
+            return {}, False
+        if not isinstance(rec, dict):
+            return {}, False
+        is_primary = rec.get("is_primary")
+        raw_nick = rec.get("nickname")
+        bound_at_ms = rec.get("bound_at_ms")
+        if not isinstance(is_primary, bool):
+            return {}, False
+        if not isinstance(raw_nick, str):
+            return {}, False
+        clean_nick = raw_nick.strip().lower()
+        if is_primary:
+            if clean_nick:
+                return {}, False
+        else:
+            if not _NAMED_DEVICE_NICK_RE.fullmatch(clean_nick):
+                return {}, False
+        if isinstance(bound_at_ms, bool) or not isinstance(bound_at_ms, int) or bound_at_ms < 0:
+            return {}, False
+        validated[spki] = {
+            "nickname": clean_nick,
+            "is_primary": is_primary,
+            "bound_at_ms": bound_at_ms,
+        }
+    return validated, True
+
+
+def _save_stream_viewer_spki_bindings(
+    secrets_dir: Path,
+    bindings: dict[str, dict[str, Any]],
+    *,
+    prefer_spki: str = "",
+) -> dict[str, dict[str, Any]]:
+    """Prune to 64 most-recent entries and atomically write stream_viewer_spki_bindings.json (0600 O_NOFOLLOW)."""
+    path = secrets_dir / _STREAM_VIEWER_SPKI_BINDINGS_FILE
+    if is_link_or_junction(path):
+        raise OSError(errno.ELOOP, f"Refusing symlink/junction: {path.name}")
+    ordered = sorted(
+        bindings.items(),
+        key=lambda item: (int(item[1].get("bound_at_ms", 0)), item[0] == prefer_spki, item[0]),
+        reverse=True,
+    )
+    pruned = {spki: dict(rec) for spki, rec in ordered[:_MAX_STREAM_VIEWER_SPKI_BINDINGS]}
+    payload = json.dumps(pruned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    atomic_write_regular_file(path, payload, mode=0o600)
+    return pruned
 
 
 def _resolve_min_stream_cert_epoch(registry: DeviceRegistry) -> tuple[int | None, str]:
@@ -1422,7 +1549,7 @@ class DesktopRelayWsClient:
                     "error_code": "STREAM_CERT_INVALID",
                     "error": epoch_err,
                 }
-            named_keys, all_named_idents = _load_named_mobile_e2ee_keys(
+            named_keys, all_named_idents, ident_to_nick, _nick_to_key = _load_named_mobile_e2ee_catalog(
                 self.daemon.secrets_dir,
                 self.daemon.registry,
                 owner_hash=owner_hash,
@@ -1571,29 +1698,38 @@ class DesktopRelayWsClient:
         src_did_low = str(msg.get("src_device_id") or "").strip().lower()
         is_secondary_mobile_prefix = src_did_low.startswith("mobile:")
 
-        def _resolve_single_named_key(tokens: list[str]) -> tuple[bool, bytes | None]:
+        def _resolve_single_named_device(tokens: list[str]) -> tuple[bool, bytes | None, str]:
             matched_any = False
-            chosen: bytes | None = None
+            chosen_key: bytes | None = None
+            chosen_nick = ""
             for tok in tokens:
                 if tok in all_named_idents:
                     matched_any = True
                     nk = named_keys.get(tok)
-                    if nk is not None:
-                        if chosen is None:
-                            chosen = nk
-                        elif not hmac.compare_digest(chosen, nk):
-                            return True, None
-            return matched_any, chosen
+                    nn = ident_to_nick.get(tok, "")
+                    if nk is not None and nn:
+                        if chosen_key is None:
+                            chosen_key = nk
+                            chosen_nick = nn
+                        elif not hmac.compare_digest(chosen_key, nk) or chosen_nick != nn:
+                            return True, None, ""
+                    else:
+                        return True, None, ""
+            return matched_any, chosen_key, chosen_nick
 
-        relay_matched_named, relay_named_key = _resolve_single_named_key(relay_bound_idents)
-        nick_matched_named, nick_named_key = _resolve_single_named_key(nick_idents)
+        relay_matched_named, relay_named_key, relay_named_nick = _resolve_single_named_device(relay_bound_idents)
+        nick_matched_named, nick_named_key, nick_named_nick = _resolve_single_named_device(nick_idents)
 
         selected_key: bytes | None = None
+        matched_named_nick = ""
+        is_primary = False
         if relay_matched_named or nick_matched_named or is_secondary_mobile_prefix:
             if relay_matched_named and nick_matched_named:
                 if (
                     relay_named_key is None
                     or nick_named_key is None
+                    or not relay_named_nick
+                    or relay_named_nick != nick_named_nick
                     or not hmac.compare_digest(relay_named_key, nick_named_key)
                 ):
                     return {
@@ -1603,11 +1739,14 @@ class DesktopRelayWsClient:
                         "error": "Caller identity conflicts with requested named mobile device",
                     }
                 selected_key = relay_named_key
+                matched_named_nick = relay_named_nick
             elif relay_matched_named:
                 selected_key = relay_named_key
+                matched_named_nick = relay_named_nick
             elif nick_matched_named:
                 selected_key = nick_named_key
-            if selected_key is None:
+                matched_named_nick = nick_named_nick
+            if selected_key is None or not matched_named_nick:
                 return {
                     "ok": False,
                     "request_id": req_id,
@@ -1616,6 +1755,7 @@ class DesktopRelayWsClient:
                 }
         else:
             selected_key = primary_key
+            is_primary = True
 
         mac_msg = (
             f"CHAOS_STREAM_CERT_REQ|v1|{viewer_nick}|{viewer_spki_sha256}|{nonce}|{ts_ms}"
@@ -1660,6 +1800,36 @@ class DesktopRelayWsClient:
                 "error_code": str(getattr(exc, "code", "STREAM_CERT_ISSUE_FAILED")),
                 "error": scrub_sensitive_telemetry(str(exc)),
             }
+
+        with self.daemon._state_lock:
+            disk_bindings, disk_ok = _load_stream_viewer_spki_bindings(self.daemon.secrets_dir)
+            if not disk_ok:
+                return {
+                    "ok": False,
+                    "request_id": req_id,
+                    "error_code": "STREAM_BINDING_STORE_UNSAFE",
+                    "error": "stream_viewer_spki_bindings.json failed security validation",
+                }
+            disk_bindings[viewer_spki_sha256] = {
+                "nickname": matched_named_nick,
+                "is_primary": is_primary,
+                "bound_at_ms": now_ms,
+            }
+            try:
+                pruned = _save_stream_viewer_spki_bindings(
+                    self.daemon.secrets_dir,
+                    disk_bindings,
+                    prefer_spki=viewer_spki_sha256,
+                )
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "request_id": req_id,
+                    "error_code": "STREAM_BINDING_STORE_UNSAFE",
+                    "error": scrub_sensitive_telemetry(str(exc)),
+                }
+            self.daemon._stream_viewer_spki_bindings = pruned
+
         return {
             "ok": True,
             "request_id": req_id,
@@ -1672,13 +1842,21 @@ class DesktopRelayWsClient:
             self.daemon.registry.reload()
             owner_hash = str(self.daemon.vault["owner_hash"])
             primary_key = bytes(self.daemon.vault["e2ee_master_key"])
+            revoked_spkis = {
+                str(x).strip().lower() for x in getattr(self.daemon.registry, "revoked_spkis", ()) if str(x).strip()
+            }
             viewer_meta = {k: dict(v) for k, v in self.daemon._mirror_viewer_meta.items()}
-            named_keys, all_named_idents = _load_named_mobile_e2ee_keys(
+            named_keys, all_named_idents, ident_to_nick, nick_to_key = _load_named_mobile_e2ee_catalog(
                 self.daemon.secrets_dir,
                 self.daemon.registry,
                 owner_hash=owner_hash,
                 primary_key=primary_key,
             )
+            spki_bindings, bindings_ok = _load_stream_viewer_spki_bindings(self.daemon.secrets_dir)
+            if bindings_ok:
+                self.daemon._stream_viewer_spki_bindings = dict(spki_bindings)
+        if not bindings_ok:
+            return {}
         resolved: dict[str, bytes] = {}
         for viewer in viewers:
             meta = viewer_meta.get(viewer) or {}
@@ -1688,16 +1866,60 @@ class DesktopRelayWsClient:
                 for tok in _normalize_mobile_viewer_aliases(subslot):
                     if tok not in tokens:
                         tokens.append(tok)
-            spki_sha = str(meta.get("spki_sha256") or "").strip().lower()
-            if _HEX64_RE.fullmatch(spki_sha):
-                tokens.append(f"spki:{spki_sha}")
+            src_nick = str(meta.get("src_nickname") or "").strip().lower()
+            if src_nick:
+                for tok in _normalize_mobile_viewer_aliases(src_nick):
+                    if tok not in tokens:
+                        tokens.append(tok)
+            raw_spki_sha = str(meta.get("spki_sha256") or "").strip().lower()
+            spki_sha = raw_spki_sha if _HEX64_RE.fullmatch(raw_spki_sha) else ""
+            if spki_sha:
+                if spki_sha in revoked_spkis:
+                    continue
+                spki_tok = f"spki:{spki_sha}"
+                if spki_tok not in tokens:
+                    tokens.append(spki_tok)
             is_secondary_prefix = str(viewer or "").strip().lower().startswith("mobile:")
-            if any(tok in all_named_idents for tok in tokens) or is_secondary_prefix:
-                for tok in tokens:
+
+            token_hit_any_named = False
+            token_hit_unresolvable_named = False
+            matched_token_nicks: set[str] = set()
+            for tok in tokens:
+                if tok in all_named_idents:
+                    token_hit_any_named = True
+                    nn = ident_to_nick.get(tok, "")
                     nk = named_keys.get(tok)
+                    if nn and nk is not None:
+                        matched_token_nicks.add(nn)
+                    else:
+                        token_hit_unresolvable_named = True
+
+            binding = spki_bindings.get(spki_sha) if spki_sha else None
+            if binding is not None:
+                if binding.get("is_primary") is False:
+                    bound_nick = str(binding.get("nickname") or "").strip().lower()
+                    if not bound_nick or token_hit_unresolvable_named:
+                        continue
+                    if matched_token_nicks and matched_token_nicks != {bound_nick}:
+                        continue
+                    if src_nick and not any(
+                        tok == bound_nick or ident_to_nick.get(tok) == bound_nick
+                        for tok in _normalize_mobile_viewer_aliases(src_nick)
+                    ):
+                        continue
+                    bound_key = nick_to_key.get(bound_nick)
+                    if bound_key is not None:
+                        resolved[viewer] = bound_key
+                else:
+                    if token_hit_any_named or is_secondary_prefix:
+                        continue
+                    resolved[viewer] = primary_key
+            elif token_hit_any_named or is_secondary_prefix:
+                if not token_hit_unresolvable_named and len(matched_token_nicks) == 1:
+                    only_nick = next(iter(matched_token_nicks))
+                    nk = nick_to_key.get(only_nick)
                     if nk is not None:
                         resolved[viewer] = nk
-                        break
             else:
                 resolved[viewer] = primary_key
         return resolved
@@ -2789,6 +3011,7 @@ class StandaloneDesktopDaemon:
         self._mirror_fps: int = 0
         self._mirror_viewers: set[str] = set()
         self._mirror_viewer_meta: dict[str, dict[str, str]] = {}
+        self._stream_viewer_spki_bindings: dict[str, dict[str, Any]] = {}
         self._mirror_active_writer: str | None = None
         self._mirror_active_writer_spki: str | None = None
         self._mirror_pipeline: dict[str, Any] | None = None
@@ -3078,9 +3301,11 @@ class StandaloneDesktopDaemon:
                 clean_vsubslot = str(
                     step.get("src_subslot_device_id") or step.get("subslot_device_id") or ""
                 ).strip()
+                clean_vnick = str(step.get("src_nickname") or "").strip().lower()
                 self._mirror_viewer_meta[viewer] = {
                     "spki_sha256": clean_vspki,
                     "subslot_device_id": clean_vsubslot,
+                    "src_nickname": clean_vnick,
                 }
                 if req_ctrl:
                     self._mirror_active_writer = viewer

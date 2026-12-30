@@ -904,6 +904,100 @@ class TestRelayEndpointsCalVerAndPeerStreamCert(unittest.IsolatedAsyncioTestCase
         self.assertEqual(fwd_frames[1]["peer_stream_cert"], in_cert)
         self.assertEqual(fwd_frames[1]["stream_pop"], in_pop)
 
+    async def test_ws_mobile_forwarding_stamps_authoritative_src_nickname_and_overwrites_spoof(self) -> None:
+        viewer_w = _FakeWriter()
+        host_w = _FakeWriter()
+        self.state.desktop_writer = host_w  # type: ignore[assignment]
+        self.state.fleet_writers[self.host_id] = host_w  # type: ignore[assignment]
+        self.state.fleet_writer_identities[self.host_id] = {"slot": "desktop", "writer": host_w}
+        self.state.fleet_writers[self.viewer_id] = viewer_w  # type: ignore[assignment]
+        self.state.mobile_writers["op13"] = viewer_w  # type: ignore[assignment]
+        msess = self.state._ensure_mobile_session("op13", primary=False)
+        msess["subslot_device_id"] = "sub-op13"
+
+        # 1. stream.cert_request: server-authoritative src_nickname from state._nickname_for_mobile_writer
+        #    overwrites any client-supplied spoofed src_nickname and even stale ws_nickname!
+        cert_req_res = await relay._handle_ws_stream_cert_message(
+            self.state,
+            viewer_w,  # type: ignore[arg-type]
+            "mobile",
+            {
+                "type": "stream.cert_request",
+                "request_id": "req-spoof-1",
+                "viewer_nickname": "OnePlus CPH2649",
+                "viewer_device_spki_b64": "AAAA",
+                "nonce": "0123456789abcdef0123456789abcdef",
+                "ts_ms": self.state.now_ms(),
+                "pop_sig_b64": "BBBB",
+                "auth_mac_hex": "a" * 64,
+                "host_device_id": self.host_id,
+                "src_nickname": "phone-primary",
+                "src_subslot_device_id": "spoofed-subslot",
+            },
+            authed_device_id=self.viewer_id,
+            ws_nickname="stale-nick",
+        )
+        self.assertIsNone(cert_req_res)
+        frames = host_w.decoded_json_frames()
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0]["type"], "stream.cert_request")
+        self.assertEqual(frames[0]["src_nickname"], "op13")
+        self.assertEqual(frames[0]["src_subslot_device_id"], "sub-op13")
+
+        # 2. stream.start: overwrites spoofed src_nickname & subslot_device_id with authoritative writer values
+        cert, pop = self._cert_and_pop("stream.start", cert_epoch=2, nonce="ws-spoof-start-0001")
+        start_res = await relay._handle_ws_stream_message(
+            self.state,
+            viewer_w,  # type: ignore[arg-type]
+            "mobile",
+            {
+                "type": "stream.start",
+                "host_device_id": self.host_id,
+                "request_control": True,
+                "src_nickname": "phone-primary",
+                "src_subslot_device_id": "spoofed-subslot",
+                "subslot_device_id": "spoofed-subslot-2",
+                "peer_stream_cert": cert,
+                "stream_pop": pop,
+            },
+            authed_device_id=self.viewer_id,
+            ws_nickname="stale-nick",
+        )
+        self.assertTrue(start_res["ok"], start_res)
+        frames = host_w.decoded_json_frames()
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(frames[1]["type"], "stream.start")
+        self.assertEqual(frames[1]["src_nickname"], "op13")
+        self.assertEqual(frames[1]["src_subslot_device_id"], "sub-op13")
+        self.assertNotIn("subslot_device_id", frames[1])
+
+        # 3. Non-WS caller (e.g. HTTP /stream/start writer not registered in mobile_writers/phone_writer):
+        #    strips spoofed src_nickname / subslot and does NOT leak primary mobile nickname.
+        http_w = _FakeWriter()
+        cert2, pop2 = self._cert_and_pop("stream.start", cert_epoch=2, nonce="http-strip-start-0002")
+        http_res = await relay._handle_ws_stream_message(
+            self.state,
+            http_w,  # type: ignore[arg-type]
+            "mobile",
+            {
+                "type": "stream.start",
+                "host_device_id": self.host_id,
+                "request_control": False,
+                "src_nickname": "op13",
+                "src_subslot_device_id": "spoofed-subslot",
+                "subslot_device_id": "spoofed-subslot-2",
+                "peer_stream_cert": cert2,
+                "stream_pop": pop2,
+            },
+            authed_device_id=self.viewer_id,
+        )
+        self.assertTrue(http_res["ok"], http_res)
+        frames = host_w.decoded_json_frames()
+        self.assertEqual(len(frames), 3)
+        self.assertNotIn("src_nickname", frames[2])
+        self.assertNotIn("src_subslot_device_id", frames[2])
+        self.assertNotIn("subslot_device_id", frames[2])
+
 
 if __name__ == "__main__":
     unittest.main()
