@@ -197,7 +197,13 @@ final class ChaosConfigStore {
 
                 String existingNickPref = safeTrim(safeGetString(prefs, "device_nickname", "")).toLowerCase(Locale.ROOT);
                 String lastSealedNick = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_DEVICE_NICKNAME, "")).toLowerCase(Locale.ROOT);
-                if (deviceIdentityChanged) {
+                boolean compiledNickSwitched = !defaultNick.isEmpty()
+                        && (!lastSealedNick.isEmpty()
+                            ? !defaultNick.equals(lastSealedNick)
+                            : (!"phone".equals(defaultNick) && !defaultNick.equals(existingNickPref)));
+                boolean blankOwnerReset = ownerExplicitlyChanged && !hasCompiledDefaults;
+
+                if (blankOwnerReset || compiledNickSwitched) {
                     resolvedNick = defaultNick;
                     editor.putString("device_nickname", resolvedNick);
                 } else if (isNonEmpty(defaultNick) && (
@@ -217,15 +223,13 @@ final class ChaosConfigStore {
                         && (isQuickTunnelUrl(existingWsPref)
                             || (!defaultTunnel.isEmpty()
                                 && normalizeUrlForCompare(existingWsPref).equals(normalizeUrlForCompare(defaultTunnel))));
-                if (deviceIdentityChanged) {
+                if (blankOwnerReset || compiledNickSwitched) {
                     resolvedWs = defaultWs;
                     editor.putString("ws_url", resolvedWs);
                 } else if (staleQuickTunnelInWs) {
                     resolvedWs = "";
                     editor.putString("ws_url", "");
-                } else if (!defaultWs.isEmpty()
-                        && (existingWsPref.isEmpty()
-                            || (!lastSealedWs.isEmpty() && existingWsPref.equals(lastSealedWs)))) {
+                } else if (!defaultWs.isEmpty() && existingWsPref.isEmpty()) {
                     resolvedWs = defaultWs;
                     editor.putString("ws_url", resolvedWs);
                 } else if (defaultWs.isEmpty()
@@ -241,7 +245,7 @@ final class ChaosConfigStore {
 
                 String existingTunnelPref = safeTrim(safeGetString(prefs, KEY_TUNNEL_WS_URL, ""));
                 String lastSealedTunnel = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_TUNNEL_WS_URL, ""));
-                if (deviceIdentityChanged) {
+                if (blankOwnerReset || compiledNickSwitched) {
                     resolvedTunnel = defaultTunnel;
                     editor.putString(KEY_TUNNEL_WS_URL, resolvedTunnel);
                 } else if (!defaultTunnel.isEmpty()
@@ -262,7 +266,7 @@ final class ChaosConfigStore {
 
                 String existingLanPref = safeTrim(safeGetString(prefs, KEY_LAN_WS_URL, ""));
                 String lastSealedLan = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_LAN_WS_URL, ""));
-                if (deviceIdentityChanged) {
+                if (blankOwnerReset || compiledNickSwitched) {
                     resolvedLan = defaultLan;
                     editor.putString(KEY_LAN_WS_URL, resolvedLan);
                 } else if (!defaultLan.isEmpty()
@@ -299,7 +303,7 @@ final class ChaosConfigStore {
                     resolvedBeacon = "";
                     editor.putString(KEY_CCB1_BEACON, "");
                 }
-                if (deviceIdentityChanged) {
+                if (deviceIdentityChanged || compiledNickSwitched) {
                     editor.putString(KEY_LKG_KIND, "");
                     editor.putString(KEY_LKG_WS_URL, "");
                     safePutLong(editor, KEY_LKG_SUCCEEDED_AT_MS, 0L);
