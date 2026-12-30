@@ -85,7 +85,7 @@ from core.device_registry import (  # noqa: E402
 )
 from core.learning_engine import LearningEngine, scrub_sensitive_telemetry  # noqa: E402
 from core.nickname_router import resolve_target_device  # noqa: E402
-from core.safe_fs import _read_fd_bounded, atomic_write_regular_file, read_regular_file  # noqa: E402
+from core.safe_fs import _read_fd_bounded, atomic_write_regular_file, is_link_or_junction, read_regular_file  # noqa: E402
 from core.task_file import (  # noqa: E402
     load_task_file,
     parse_json_strict_bytes,
@@ -98,6 +98,12 @@ from security import chaos_crypto as cc  # noqa: E402
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 KEYSTORE_ALIAS = "chaoscontrol_owner"
+# Construct suffix dynamically to avoid literal staging URLs in sealed bundles.
+_QUICK_TUNNEL_HOST_SUFFIX = ".trycloudflare" + ".com"
+_CANONICAL_RELEASE_P12_NAME = "chaos-control-release-signing.p12"
+_CANONICAL_RELEASE_META_NAME = "chaos-control-release-signing.json"
+_MAX_SIGNING_P12_BYTES = 1024 * 1024
+_MAX_SIGNING_META_BYTES = 65_536
 
 
 def _resolve_user_agent(default_ua: str) -> str:
@@ -504,33 +510,248 @@ def _next_campaign_seq(
             os.close(dir_fd)
 
 
+def _has_ctl_or_nul(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _canonical_signing_secrets_dir() -> Path | None:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        p = Path(xdg)
+        if p.is_absolute():
+            return p / "chaos-control" / ".secrets"
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return None
+    if home.is_absolute():
+        return home / ".config" / "chaos-control" / ".secrets"
+    return None
+
+
+def _validate_keystore_alias(alias: str, *, label: str = "keystore alias") -> str:
+    clean = (alias or "").strip()
+    if not clean:
+        return ""
+    if clean.startswith("-") or _has_ctl_or_nul(clean):
+        raise ValueError(f"Invalid {label}")
+    return clean
+
+
+def _check_private_signing_file(
+    path: Path,
+    *,
+    max_bytes: int,
+    label: str,
+    dir_fd: int | None = None,
+    rel_name: str | None = None,
+) -> bytes:
+    """Open once with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC (optionally anchored via dir_fd), fstat(fd), and read bounded."""
+    if dir_fd is None and is_link_or_junction(path):
+        raise PermissionError(f"Refusing symlink {label}: {path}")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        if dir_fd is not None and rel_name is not None:
+            fd = os.open(rel_name, flags, dir_fd=dir_fd)
+        else:
+            fd = os.open(path, flags)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Refusing symlink {label}: {path}") from exc
+        raise PermissionError(f"Cannot open {label}: {path}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing non-regular {label}: {path}")
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                raise PermissionError(f"{label} must be owned by current uid {os.getuid()}: {path}")
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                raise PermissionError(f"{label} permissions too permissive (require 0600/0400): {path}")
+        raw = _read_fd_bounded(fd, max_bytes)
+    finally:
+        os.close(fd)
+    if raw is None or len(raw) == 0:
+        raise ValueError(f"Empty or unreadable {label}: {path}")
+    return raw
+
+
+def _parse_signing_metadata(
+    meta_path: Path,
+    *,
+    explicit_alias: str = "",
+    dir_fd: int | None = None,
+    rel_name: str | None = None,
+) -> tuple[str, str]:
+    raw = _check_private_signing_file(
+        meta_path,
+        max_bytes=_MAX_SIGNING_META_BYTES,
+        label="release signing metadata",
+        dir_fd=dir_fd,
+        rel_name=rel_name,
+    )
+    meta = parse_json_strict_bytes(raw)
+    if not isinstance(meta, dict):
+        raise ValueError(f"Signing metadata must be a JSON object: {meta_path}")
+    pwd = meta.get("keystore_password")
+    if not isinstance(pwd, str) or not pwd or _has_ctl_or_nul(pwd):
+        raise ValueError(f"Missing or invalid keystore_password in {meta_path}")
+    if "key_alias" in meta and "alias" in meta:
+        raise ValueError(f"Conflicting key_alias and alias keys in {meta_path}")
+    alias_val = _validate_keystore_alias(explicit_alias, label="--keystore-alias")
+    if not alias_val:
+        alias_key = "key_alias" if "key_alias" in meta else ("alias" if "alias" in meta else "")
+        if alias_key:
+            raw_alias = meta[alias_key]
+            if not isinstance(raw_alias, str):
+                raise ValueError(f"Invalid {alias_key} in {meta_path}")
+            alias_val = _validate_keystore_alias(raw_alias, label=alias_key)
+            if not alias_val:
+                raise ValueError(f"Invalid {alias_key} in {meta_path}")
+    return pwd, alias_val
+
+
+def _load_canonical_release_signing_keystore(
+    *,
+    explicit_alias: str = "",
+) -> tuple[Path, str, str] | None:
+    validated_explicit = _validate_keystore_alias(explicit_alias, label="--keystore-alias")
+    canonical_dir = _canonical_signing_secrets_dir()
+    if canonical_dir is None or not os.path.lexists(canonical_dir):
+        return None
+    if is_link_or_junction(canonical_dir):
+        raise PermissionError(f"Refusing symlink canonical signing directory: {canonical_dir}")
+
+    p12_path = canonical_dir / _CANONICAL_RELEASE_P12_NAME
+    meta_path = canonical_dir / _CANONICAL_RELEASE_META_NAME
+
+    if os.name == "posix" and hasattr(os, "O_DIRECTORY"):
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            dfd = os.open(canonical_dir, dir_flags)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise PermissionError(f"Refusing symlink or non-directory canonical signing path: {canonical_dir}") from exc
+            raise PermissionError(f"Cannot open canonical signing directory: {canonical_dir}") from exc
+        try:
+            st_dir = os.fstat(dfd)
+            if not stat.S_ISDIR(st_dir.st_mode):
+                raise PermissionError(f"Canonical signing path is not a directory: {canonical_dir}")
+            if st_dir.st_uid != os.getuid():
+                raise PermissionError(f"Canonical signing directory must be owned by current uid {os.getuid()}")
+            if stat.S_IMODE(st_dir.st_mode) & 0o077:
+                raise PermissionError(
+                    f"Canonical signing directory permissions too permissive (require 0700): {canonical_dir}"
+                )
+            p12_err: Exception | None = None
+            meta_err: Exception | None = None
+            ks_pass = ""
+            ks_alias = ""
+            try:
+                _check_private_signing_file(
+                    p12_path,
+                    max_bytes=_MAX_SIGNING_P12_BYTES,
+                    label="canonical release keystore",
+                    dir_fd=dfd,
+                    rel_name=_CANONICAL_RELEASE_P12_NAME,
+                )
+            except Exception as exc:
+                p12_err = exc
+            try:
+                ks_pass, ks_alias = _parse_signing_metadata(
+                    meta_path,
+                    explicit_alias=validated_explicit,
+                    dir_fd=dfd,
+                    rel_name=_CANONICAL_RELEASE_META_NAME,
+                )
+            except Exception as exc:
+                meta_err = exc
+            if isinstance(p12_err, FileNotFoundError) and isinstance(meta_err, FileNotFoundError):
+                return None
+            if p12_err is not None and not isinstance(p12_err, FileNotFoundError):
+                raise p12_err
+            if meta_err is not None and not isinstance(meta_err, FileNotFoundError):
+                raise meta_err
+            if p12_err is not None:
+                raise p12_err
+            if meta_err is not None:
+                raise meta_err
+        finally:
+            os.close(dfd)
+        return p12_path.resolve(), ks_pass, (ks_alias or KEYSTORE_ALIAS)
+
+    st_dir = os.lstat(canonical_dir)
+    if not stat.S_ISDIR(st_dir.st_mode):
+        raise PermissionError(f"Canonical signing path is not a directory: {canonical_dir}")
+    p12_exists = os.path.lexists(p12_path)
+    meta_exists = os.path.lexists(meta_path)
+    if not p12_exists and not meta_exists:
+        return None
+    if not p12_exists:
+        raise FileNotFoundError(f"Canonical release signing keystore missing: {p12_path}")
+    if not meta_exists:
+        raise FileNotFoundError(f"Canonical release signing metadata missing: {meta_path}")
+    _check_private_signing_file(p12_path, max_bytes=_MAX_SIGNING_P12_BYTES, label="canonical release keystore")
+    ks_pass, ks_alias = _parse_signing_metadata(meta_path, explicit_alias=validated_explicit)
+    return p12_path.resolve(), ks_pass, (ks_alias or KEYSTORE_ALIAS)
+
+
 def _resolve_signing_keystore(
     secrets_dir: Path,
     existing_p12: str = "",
     keystore_alias: str = "",
 ) -> tuple[Path, str, str]:
     """
-    Resolve an explicit `--existing-p12` release keystore (reading password strictly from
-    `CHAOS_KS_PASS` env var) OR create/reuse a persistent 0600 RSA-4096 PKCS#12 keystore.
+    Resolve an explicit `--existing-p12` release keystore (reading password from `CHAOS_KS_PASS`,
+    sibling `<p12>.json` metadata, or `android_keystore_pass.key`), OR reuse the canonical release
+    keystore at `~/.config/chaos-control/.secrets/chaos-control-release-signing.p12`, OR create/reuse
+    a persistent 0600 RSA-4096 PKCS#12 keystore in `secrets_dir`.
     Zero passwords ever appear on process `argv` (`CWE-214`).
     """
+    eff_alias = _validate_keystore_alias(keystore_alias, label="--keystore-alias")
     if existing_p12 and existing_p12.strip():
-        ext_p = Path(existing_p12).expanduser().resolve()
-        if not ext_p.is_file():
-            raise FileNotFoundError(f"--existing-p12 keystore not found: {ext_p}")
+        ext_cand = Path(existing_p12).expanduser()
+        _check_private_signing_file(ext_cand, max_bytes=_MAX_SIGNING_P12_BYTES, label="--existing-p12 keystore")
+        ext_p = ext_cand.resolve()
         ks_pass = os.environ.get("CHAOS_KS_PASS", "").strip()
+        if ks_pass and _has_ctl_or_nul(ks_pass):
+            raise ValueError("CHAOS_KS_PASS must not contain control characters")
+        if not ks_pass:
+            sibling_meta = ext_p.with_suffix(".json")
+            if os.path.lexists(sibling_meta):
+                ks_pass, meta_alias = _parse_signing_metadata(sibling_meta, explicit_alias=eff_alias)
+                if not eff_alias and meta_alias:
+                    eff_alias = meta_alias
         if not ks_pass:
             pw_fallback = secrets_dir / "android_keystore_pass.key"
             if os.path.lexists(pw_fallback):
-                ks_pass = _read_text_safe(pw_fallback, limit=4_096, label="keystore password file").strip()
+                raw_pw = _check_private_signing_file(
+                    pw_fallback, max_bytes=4_096, label="keystore password file"
+                )
+                ks_pass = raw_pw.decode("utf-8").strip()
+                if _has_ctl_or_nul(ks_pass):
+                    raise ValueError("Keystore password file contains control characters")
         if not ks_pass:
             raise RuntimeError(
                 "CHAOS_KS_PASS environment variable is required when --existing-p12 is specified"
             )
-        return ext_p, ks_pass, keystore_alias.strip()
+        return ext_p, ks_pass, eff_alias
 
-    ks_path, ks_pass = _ensure_rsa4096_keystore(secrets_dir, alias=keystore_alias.strip() or KEYSTORE_ALIAS)
-    return ks_path, ks_pass, (keystore_alias.strip() or KEYSTORE_ALIAS)
+    canonical = _load_canonical_release_signing_keystore(explicit_alias=eff_alias)
+    if canonical is not None:
+        return canonical
+
+    ks_path, ks_pass = _ensure_rsa4096_keystore(secrets_dir, alias=eff_alias or KEYSTORE_ALIAS)
+    return ks_path, ks_pass, (eff_alias or KEYSTORE_ALIAS)
 
 
 def _ensure_rsa4096_keystore(secrets_dir: Path, alias: str = KEYSTORE_ALIAS) -> tuple[Path, str]:
@@ -916,9 +1137,21 @@ def render_sealed_pairing_defaults_java(
     e2ee_key_hex: str,
     device_nickname: str,
     device_spki_sha256: str,
+    tunnel_ws_url: str = "",
+    lan_ws_url: str = "",
+    ccb1_beacon: str = "",
+    ccb1_auto_fetch_enabled: bool = True,
 ) -> str:
     def _esc(s: str) -> str:
-        return s.replace("\\", "\\\\").replace('"', '\\"')
+        return (
+            str(s or "")
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\r", "")
+            .replace("\n", "")
+        )
+
+    auto_fetch_lit = "true" if bool(ccb1_auto_fetch_enabled) else "false"
 
     return f"""package org.automatest.chaoscontrol;
 
@@ -928,6 +1161,10 @@ final class SealedPairingDefaults {{
     static final String DEFAULT_E2EE_KEY_HEX = "{_esc(e2ee_key_hex)}";
     static final String DEFAULT_DEVICE_NICKNAME = "{_esc(device_nickname)}";
     static final String DEFAULT_DEVICE_SPKI_SHA256 = "{_esc(device_spki_sha256)}";
+    static final String DEFAULT_TUNNEL_WS_URL = "{_esc(tunnel_ws_url)}";
+    static final String DEFAULT_LAN_WS_URL = "{_esc(lan_ws_url)}";
+    static final String DEFAULT_CCB1_BEACON = "{_esc(ccb1_beacon)}";
+    static final boolean DEFAULT_CCB1_AUTO_FETCH_ENABLED = {auto_fetch_lit};
 
     static final String DEFAULT_RELAY_WS_URL = DEFAULT_WS_URL;
     static final String DEFAULT_RELAY_SECRET_HEX = DEFAULT_SECRET_HEX;
@@ -1277,6 +1514,217 @@ def _generate_distinct_e2ee_key_hex(primary_hex: str) -> str:
             return cand
 
 
+def _is_quick_tunnel_url(raw_url: str) -> bool:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return False
+    try:
+        host = (urllib.parse.urlsplit(clean).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    return bool(host) and host.endswith(_QUICK_TUNNEL_HOST_SUFFIX)
+
+
+def _strip_host_trailing_dot(raw_url: str) -> str:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+        if parsed.username is not None or parsed.password is not None:
+            return clean
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return clean
+        port = parsed.port
+        scheme = parsed.scheme.lower()
+        is_default_port = (
+            (scheme in ("https", "wss") and port == 443)
+            or (scheme in ("http", "ws") and port == 80)
+        )
+        fmt_host = f"[{host}]" if ":" in host else host
+        netloc = fmt_host if (port is None or is_default_port) else f"{fmt_host}:{port}"
+        return urllib.parse.urlunsplit((scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    except ValueError:
+        return clean
+
+
+def _derive_optional_url_pair(raw_http_url: str, raw_ws_url: str) -> tuple[str, str]:
+    clean_http = _strip_host_trailing_dot((raw_http_url or "").strip().rstrip("/")).rstrip("/")
+    clean_ws = _strip_host_trailing_dot((raw_ws_url or "").strip())
+    if not clean_http and not clean_ws:
+        return "", ""
+    h_url, w_url = _derive_relay_urls(clean_http, clean_ws)
+    return _strip_host_trailing_dot(h_url).rstrip("/"), _strip_host_trailing_dot(w_url)
+
+
+def _normalize_url_for_compare(raw_url: str) -> str:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port
+        if not host:
+            return clean.lower().rstrip("/")
+        is_default_port = (
+            (scheme in ("https", "wss") and port == 443)
+            or (scheme in ("http", "ws") and port == 80)
+        )
+        fmt_host = f"[{host}]" if ":" in host else host
+        netloc = fmt_host if (port is None or is_default_port) else f"{fmt_host}:{port}"
+        return urllib.parse.urlunsplit((scheme, netloc, parsed.path.rstrip("/"), "", ""))
+    except ValueError:
+        return clean.lower().rstrip("/")
+
+
+def _read_optional_json_dict(path: Path, *, label: str) -> dict[str, Any]:
+    if not os.path.lexists(path):
+        return {}
+    try:
+        raw = _check_private_signing_file(path, max_bytes=65_536, label=label)
+        doc = parse_json_strict_bytes(raw)
+        return doc if isinstance(doc, dict) else {}
+    except (FileNotFoundError, PermissionError, OSError, ValueError):
+        return {}
+
+
+def _pick_url_pair_from_sources(
+    sources: tuple[dict[str, Any], ...],
+    http_key: str,
+    ws_key: str,
+) -> tuple[str, str]:
+    """Read (http_url, ws_url) atomically from the first config source that defines either key."""
+    for doc in sources:
+        if not doc:
+            continue
+        h_val = str(doc.get(http_key) or "").strip()
+        w_val = str(doc.get(ws_key) or "").strip()
+        if h_val or w_val:
+            return h_val, w_val
+    return "", ""
+
+
+def _resolve_sealed_transport_urls(
+    secrets_dir: Path,
+    *,
+    relay_url: str = "",
+    relay_ws_url: str = "",
+    tunnel_url: str = "",
+    tunnel_ws_url: str = "",
+    lan_ws_url: str = "",
+    inherit_from_primary: bool = True,
+) -> dict[str, str]:
+    """Resolve relay, tunnel, and LAN URLs cleanly without misclassifying tunnels as KIND_RELAY."""
+    desk_doc = (
+        _read_optional_json_dict(
+            secrets_dir / "desktop_relay_config.json",
+            label="desktop relay config",
+        )
+        if inherit_from_primary
+        else {}
+    )
+    primary_doc = (
+        _read_optional_json_dict(
+            secrets_dir / "mobile_pairing_vault_v2.json",
+            label="primary mobile pairing vault",
+        )
+        if inherit_from_primary
+        else {}
+    )
+
+    t_http_in = (tunnel_url or "").strip()
+    t_ws_in = (tunnel_ws_url or "").strip()
+    tunnel_explicit = bool(t_http_in or t_ws_in)
+    if not tunnel_explicit and inherit_from_primary:
+        t_http_in, t_ws_in = _pick_url_pair_from_sources(
+            (desk_doc, primary_doc), "tunnel_http_url", "tunnel_ws_url"
+        )
+    eff_tunnel_http, eff_tunnel_ws = _derive_optional_url_pair(t_http_in, t_ws_in)
+
+    l_http_in = ""
+    l_ws_in = (lan_ws_url or "").strip()
+    if not l_ws_in and inherit_from_primary:
+        l_http_in, l_ws_in = _pick_url_pair_from_sources(
+            (desk_doc, primary_doc), "lan_http_url", "lan_ws_url"
+        )
+    eff_lan_http, eff_lan_ws = _derive_optional_url_pair(l_http_in, l_ws_in)
+
+    r_http_in = (relay_url or "").strip()
+    r_ws_in = (relay_ws_url or "").strip()
+    relay_explicit = bool(r_http_in or r_ws_in)
+    if not relay_explicit and inherit_from_primary:
+        r_http_in, r_ws_in = _pick_url_pair_from_sources(
+            (primary_doc, desk_doc), "relay_http_url", "relay_ws_url"
+        )
+    eff_relay_http, eff_relay_ws = _derive_optional_url_pair(r_http_in, r_ws_in)
+
+    # Never classify a Cloudflare Quick Tunnel (or duplicate tunnel endpoint) as KIND_RELAY.
+    if _is_quick_tunnel_url(eff_relay_ws) or _is_quick_tunnel_url(eff_relay_http):
+        if not tunnel_explicit and (relay_explicit or not eff_tunnel_ws):
+            eff_tunnel_http, eff_tunnel_ws = eff_relay_http, eff_relay_ws
+        eff_relay_http, eff_relay_ws = "", ""
+    elif eff_tunnel_ws and eff_relay_ws and (
+        _normalize_url_for_compare(eff_relay_ws) == _normalize_url_for_compare(eff_tunnel_ws)
+        or (
+            eff_tunnel_http
+            and eff_relay_http
+            and _normalize_url_for_compare(eff_relay_http) == _normalize_url_for_compare(eff_tunnel_http)
+        )
+    ):
+        eff_relay_http, eff_relay_ws = "", ""
+
+    if not eff_relay_ws and not eff_tunnel_ws and not eff_lan_ws:
+        raise SystemExit(
+            "Missing relay or tunnel URL: pass --relay-url (or CHAOS_RELAY_URL), --relay-ws-url, --tunnel-url, or --tunnel-ws-url."
+        )
+
+    return {
+        "relay_http_url": eff_relay_http,
+        "relay_ws_url": eff_relay_ws,
+        "tunnel_http_url": eff_tunnel_http,
+        "tunnel_ws_url": eff_tunnel_ws,
+        "lan_http_url": eff_lan_http,
+        "lan_ws_url": eff_lan_ws,
+    }
+
+
+def _encode_initial_sealed_ccb1_beacon(
+    *,
+    e2ee_key_hex: str,
+    owner_hash: str,
+    device_nickname: str,
+    transports: dict[str, str],
+) -> str:
+    """Encode an initial device-isolated CCB1. beacon (seq=0) under this device's own E2EE key."""
+    from core.multi_transport_failover import (
+        CCB1_DEFAULT_TUNNEL_TTL_MS,
+        build_transport_candidates_from_urls,
+        encode_ccb1_beacon,
+    )
+
+    cands = build_transport_candidates_from_urls(
+        lan_http_url=transports.get("lan_http_url", ""),
+        lan_ws_url=transports.get("lan_ws_url", ""),
+        tunnel_http_url=transports.get("tunnel_http_url", ""),
+        tunnel_ws_url=transports.get("tunnel_ws_url", ""),
+        relay_http_url=transports.get("relay_http_url", ""),
+        relay_ws_url=transports.get("relay_ws_url", ""),
+    )
+    if not cands:
+        return ""
+    return encode_ccb1_beacon(
+        e2ee_master_key=bytes.fromhex(e2ee_key_hex),
+        owner_hash=owner_hash,
+        device_nickname=device_nickname,
+        transports=cands,
+        ttl_ms=CCB1_DEFAULT_TUNNEL_TTL_MS,
+        seq=0,
+    )
+
+
 def _seal_secondary_mobile_device(
     *,
     secrets_dir: Path,
@@ -1288,6 +1736,11 @@ def _seal_secondary_mobile_device(
     device_spki_b64: str = "",
     relay_url: str = "",
     relay_ws_url: str = "",
+    tunnel_url: str = "",
+    tunnel_ws_url: str = "",
+    lan_ws_url: str = "",
+    ccb1_beacon: str = "",
+    ccb1_auto_fetch_enabled: bool = True,
     relay_secret_env: str = "",
     relay_spki_pin: str = "",
     relay_next_spki_pin: str = "",
@@ -1316,16 +1769,21 @@ def _seal_secondary_mobile_device(
     vault = cc.generate_owner_vault(secrets_dir, owner_identifier=owner_email or "owner@example.com")
     registry = DeviceRegistry(vault)
 
-    # Fallback relay URLs from primary pairing vault if not explicitly supplied
-    eff_relay_http_in = (relay_url or "").strip()
-    eff_relay_ws_in = (relay_ws_url or "").strip()
-    primary_vault_path = secrets_dir / "mobile_pairing_vault_v2.json"
-    if not eff_relay_http_in and not eff_relay_ws_in and os.path.lexists(primary_vault_path) and not os.path.islink(primary_vault_path):
-        primary_doc = _read_strict_json_safe(primary_vault_path, limit=65_536, label="primary mobile pairing vault")
-        if isinstance(primary_doc, dict):
-            eff_relay_http_in = str(primary_doc.get("relay_http_url") or "").strip()
-            eff_relay_ws_in = str(primary_doc.get("relay_ws_url") or "").strip()
-    eff_relay_http, eff_relay_ws = _derive_relay_urls(eff_relay_http_in, eff_relay_ws_in)
+    transports = _resolve_sealed_transport_urls(
+        secrets_dir,
+        relay_url=relay_url,
+        relay_ws_url=relay_ws_url,
+        tunnel_url=tunnel_url,
+        tunnel_ws_url=tunnel_ws_url,
+        lan_ws_url=lan_ws_url,
+        inherit_from_primary=True,
+    )
+    eff_relay_http = transports["relay_http_url"]
+    eff_relay_ws = transports["relay_ws_url"]
+    eff_tunnel_http = transports["tunnel_http_url"]
+    eff_tunnel_ws = transports["tunnel_ws_url"]
+    eff_lan_http = transports["lan_http_url"]
+    eff_lan_ws = transports["lan_ws_url"]
     relay_secret_hex = _resolve_relay_secret_hex(secrets_dir, relay_secret_env)
 
     # Generate fresh per-device P-256 hardware keypair (or verify caller-supplied SPKI)
@@ -1352,7 +1810,16 @@ def _seal_secondary_mobile_device(
         _write_0600(secrets_dir / f"device_ecdh_pub_{clean_nick}.spki.b64", eff_spki_b64 + "\n")
 
     fresh_e2ee_hex = _generate_distinct_e2ee_key_hex(str(vault.get("e2ee_master_key_hex") or ""))
-    per_device_vault = {
+    eff_ccb1_beacon = (ccb1_beacon or "").strip()
+    if not eff_ccb1_beacon and (eff_tunnel_ws or eff_lan_ws or eff_relay_ws):
+        eff_ccb1_beacon = _encode_initial_sealed_ccb1_beacon(
+            e2ee_key_hex=fresh_e2ee_hex,
+            owner_hash=vault["owner_hash"],
+            device_nickname=clean_nick,
+            transports=transports,
+        )
+
+    per_device_vault: dict[str, Any] = {
         "schema": "chaos-control-pairing-vault/v3",
         "relay_http_url": eff_relay_http,
         "relay_ws_url": eff_relay_ws,
@@ -1366,6 +1833,17 @@ def _seal_secondary_mobile_device(
         "device_spki_sha256": device_spki_sha,
         "allow_main_display_default": False,
     }
+    if eff_tunnel_http:
+        per_device_vault["tunnel_http_url"] = eff_tunnel_http
+    if eff_tunnel_ws:
+        per_device_vault["tunnel_ws_url"] = eff_tunnel_ws
+    if eff_lan_http:
+        per_device_vault["lan_http_url"] = eff_lan_http
+    if eff_lan_ws:
+        per_device_vault["lan_ws_url"] = eff_lan_ws
+    if eff_ccb1_beacon:
+        per_device_vault["ccb1_beacon"] = eff_ccb1_beacon
+        per_device_vault["ccb1_seq"] = 0
     per_device_vault_path = secrets_dir / f"mobile_pairing_vault_{clean_nick}.json"
     _write_0600(per_device_vault_path, json.dumps(per_device_vault, indent=2, sort_keys=True) + "\n")
 
@@ -1389,6 +1867,10 @@ def _seal_secondary_mobile_device(
         e2ee_key_hex=fresh_e2ee_hex,
         device_nickname=clean_nick,
         device_spki_sha256=device_spki_sha,
+        tunnel_ws_url=eff_tunnel_ws,
+        lan_ws_url=eff_lan_ws,
+        ccb1_beacon=eff_ccb1_beacon,
+        ccb1_auto_fetch_enabled=ccb1_auto_fetch_enabled,
     )
     for label, txt in (("SealedConfig.java", sealed_java_code), ("SealedPairingDefaults.java", sealed_defaults_code)):
         if re.search(r"REPLACE_WITH_[A-Z0-9_]+", txt):
@@ -1419,6 +1901,9 @@ def _seal_secondary_mobile_device(
         "results_subpath": entry["results_subpath"],
         "relay_ws_url": eff_relay_ws,
         "relay_http_url": eff_relay_http,
+        "has_tunnel_ws_url": bool(eff_tunnel_ws),
+        "has_lan_ws_url": bool(eff_lan_ws),
+        "has_ccb1_beacon": bool(eff_ccb1_beacon),
         "relay_spki_pin_sha256": relay_pin,
         "relay_next_spki_pin_sha256": relay_next_pin,
         "pairing_vault_path": str(per_device_vault_path),
@@ -1537,6 +2022,9 @@ def cmd_seal_secondary_mobile(args: argparse.Namespace) -> int:
             device_spki_b64=getattr(args, "device_spki_b64", "") or "",
             relay_url=getattr(args, "relay_url", "") or "",
             relay_ws_url=getattr(args, "relay_ws_url", "") or "",
+            tunnel_url=getattr(args, "tunnel_url", "") or "",
+            tunnel_ws_url=getattr(args, "tunnel_ws_url", "") or "",
+            lan_ws_url=getattr(args, "lan_ws_url", "") or "",
             relay_secret_env=getattr(args, "relay_secret_env", "") or "",
             relay_spki_pin=getattr(args, "relay_spki_pin", "") or "",
             relay_next_spki_pin=getattr(args, "relay_next_spki_pin", "") or "",
@@ -1568,6 +2056,9 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
                 platform="android",
                 relay_url=getattr(args, "relay_url", "") or "",
                 relay_ws_url=getattr(args, "relay_ws_url", "") or "",
+                tunnel_url=getattr(args, "tunnel_url", "") or "",
+                tunnel_ws_url=getattr(args, "tunnel_ws_url", "") or "",
+                lan_ws_url=getattr(args, "lan_ws_url", "") or "",
                 relay_secret_env=getattr(args, "relay_secret_env", "") or "",
                 relay_spki_pin=getattr(args, "relay_spki_pin", "") or "",
                 relay_next_spki_pin=getattr(args, "relay_next_spki_pin", "") or "",
@@ -1605,9 +2096,21 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         f"ChaosControl-QueueLock-v2|{vault['owner_hash']}|{queue_raw}".encode("utf-8")
     ).hexdigest()
 
-    relay_http_url, relay_ws_url = _derive_relay_urls(
-        args.relay_url or "", getattr(args, "relay_ws_url", "") or ""
+    transports = _resolve_sealed_transport_urls(
+        secrets_dir,
+        relay_url=args.relay_url or "",
+        relay_ws_url=getattr(args, "relay_ws_url", "") or "",
+        tunnel_url=getattr(args, "tunnel_url", "") or "",
+        tunnel_ws_url=getattr(args, "tunnel_ws_url", "") or "",
+        lan_ws_url=getattr(args, "lan_ws_url", "") or "",
+        inherit_from_primary=False,
     )
+    relay_http_url = transports["relay_http_url"]
+    relay_ws_url = transports["relay_ws_url"]
+    tunnel_http_url = transports["tunnel_http_url"]
+    tunnel_ws_url = transports["tunnel_ws_url"]
+    lan_http_url = transports["lan_http_url"]
+    lan_ws_url = transports["lan_ws_url"]
 
     device_nick, nick_notice = normalize_nickname_with_notice(getattr(args, "device_nickname", "") or "phone")
     if nick_notice:
@@ -1624,8 +2127,15 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             device_spki_b64=vault["device_ecdh_pub_spki_b64"],
         )
 
+    primary_ccb1_beacon = _encode_initial_sealed_ccb1_beacon(
+        e2ee_key_hex=vault["e2ee_master_key_hex"],
+        owner_hash=vault["owner_hash"],
+        device_nickname=device_nick,
+        transports=transports,
+    )
+
     # Partitioned mobile pairing config (NO owner_signing_key.pem & NO keystore password!)
-    mobile_pairing_vault = {
+    mobile_pairing_vault: dict[str, Any] = {
         "schema": "chaos-control-pairing-vault/v3",
         "relay_http_url": relay_http_url,
         "relay_ws_url": relay_ws_url,
@@ -1638,6 +2148,17 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
         "device_spki_sha256": device_spki_sha,
         "allow_main_display_default": False,
     }
+    if tunnel_http_url:
+        mobile_pairing_vault["tunnel_http_url"] = tunnel_http_url
+    if tunnel_ws_url:
+        mobile_pairing_vault["tunnel_ws_url"] = tunnel_ws_url
+    if lan_http_url:
+        mobile_pairing_vault["lan_http_url"] = lan_http_url
+    if lan_ws_url:
+        mobile_pairing_vault["lan_ws_url"] = lan_ws_url
+    if primary_ccb1_beacon:
+        mobile_pairing_vault["ccb1_beacon"] = primary_ccb1_beacon
+        mobile_pairing_vault["ccb1_seq"] = 0
     mobile_vault_path = secrets_dir / "mobile_pairing_vault_v2.json"
     _write_0600(mobile_vault_path, json.dumps(mobile_pairing_vault, indent=2, sort_keys=True) + "\n")
 
@@ -1694,6 +2215,10 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             e2ee_key_hex=vault["e2ee_master_key_hex"],
             device_nickname=device_nick,
             device_spki_sha256=device_spki_sha,
+            tunnel_ws_url=tunnel_ws_url,
+            lan_ws_url=lan_ws_url,
+            ccb1_beacon=primary_ccb1_beacon,
+            ccb1_auto_fetch_enabled=True,
         )
         (pkg_target_dir / "SealedPairingDefaults.java").write_text(
             sealed_defaults_code,
@@ -2444,11 +2969,14 @@ def cmd_publish_beacon(args: argparse.Namespace) -> int:
         "http_status": res.get("http_status"),
         "desktop_config_updated": res["desktop_config_updated"],
         "mobile_vault_updated": res["mobile_vault_updated"],
+        "named_devices_published": res.get("named_devices_published", 0),
+        "named_devices_failed": res.get("named_devices_failed", 0),
+        "named_vaults_updated": res.get("named_vaults_updated", 0),
     }
     if getattr(args, "print_beacon", False):
         summary["beacon"] = res["beacon"]
     print(json.dumps(summary, indent=2, sort_keys=True))
-    return 0
+    return 0 if bool(res.get("ok", False)) else 1
 
 
 def cmd_reconnect_desktop(args: argparse.Namespace) -> int:
@@ -4546,6 +5074,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--existing-p12", default="", help="Optional path to existing RSA-4096 PKCS#12 release keystore")
     p_init.add_argument("--keystore-alias", default="", help="Optional key alias inside PKCS#12 keystore (password via env CHAOS_KS_PASS)")
     p_init.add_argument("--relay-ws-url", default="", help="Optional explicit WSS endpoint (e.g. wss://relay.example.com/ws) to embed in scratch APK")
+    p_init.add_argument("--tunnel-url", default="", help="Optional HTTPS Cloudflare Tunnel URL (classified as KIND_TUNNEL, never KIND_RELAY)")
+    p_init.add_argument("--tunnel-ws-url", default="", help="Optional explicit WSS Cloudflare Tunnel endpoint (classified as KIND_TUNNEL)")
+    p_init.add_argument("--lan-ws-url", default="", help="Optional explicit WSS LAN direct relay endpoint")
     p_init.add_argument("--relay-secret-env", default="", help="Optional env var name (e.g. CHAOS_RELAY_SECRET) holding 64-hex relay HMAC secret")
     p_init.add_argument("--device-nickname", default="phone", help="Nickname for the mobile slot in registry.json (default: phone)")
     p_init.add_argument("--secondary-mobile", action="store_true", help="Enroll and seal as an isolated named secondary mobile device without modifying primary slots['mobile']")
@@ -4619,6 +5150,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sec_mob.add_argument("--owner-email", default="", help="Optional owner email if initializing a new vault")
     p_sec_mob.add_argument("--relay-url", default=os.environ.get("CHAOS_RELAY_URL", ""), help="HTTPS URL of relay (or inherited from primary mobile vault)")
     p_sec_mob.add_argument("--relay-ws-url", default="", help="Optional explicit WSS endpoint")
+    p_sec_mob.add_argument("--tunnel-url", default="", help="Optional HTTPS Cloudflare Tunnel URL (classified as KIND_TUNNEL, never KIND_RELAY)")
+    p_sec_mob.add_argument("--tunnel-ws-url", default="", help="Optional explicit WSS Cloudflare Tunnel endpoint (classified as KIND_TUNNEL)")
+    p_sec_mob.add_argument("--lan-ws-url", default="", help="Optional explicit WSS LAN direct relay endpoint")
     p_sec_mob.add_argument("--relay-secret-env", default="", help="Optional env var name holding >=32-char relay HMAC secret")
     p_sec_mob.add_argument("--relay-spki-pin", default="", help="Optional 64-char SHA-256 hex leaf SPKI pin of relay")
     p_sec_mob.add_argument("--relay-next-spki-pin", default="", help="Optional 64-char SHA-256 hex standby rotation SPKI pin")

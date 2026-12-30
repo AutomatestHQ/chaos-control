@@ -21,6 +21,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+import hmac
 import json
 import os
 import random
@@ -32,6 +38,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable
 
@@ -39,6 +46,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from core.device_registry import (  # noqa: E402
+    FLEET_REGISTRY_SCHEMA,
+    FLEET_REGISTRY_VERSION,
+    REGISTRY_SCHEMA,
+    REGISTRY_SIG_DOMAIN,
+    REGISTRY_VERSION,
+)
 from core.multi_transport_failover import (  # noqa: E402
     CCB1_DEFAULT_TUNNEL_TTL_MS,
     CCB1_NTFY_BASE_URL,
@@ -47,7 +61,7 @@ from core.multi_transport_failover import (  # noqa: E402
     encode_ccb1_beacon,
     publish_ccb1_beacon,
 )
-from core.safe_fs import atomic_write_regular_file, read_regular_file  # noqa: E402
+from core.safe_fs import _read_fd_bounded, atomic_write_regular_file, is_link_or_junction, read_regular_file  # noqa: E402
 from security import chaos_crypto as cc  # noqa: E402
 
 # Construct suffix dynamically to avoid literal staging URLs in sealed bundles.
@@ -70,6 +84,59 @@ _FAILURE_BACKOFF_JITTER_FRACTION = 0.20
 _REFRESH_JITTER_FRACTION = 0.10
 _MAX_STATE_BYTES = 65_536
 _MAX_VAULT_BYTES = 256_000
+_NAMED_DEVICE_NICK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_BEACON_STATE_LOCK_FILE = ".ccb1_beacon.lock"
+_PRIMARY_TARGET_KEY = "__primary__"
+
+
+@contextmanager
+def _beacon_state_lock(secrets_dir: Path) -> Iterator[None]:
+    """Cross-process file lock serializing CCB1 seq allocation and vault RMW updates."""
+    secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = secrets_dir / _BEACON_STATE_LOCK_FILE
+    if is_link_or_junction(lock_path):
+        raise PermissionError("Refusing symlink CCB1 beacon lock file")
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(lock_path, flags, 0o600)
+    locked = False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError("Refusing non-regular CCB1 beacon lock file")
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                raise PermissionError("CCB1 beacon lock file must be owned by current uid")
+            os.fchmod(fd, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        try:
+            if locked and fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _strict_json_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"Duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _reject_nonfinite_json(val: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {val!r}")
 
 
 def _log_safe(event: str) -> None:
@@ -333,6 +400,287 @@ def _jittered_failure_backoff(fail_count: int, base_s: float = _DEFAULT_FAILURE_
     return max(0.01, delay + jitter)
 
 
+def _read_private_regular_file(path: Path, *, limit: int) -> bytes | None:
+    """Open once with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC (plus Windows reparse guard) and verify uid/mode."""
+    if is_link_or_junction(path):
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                return None
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                return None
+        return _read_fd_bounded(fd, limit)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _read_private_json_safe(path: Path, max_bytes: int = _MAX_VAULT_BYTES) -> dict[str, Any]:
+    raw = _read_private_regular_file(path, limit=max_bytes)
+    if raw is None:
+        return {}
+    try:
+        doc = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_strict_json_pairs_hook,
+            parse_constant=_reject_nonfinite_json,
+        )
+        return doc if isinstance(doc, dict) else {}
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return {}
+
+
+def _is_quick_tunnel_url(raw_url: str) -> bool:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return False
+    try:
+        host = (urllib.parse.urlsplit(clean).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    return bool(host) and host.endswith(_QUICK_TUNNEL_DOMAIN_SUFFIX)
+
+
+def _normalize_url_for_compare(raw_url: str) -> str:
+    clean = (raw_url or "").strip()
+    if not clean:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port
+        if not host:
+            return clean.lower().rstrip("/")
+        is_default_port = (
+            (scheme in ("https", "wss") and port == 443)
+            or (scheme in ("http", "ws") and port == 80)
+        )
+        fmt_host = f"[{host}]" if ":" in host else host
+        netloc = fmt_host if (port is None or is_default_port) else f"{fmt_host}:{port}"
+        return urllib.parse.urlunsplit((scheme, netloc, parsed.path.rstrip("/"), "", ""))
+    except ValueError:
+        return clean.lower().rstrip("/")
+
+
+def _verify_registry_for_named_devices(
+    secrets_dir: Path,
+    reg_doc: dict[str, Any],
+    owner_hash: str,
+) -> bool:
+    """Fail-closed schema, owner_hash, owner_kid & ECDSA signature check for registry.json."""
+    is_v3 = str(reg_doc.get("version") or "") == REGISTRY_VERSION and reg_doc.get("schema") == REGISTRY_SCHEMA
+    is_v4 = (
+        str(reg_doc.get("version") or "") == FLEET_REGISTRY_VERSION
+        and reg_doc.get("schema") == FLEET_REGISTRY_SCHEMA
+    )
+    if not (is_v3 or is_v4):
+        _log_safe("named_devices_skipped reason=registry_schema_invalid")
+        return False
+
+    expected_oh = owner_hash.strip().lower()
+    got_oh = str(reg_doc.get("owner_hash") or "").strip().lower()
+    if not expected_oh or not got_oh or not hmac.compare_digest(
+        expected_oh.encode("utf-8"), got_oh.encode("utf-8")
+    ):
+        _log_safe("named_devices_skipped reason=registry_owner_hash_mismatch")
+        return False
+
+    spki_raw = _read_private_regular_file(secrets_dir / "owner_signing_pub.spki.b64", limit=4096)
+    if spki_raw is None:
+        _log_safe("named_devices_skipped reason=owner_signing_pub_missing_or_unsafe")
+        return False
+
+    sig_b64 = str(reg_doc.get("sig_b64") or "").strip()
+    if not sig_b64:
+        _log_safe("named_devices_skipped reason=registry_signature_missing")
+        return False
+
+    try:
+        spki_b64_text = spki_raw.decode("ascii").strip()
+        spki_der = base64.b64decode(spki_b64_text, validate=True)
+        expected_kid = cc.spki_sha256_hex(spki_b64_text).strip().lower()
+        got_kid = str(reg_doc.get("owner_kid") or "").strip().lower()
+        if not got_kid or not hmac.compare_digest(expected_kid.encode("utf-8"), got_kid.encode("utf-8")):
+            _log_safe("named_devices_skipped reason=registry_owner_kid_mismatch")
+            return False
+        sig_der = base64.b64decode(sig_b64, validate=True)
+        unsigned = {k: v for k, v in reg_doc.items() if k != "sig_b64"}
+        canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if not cc.ecdsa_p256_verify(spki_der, REGISTRY_SIG_DOMAIN + canonical, sig_der):
+            _log_safe("named_devices_skipped reason=registry_signature_invalid")
+            return False
+    except Exception:
+        _log_safe("named_devices_skipped reason=registry_signature_error")
+        return False
+    return True
+
+
+def load_named_mobile_beacon_targets(
+    secrets_dir: Path,
+    *,
+    owner_hash: str,
+    primary_key: bytes,
+) -> list[tuple[str, bytes, Path, str]]:
+    """Load isolated active mobile named_devices as (nick, dev_key, vault_path, expected_spki).
+
+    Strictly excludes revoked/inactive entries, symlinks, non-private perms, SPKI/owner
+    mismatches, revoked SPKIs, and keys colliding with the primary key or another named device.
+    """
+    reg_doc = _read_private_json_safe(secrets_dir / "registry.json", _MAX_VAULT_BYTES)
+    if not reg_doc:
+        return []
+    named = reg_doc.get("named_devices")
+    if not isinstance(named, dict) or not named:
+        return []
+    if not _verify_registry_for_named_devices(secrets_dir, reg_doc, owner_hash):
+        return []
+
+    raw_revoked = reg_doc.get("revoked_spkis")
+    revoked_spkis: set[str] = set()
+    if isinstance(raw_revoked, list):
+        for item in raw_revoked:
+            if isinstance(item, str):
+                clean_rev = item.strip().lower()
+                if _HEX64_RE.fullmatch(clean_rev):
+                    revoked_spkis.add(clean_rev)
+            elif isinstance(item, dict):
+                clean_rev = str(item.get("spki_sha256") or "").strip().lower()
+                if _HEX64_RE.fullmatch(clean_rev):
+                    revoked_spkis.add(clean_rev)
+
+    expected_oh = owner_hash.strip().lower()
+    seen_keys: list[bytes] = [bytes(primary_key)]
+    targets: list[tuple[str, bytes, Path, str]] = []
+
+    for raw_key, entry in sorted(named.items()):
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("slot") or "").strip().lower() != "mobile":
+            continue
+        if str(entry.get("status") or "").strip().lower() != "active":
+            continue
+        nick = str(entry.get("nickname") or raw_key).strip().lower()
+        if not _NAMED_DEVICE_NICK_RE.fullmatch(nick) or str(raw_key).strip().lower() != nick:
+            _log_safe("named_device_vault_skipped reason=invalid_nickname")
+            continue
+
+        expected_spki = str(entry.get("spki_sha256") or "").strip().lower()
+        if not _HEX64_RE.fullmatch(expected_spki):
+            _log_safe("named_device_vault_skipped reason=registry_spki_missing")
+            continue
+        if expected_spki in revoked_spkis:
+            _log_safe("named_device_vault_skipped reason=spki_revoked")
+            continue
+
+        vault_path = secrets_dir / f"mobile_pairing_vault_{nick}.json"
+        if not os.path.lexists(vault_path):
+            continue
+        if is_link_or_junction(vault_path):
+            _log_safe("named_device_vault_skipped reason=symlink_rejected")
+            continue
+        vault_doc = _read_private_json_safe(vault_path, _MAX_VAULT_BYTES)
+        if not vault_doc:
+            _log_safe("named_device_vault_skipped reason=unreadable_or_unsafe_vault")
+            continue
+
+        vault_oh = str(vault_doc.get("owner_hash") or "").strip().lower()
+        if not vault_oh or not hmac.compare_digest(
+            expected_oh.encode("utf-8"), vault_oh.encode("utf-8")
+        ):
+            _log_safe("named_device_vault_skipped reason=owner_hash_mismatch")
+            continue
+
+        vault_spki = str(vault_doc.get("device_spki_sha256") or "").strip().lower()
+        if not _HEX64_RE.fullmatch(vault_spki) or not hmac.compare_digest(
+            expected_spki.encode("utf-8"), vault_spki.encode("utf-8")
+        ):
+            _log_safe("named_device_vault_skipped reason=spki_mismatch")
+            continue
+        if vault_spki in revoked_spkis:
+            _log_safe("named_device_vault_skipped reason=spki_revoked")
+            continue
+
+        e2ee_hex = str(vault_doc.get("e2ee_master_key_hex") or "").strip().lower()
+        if not _HEX64_RE.fullmatch(e2ee_hex):
+            _log_safe("named_device_vault_skipped reason=invalid_e2ee_key")
+            continue
+        dev_key = bytes.fromhex(e2ee_hex)
+        if len(dev_key) != 32:
+            continue
+        if any(hmac.compare_digest(dev_key, prev) for prev in seen_keys):
+            _log_safe("named_device_vault_skipped reason=duplicate_key_rejected")
+            continue
+
+        seen_keys.append(dev_key)
+        targets.append((nick, dev_key, vault_path, expected_spki))
+
+    return targets
+
+
+def _update_named_device_vault(
+    vault_path: Path,
+    *,
+    expected_owner_hash: str,
+    expected_spki: str,
+    expected_key_hex: str,
+    tunnel_http_url: str,
+    tunnel_ws_url: str,
+    lan_http_url: str = "",
+    lan_ws_url: str = "",
+    ccb1_beacon: str = "",
+    ccb1_seq: int | None = None,
+) -> bool:
+    """Atomically update a named device vault only if its identity/key have not rotated."""
+    if not os.path.lexists(vault_path) or is_link_or_junction(vault_path):
+        return False
+    mv_doc = _read_private_json_safe(vault_path, _MAX_VAULT_BYTES)
+    if not mv_doc:
+        return False
+    cur_oh = str(mv_doc.get("owner_hash") or "").strip().lower()
+    cur_spki = str(mv_doc.get("device_spki_sha256") or "").strip().lower()
+    cur_key = str(mv_doc.get("e2ee_master_key_hex") or "").strip().lower()
+    if (
+        not hmac.compare_digest(expected_owner_hash.strip().lower().encode("utf-8"), cur_oh.encode("utf-8"))
+        or not hmac.compare_digest(expected_spki.strip().lower().encode("utf-8"), cur_spki.encode("utf-8"))
+        or not hmac.compare_digest(expected_key_hex.strip().lower().encode("utf-8"), cur_key.encode("utf-8"))
+    ):
+        _log_safe("named_device_vault_update_skipped reason=vault_rotated_in_flight")
+        return False
+    if tunnel_http_url:
+        mv_doc["tunnel_http_url"] = tunnel_http_url
+        mv_doc["tunnel_ws_url"] = tunnel_ws_url
+    if lan_http_url:
+        mv_doc["lan_http_url"] = lan_http_url
+    else:
+        mv_doc.pop("lan_http_url", None)
+    if lan_ws_url:
+        mv_doc["lan_ws_url"] = lan_ws_url
+    else:
+        mv_doc.pop("lan_ws_url", None)
+    if ccb1_beacon:
+        mv_doc["ccb1_beacon"] = ccb1_beacon
+    if ccb1_seq is not None:
+        mv_doc["ccb1_seq"] = int(ccb1_seq)
+    _write_json_0600(vault_path, mv_doc)
+    return True
+
+
 def build_and_publish_tunnel_beacon(
     *,
     secrets_dir: Path,
@@ -343,8 +691,9 @@ def build_and_publish_tunnel_beacon(
     device_nickname: str = "",
     dry_run: bool = False,
     publish_fn: Callable[..., dict[str, Any]] | None = None,
+    skip_targets: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Encode a CCB1. beacon with monotonic seq, publish to ntfy, and update configs/vault."""
+    """Encode CCB1. beacons with locked monotonic seq for primary + active named mobile devices."""
     e2ee_key, owner_hash, default_nick = load_owner_beacon_credentials(secrets_dir)
     clean_nick = (device_nickname or default_nick).strip() or "workstation"
     clean_tunnel_http = tunnel_http_url.strip().rstrip("/")
@@ -353,6 +702,14 @@ def build_and_publish_tunnel_beacon(
     desk_doc = _read_json_0600_safe(secrets_dir / "desktop_relay_config.json")
     relay_http = str(desk_doc.get("relay_http_url") or "").strip()
     relay_ws = str(desk_doc.get("relay_ws_url") or "").strip()
+    if (
+        _is_quick_tunnel_url(relay_ws)
+        or _is_quick_tunnel_url(relay_http)
+        or (relay_ws and _normalize_url_for_compare(relay_ws) == _normalize_url_for_compare(clean_tunnel_ws))
+        or (relay_http and _normalize_url_for_compare(relay_http) == _normalize_url_for_compare(clean_tunnel_http))
+    ):
+        relay_http = ""
+        relay_ws = ""
     lan_http = str(desk_doc.get("lan_http_url") or "").strip()
     lan_ws = str(desk_doc.get("lan_ws_url") or "").strip()
 
@@ -366,8 +723,19 @@ def build_and_publish_tunnel_beacon(
             relay_ws_url=relay_ws,
         )
     )
-    seq = next_beacon_seq(secrets_dir)
     now_ms = int(time.time() * 1000)
+    if dry_run:
+        seq = next_beacon_seq(secrets_dir)
+    else:
+        with _beacon_state_lock(secrets_dir):
+            seq = next_beacon_seq(secrets_dir)
+            persist_beacon_state(
+                secrets_dir,
+                seq=seq,
+                tunnel_http_url=clean_tunnel_http,
+                publish_ms=now_ms,
+            )
+
     token = encode_ccb1_beacon(
         e2ee_master_key=e2ee_key,
         owner_hash=owner_hash,
@@ -378,40 +746,131 @@ def build_and_publish_tunnel_beacon(
         seq=seq,
     )
 
+    eff_skip = skip_targets if skip_targets is not None else set()
+    succeeded_targets: set[str] = set()
+    fn = publish_fn or publish_ccb1_beacon
     pub_result: dict[str, Any]
+    primary_exc: Exception | None = None
     if dry_run:
         pub_result = {"ok": True, "dry_run": True}
+    elif _PRIMARY_TARGET_KEY in eff_skip:
+        pub_result = {"ok": True, "skipped": True}
+        succeeded_targets.add(_PRIMARY_TARGET_KEY)
     else:
-        fn = publish_fn or publish_ccb1_beacon
-        pub_result = fn(
-            token,
-            e2ee_master_key=e2ee_key,
-            owner_hash=owner_hash,
-            ntfy_base_url=ntfy_base_url,
-        )
+        try:
+            pub_result = fn(
+                token,
+                e2ee_master_key=e2ee_key,
+                owner_hash=owner_hash,
+                ntfy_base_url=ntfy_base_url,
+            )
+            if bool(pub_result.get("ok", False)):
+                succeeded_targets.add(_PRIMARY_TARGET_KEY)
+        except Exception as exc:
+            primary_exc = exc
+            pub_result = {"ok": False}
 
-    persist_beacon_state(
+    # Publish isolated per-device CCB1. beacons for every active named mobile device.
+    named_targets = load_named_mobile_beacon_targets(
         secrets_dir,
-        seq=seq,
-        tunnel_http_url=clean_tunnel_http,
-        publish_ms=now_ms,
+        owner_hash=owner_hash,
+        primary_key=e2ee_key,
     )
-    update_res = update_configs_with_beacon(
-        secrets_dir,
-        tunnel_http_url=clean_tunnel_http,
-        local_relay_url=local_relay_url,
-        ccb1_beacon=token,
-        ccb1_seq=seq,
-    )
+    named_published = 0
+    named_failed = 0
+    named_vaults_updated = 0
+    for dev_nick, dev_key, dev_vault_path, dev_spki in named_targets:
+        if not dry_run and dev_nick in eff_skip:
+            succeeded_targets.add(dev_nick)
+            continue
+        dev_token = encode_ccb1_beacon(
+            e2ee_master_key=dev_key,
+            owner_hash=owner_hash,
+            device_nickname=dev_nick,
+            transports=transports,
+            ts_ms=now_ms,
+            ttl_ms=ttl_ms,
+            seq=seq,
+        )
+        if dry_run:
+            named_published += 1
+            continue
+        try:
+            dev_res = fn(
+                dev_token,
+                e2ee_master_key=dev_key,
+                owner_hash=owner_hash,
+                ntfy_base_url=ntfy_base_url,
+            )
+            dev_ok = bool(dev_res.get("ok", False))
+        except Exception as exc:
+            dev_ok = False
+            _log_safe(f"named_device_beacon_publish_error type={type(exc).__name__}")
+        if dev_ok:
+            named_published += 1
+            succeeded_targets.add(dev_nick)
+            with _beacon_state_lock(secrets_dir):
+                if _update_named_device_vault(
+                    dev_vault_path,
+                    expected_owner_hash=owner_hash,
+                    expected_spki=dev_spki,
+                    expected_key_hex=dev_key.hex(),
+                    tunnel_http_url=clean_tunnel_http,
+                    tunnel_ws_url=clean_tunnel_ws,
+                    lan_http_url=lan_http,
+                    lan_ws_url=lan_ws,
+                    ccb1_beacon=dev_token,
+                    ccb1_seq=seq,
+                ):
+                    named_vaults_updated += 1
+        else:
+            named_failed += 1
+
+    if dry_run:
+        return {
+            "ok": True,
+            "seq": seq,
+            "ttl_ms": int(ttl_ms),
+            "beacon": token,
+            "dry_run": True,
+            "http_status": None,
+            "desktop_config_updated": False,
+            "mobile_vault_updated": False,
+            "named_devices_published": named_published,
+            "named_devices_failed": 0,
+            "named_vaults_updated": 0,
+            "succeeded_targets": sorted(succeeded_targets),
+        }
+
+    if primary_exc is not None:
+        raise primary_exc
+
+    with _beacon_state_lock(secrets_dir):
+        if _PRIMARY_TARGET_KEY not in eff_skip:
+            update_res = update_configs_with_beacon(
+                secrets_dir,
+                tunnel_http_url=clean_tunnel_http,
+                local_relay_url=local_relay_url,
+                ccb1_beacon=token,
+                ccb1_seq=seq,
+            )
+        else:
+            update_res = {"desktop_config_updated": False, "mobile_vault_updated": False}
+
+    overall_ok = bool(pub_result.get("ok", False)) and (named_failed == 0)
     return {
-        "ok": bool(pub_result.get("ok", False)),
+        "ok": overall_ok,
         "seq": seq,
         "ttl_ms": int(ttl_ms),
         "beacon": token,
-        "dry_run": bool(dry_run),
+        "dry_run": False,
         "http_status": pub_result.get("http_status"),
         "desktop_config_updated": update_res["desktop_config_updated"],
         "mobile_vault_updated": update_res["mobile_vault_updated"],
+        "named_devices_published": named_published,
+        "named_devices_failed": named_failed,
+        "named_vaults_updated": named_vaults_updated,
+        "succeeded_targets": sorted(succeeded_targets),
     }
 
 
@@ -486,6 +945,7 @@ def run_tunnel_supervisor(
 
     last_published_url = ""
     observed_url = ""
+    published_targets_for_url: set[str] = set()
     next_refresh_mono = 0.0
     next_publish_retry_mono = 0.0
     publish_fail_count = 0
@@ -502,8 +962,13 @@ def run_tunnel_supervisor(
             now_mono = time.monotonic()
             if active_url != observed_url:
                 observed_url = active_url
+                published_targets_for_url.clear()
                 next_publish_retry_mono = 0.0
                 publish_fail_count = 0
+
+            is_refresh_due = active_url == last_published_url and now_mono >= next_refresh_mono
+            if is_refresh_due:
+                published_targets_for_url.clear()
 
             should_publish = (
                 bool(active_url)
@@ -519,14 +984,18 @@ def run_tunnel_supervisor(
                         ntfy_base_url=ntfy_base_url,
                         ttl_ms=ttl_ms,
                         publish_fn=publish_fn,
+                        skip_targets=published_targets_for_url,
                     )
+                    published_targets_for_url.update(res.get("succeeded_targets") or ())
                     if not res.get("ok", False):
                         raise cc.ChaosSecurityError("CCB1_PUBLISH_FAILED", "Beacon publish returned ok=False")
                     last_published_url = active_url
                     publish_fail_count = 0
                     next_publish_retry_mono = 0.0
                     next_refresh_mono = now_mono + _jittered_refresh_interval(refresh_interval_s)
-                    _log_safe(f"beacon_published seq={res['seq']}")
+                    _log_safe(
+                        f"beacon_published seq={res['seq']} named={res.get('named_devices_published', 0)}"
+                    )
                 except Exception as exc:
                     publish_fail_count += 1
                     backoff_s = _jittered_failure_backoff(publish_fail_count, base_s=failure_backoff_base_s)
