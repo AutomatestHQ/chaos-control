@@ -73,6 +73,8 @@ final class MultiTransportFailover {
             Pattern.compile("\\?[^\\s'\"<>]+");
     private static final Pattern REDACT_HEX_RE =
             Pattern.compile("\\b[0-9a-fA-F]{16,}\\b");
+    private static final Pattern DEAD_TUNNEL_HTTP_STATUS_RE =
+            Pattern.compile("(?:^|[^0-9])(?:530|404)(?:[^0-9]|$)");
 
     static final class Candidate {
         final String kind;
@@ -144,6 +146,7 @@ final class MultiTransportFailover {
         static final long[] LAN_COOLDOWN_LADDER_MS = {60_000L};
 
         static final int TUNNEL_BEACON_REFRESH_THRESHOLD = 2;
+        static final int TUNNEL_DEAD_BEACON_REFRESH_THRESHOLD = 1;
         static final int TUNNEL_FAILURE_THRESHOLD = 3;
         static final long[] TUNNEL_COOLDOWN_LADDER_MS = {30_000L, 60_000L, 120_000L, 300_000L};
 
@@ -337,6 +340,40 @@ final class MultiTransportFailover {
         }
 
         FailureOutcome recordFailure(Candidate candidate, long nowMs) {
+            return recordFailure(candidate, nowMs, null);
+        }
+
+        FailureOutcome recordFailure(Candidate candidate, long nowMs, Throwable error) {
+            boolean deadTunnel = candidate != null
+                    && KIND_TUNNEL.equals(candidate.kind)
+                    && isDeadTunnelFailure(error);
+            return recordFailureInternal(candidate, nowMs, deadTunnel);
+        }
+
+        FailureOutcome recordCleanClose(Candidate candidate, long nowMs) {
+            return recordCleanClose(candidate, nowMs, true);
+        }
+
+        FailureOutcome recordCleanClose(Candidate candidate, long nowMs, boolean wasAuthenticated) {
+            if (candidate == null) {
+                return new FailureOutcome(false, false, CircuitState.CLOSED, 0L);
+            }
+            if (wasAuthenticated) {
+                synchronized (lock) {
+                    CircuitBreaker cb = breakerFor(candidate.kind);
+                    boolean refreshBeacon = KIND_TUNNEL.equals(candidate.kind);
+                    return new FailureOutcome(refreshBeacon, false, cb.state, cb.openUntilMs);
+                }
+            }
+            boolean refreshTunnel = KIND_TUNNEL.equals(candidate.kind);
+            return recordFailureInternal(candidate, nowMs, refreshTunnel);
+        }
+
+        private FailureOutcome recordFailureInternal(
+                Candidate candidate,
+                long nowMs,
+                boolean immediateTunnelRefresh
+        ) {
             if (candidate == null) {
                 return new FailureOutcome(false, false, CircuitState.CLOSED, 0L);
             }
@@ -367,8 +404,11 @@ final class MultiTransportFailover {
                     ladder = RELAY_COOLDOWN_LADDER_MS;
                 }
                 cb.recordFailure(nowMs, threshold, ladder);
+                int refreshThreshold = immediateTunnelRefresh
+                        ? TUNNEL_DEAD_BEACON_REFRESH_THRESHOLD
+                        : TUNNEL_BEACON_REFRESH_THRESHOLD;
                 boolean refreshBeacon = KIND_TUNNEL.equals(candidate.kind)
-                        && cb.consecutiveFailures >= TUNNEL_BEACON_REFRESH_THRESHOLD;
+                        && cb.consecutiveFailures >= refreshThreshold;
                 return new FailureOutcome(refreshBeacon, lkgDropped, cb.state, cb.openUntilMs);
             }
         }
@@ -859,6 +899,27 @@ final class MultiTransportFailover {
             return null;
         }
         return candidates.get(Math.floorMod(attemptIndex, candidates.size()));
+    }
+
+    static boolean isDeadTunnelFailure(Throwable t) {
+        Throwable cur = t;
+        for (int depth = 0; cur != null && depth < 8; depth++) {
+            if (cur instanceof UnknownHostException
+                    || cur instanceof ConnectException
+                    || cur instanceof SocketTimeoutException) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null && DEAD_TUNNEL_HTTP_STATUS_RE.matcher(msg).find()) {
+                return true;
+            }
+            Throwable next = cur.getCause();
+            if (next == cur) {
+                break;
+            }
+            cur = next;
+        }
+        return false;
     }
 
     static String classifyThrowable(Throwable t) {

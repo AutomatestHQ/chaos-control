@@ -32,6 +32,7 @@ import os
 import random
 import re
 import ssl
+import stat
 import struct
 import sys
 import threading
@@ -55,7 +56,13 @@ from core.multi_transport_failover import (  # noqa: E402
     build_transport_candidates_from_urls,
     decode_ccb1_beacon,
 )
-from core.safe_fs import atomic_write_regular_file, fsync_parent_dir, read_regular_file  # noqa: E402
+from core.safe_fs import (  # noqa: E402
+    _read_fd_bounded,
+    atomic_write_regular_file,
+    fsync_parent_dir,
+    is_link_or_junction,
+    read_regular_file,
+)
 from core.version import APP_VERSION, APP_VERSION_CODE  # noqa: E402
 from core.version_resolver import (  # noqa: E402
     COMMIT_VERSION_RE,
@@ -63,6 +70,182 @@ from core.version_resolver import (  # noqa: E402
     version_to_android_code,
 )
 from security import chaos_crypto as cc  # noqa: E402
+
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_NAMED_DEVICE_NICK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
+_STREAM_CERT_REQ_MAX_SKEW_MS = 120_000
+_STREAM_CERT_DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
+
+def _read_private_secret_file(path: Path, *, limit: int) -> bytes | None:
+    """Open private secret file once with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC and verify uid/0600-0400 mode."""
+    if is_link_or_junction(path):
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                return None
+            if stat.S_IMODE(st.st_mode) & 0o077:
+                return None
+        return _read_fd_bounded(fd, limit)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _normalize_mobile_viewer_aliases(raw_ident: str) -> tuple[str, ...]:
+    clean = str(raw_ident or "").strip().lower()
+    if not clean:
+        return ()
+    out = [clean]
+    for prefix in ("slot:mobile:", "mobile:"):
+        if clean.startswith(prefix) and len(clean) > len(prefix):
+            out.append(clean[len(prefix) :].strip())
+    return tuple(dict.fromkeys(x for x in out if x))
+
+
+def _load_named_mobile_e2ee_keys(
+    secrets_dir: Path,
+    registry: DeviceRegistry,
+    *,
+    owner_hash: str,
+    primary_key: bytes,
+) -> tuple[dict[str, bytes], set[str]]:
+    """Load isolated 32-byte E2EE keys for active non-revoked named mobile devices.
+
+    Returns (active_keys_by_ident, all_named_mobile_idents). Any identifier in
+    all_named_mobile_idents must NEVER fall back to primary_key if its isolated vault
+    is missing, tampered, or revoked.
+    """
+    active_keys: dict[str, bytes] = {}
+    all_named_idents: set[str] = set()
+    raw_data = getattr(registry, "_data", None)
+    named = raw_data.get("named_devices") if isinstance(raw_data, dict) else None
+    if not isinstance(named, dict) or not named:
+        return active_keys, all_named_idents
+
+    revoked_spkis = {str(x).strip().lower() for x in getattr(registry, "revoked_spkis", ()) if str(x).strip()}
+    expected_oh = str(owner_hash or "").strip().lower()
+    seen_keys: list[bytes] = [bytes(primary_key)] if isinstance(primary_key, (bytes, bytearray)) else []
+
+    for raw_key, entry in sorted(named.items()):
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("slot") or "").strip().lower() != "mobile":
+            continue
+        nick = str(entry.get("nickname") or raw_key).strip().lower()
+        idents: set[str] = set()
+        for raw_val in (
+            raw_key,
+            nick,
+            f"slot:mobile:{nick}" if nick else "",
+            f"mobile:{nick}" if nick else "",
+            str(entry.get("device_id") or ""),
+            str(entry.get("subslot_device_id") or ""),
+        ):
+            for tok in _normalize_mobile_viewer_aliases(raw_val):
+                idents.add(tok)
+        raw_aliases = entry.get("aliases")
+        if isinstance(raw_aliases, list):
+            for alias in raw_aliases:
+                if isinstance(alias, str):
+                    for tok in _normalize_mobile_viewer_aliases(alias):
+                        idents.add(tok)
+        expected_spki = str(entry.get("spki_sha256") or "").strip().lower()
+        if _HEX64_RE.fullmatch(expected_spki):
+            idents.add(f"spki:{expected_spki}")
+        all_named_idents.update(idents)
+
+        if str(entry.get("status") or "").strip().lower() != "active":
+            continue
+        if not _NAMED_DEVICE_NICK_RE.fullmatch(nick):
+            continue
+        if not _HEX64_RE.fullmatch(expected_spki) or expected_spki in revoked_spkis:
+            continue
+
+        vault_path = secrets_dir / f"mobile_pairing_vault_{nick}.json"
+        raw_vault = _read_private_secret_file(vault_path, limit=256_000)
+        if raw_vault is None:
+            continue
+        try:
+            vault_doc = json.loads(raw_vault.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(vault_doc, dict):
+            continue
+
+        vault_oh = str(vault_doc.get("owner_hash") or "").strip().lower()
+        if not expected_oh or not vault_oh or not hmac.compare_digest(
+            expected_oh.encode("utf-8"), vault_oh.encode("utf-8")
+        ):
+            continue
+        vault_spki = str(vault_doc.get("device_spki_sha256") or "").strip().lower()
+        if not _HEX64_RE.fullmatch(vault_spki) or not hmac.compare_digest(
+            expected_spki.encode("utf-8"), vault_spki.encode("utf-8")
+        ):
+            continue
+        if vault_spki in revoked_spkis:
+            continue
+
+        e2ee_hex = str(vault_doc.get("e2ee_master_key_hex") or "").strip().lower()
+        if not _HEX64_RE.fullmatch(e2ee_hex):
+            continue
+        dev_key = bytes.fromhex(e2ee_hex)
+        if len(dev_key) != 32:
+            continue
+        if any(hmac.compare_digest(dev_key, prev) for prev in seen_keys):
+            continue
+        seen_keys.append(dev_key)
+        for ident in idents:
+            active_keys[ident] = dev_key
+
+    return active_keys, all_named_idents
+
+
+def _resolve_min_stream_cert_epoch(registry: DeviceRegistry) -> tuple[int | None, str]:
+    raw_reg_epoch = getattr(registry, "min_stream_cert_epoch", 1)
+    if raw_reg_epoch is None or raw_reg_epoch == "":
+        reg_min_epoch = 1
+    elif isinstance(raw_reg_epoch, bool):
+        return None, "registry min_stream_cert_epoch must be a positive integer >= 1"
+    elif isinstance(raw_reg_epoch, int):
+        if raw_reg_epoch < 1:
+            return None, "registry min_stream_cert_epoch must be >= 1"
+        reg_min_epoch = raw_reg_epoch
+    elif isinstance(raw_reg_epoch, str):
+        s_reg = raw_reg_epoch.strip()
+        if not s_reg:
+            reg_min_epoch = 1
+        elif not (s_reg.isascii() and s_reg.isdigit()) or int(s_reg) < 1:
+            return None, "registry min_stream_cert_epoch must be a positive integer >= 1"
+        else:
+            reg_min_epoch = int(s_reg)
+    else:
+        return None, "registry min_stream_cert_epoch must be a positive integer >= 1"
+
+    raw_env_epoch = os.environ.get("CHAOS_MIN_STREAM_CERT_EPOCH", "").strip()
+    if not raw_env_epoch:
+        env_min_epoch = 1
+    elif not (raw_env_epoch.isascii() and raw_env_epoch.isdigit()) or int(raw_env_epoch) < 1:
+        return None, "CHAOS_MIN_STREAM_CERT_EPOCH must be a positive integer >= 1"
+    else:
+        env_min_epoch = int(raw_env_epoch)
+    return max(1, reg_min_epoch, env_min_epoch), ""
+
 
 def _resolve_user_agent(default_ua: str) -> str:
     raw = os.environ.get("CHAOS_CONTROL_USER_AGENT", "")
@@ -1206,6 +1389,319 @@ class DesktopRelayWsClient:
         except Exception:
             return None
 
+    def _handle_stream_cert_request_sync(self, msg: dict[str, Any]) -> dict[str, Any]:
+        """Verify mobile stream.cert_request on exec thread and issue an owner-signed PeerStreamCapabilityCert."""
+        req_id = str(msg.get("request_id") or "").strip()[:128]
+        with self.daemon._state_lock:
+            if self.daemon.disconnected_by_user or self.daemon._pending_reconnect:
+                return {
+                    "ok": False,
+                    "request_id": req_id,
+                    "error_code": "DEVICE_DISCONNECTED",
+                    "error": "Desktop device is currently disconnected by user",
+                }
+            self.daemon.registry.reload()
+            active_dev = self.daemon.registry.get_active_device("desktop")
+            if active_dev is None or self.daemon.registry.is_spki_revoked(str(self.daemon.device_entry["spki_sha256"])):
+                self._revoked = True
+                return {
+                    "ok": False,
+                    "request_id": req_id,
+                    "error_code": "DEVICE_SPKI_REVOKED",
+                    "error": f"Desktop device '{self.daemon.nickname}' has been revoked by owner",
+                }
+            revoked_snap = set(self.daemon.registry.revoked_spkis)
+            owner_pub_spki_b64 = str(self.daemon.vault["owner_pub_spki_b64"])
+            owner_hash = str(self.daemon.vault["owner_hash"])
+            primary_key = bytes(self.daemon.vault["e2ee_master_key"])
+            eff_min_cert_epoch, epoch_err = _resolve_min_stream_cert_epoch(self.daemon.registry)
+            if eff_min_cert_epoch is None:
+                return {
+                    "ok": False,
+                    "request_id": req_id,
+                    "error_code": "STREAM_CERT_INVALID",
+                    "error": epoch_err,
+                }
+            named_keys, all_named_idents = _load_named_mobile_e2ee_keys(
+                self.daemon.secrets_dir,
+                self.daemon.registry,
+                owner_hash=owner_hash,
+                primary_key=primary_key,
+            )
+
+        raw_priv = _read_private_secret_file(self.daemon.secrets_dir / "owner_signing_key.pem", limit=16_384)
+        if raw_priv is None:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "OWNER_SIGNING_KEY_UNAVAILABLE",
+                "error": "owner_signing_key.pem is missing or has unsafe permissions/symlink",
+            }
+        try:
+            owner_priv_pem = raw_priv.decode("utf-8")
+        except UnicodeDecodeError:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "OWNER_SIGNING_KEY_UNAVAILABLE",
+                "error": "owner_signing_key.pem is not valid UTF-8 PEM",
+            }
+
+        viewer_nick = str(msg.get("viewer_nickname") or "").strip()
+        if (
+            not viewer_nick
+            or len(viewer_nick) > 64
+            or "|" in viewer_nick
+            or any(not (0x20 <= ord(ch) <= 0x7E) for ch in viewer_nick)
+        ):
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_REQ_INVALID",
+                "error": "viewer_nickname must be 1..64 printable ASCII characters without '|'",
+            }
+
+        viewer_spki_b64 = str(msg.get("viewer_device_spki_b64") or "").strip()
+        if not viewer_spki_b64 or len(viewer_spki_b64) > 512:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_REQ_INVALID",
+                "error": "viewer_device_spki_b64 is required",
+            }
+        try:
+            viewer_spki_pem = _spki_b64_to_pem(viewer_spki_b64)
+            viewer_spki_der = cc._decode_p256_spki_der(viewer_spki_pem)
+        except Exception:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_REQ_INVALID",
+                "error": "viewer_device_spki_b64 must be a valid ECDSA P-256 SPKI",
+            }
+        viewer_spki_sha256 = hashlib.sha256(viewer_spki_der).hexdigest()
+        if viewer_spki_sha256 in revoked_snap:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_REVOKED",
+                "error": "viewer_device_spki_sha256 is revoked in registry.json",
+            }
+
+        nonce = str(msg.get("nonce") or "").strip()
+        if (
+            len(nonce) < 16
+            or len(nonce) > 128
+            or "|" in nonce
+            or any(not (0x21 <= ord(ch) <= 0x7E) for ch in nonce)
+        ):
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_REQ_INVALID",
+                "error": "nonce must be 16..128 printable non-whitespace ASCII chars without '|'",
+            }
+
+        ts_ms = msg.get("ts_ms")
+        if isinstance(ts_ms, bool) or not isinstance(ts_ms, int) or ts_ms < 0:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_REQ_INVALID",
+                "error": "ts_ms must be a non-negative integer",
+            }
+        now_ms = int(time.time() * 1000)
+        if abs(now_ms - ts_ms) > _STREAM_CERT_REQ_MAX_SKEW_MS:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_REQ_STALE",
+                "error": "stream.cert_request ts_ms outside 120s freshness window",
+            }
+
+        pop_sig_b64 = str(msg.get("pop_sig_b64") or "").strip()
+        if not pop_sig_b64 or len(pop_sig_b64) > 256:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_POP_INVALID",
+                "error": "pop_sig_b64 is required",
+            }
+        try:
+            pop_sig_der = base64.b64decode(pop_sig_b64, validate=True)
+        except Exception:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_POP_INVALID",
+                "error": "pop_sig_b64 is not valid base64",
+            }
+        pop_transcript = f"CHAOS_STREAM_CERT_POP|v1|{viewer_spki_b64}|{nonce}|{ts_ms}".encode("utf-8")
+        if not cc.ecdsa_p256_verify(viewer_spki_der, pop_transcript, pop_sig_der):
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_POP_INVALID",
+                "error": "ECDSA P-256 pop_sig_b64 verification failed",
+            }
+
+        auth_mac_hex = str(msg.get("auth_mac_hex") or "").strip().lower()
+        if not _HEX64_RE.fullmatch(auth_mac_hex):
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_AUTH_MAC_INVALID",
+                "error": "auth_mac_hex must be 64 lowercase hex characters",
+            }
+
+        # Bind caller identity strictly: prioritize relay-authenticated identity + viewer SPKI;
+        # never union keys across distinct named devices when viewer_nickname disagrees with relay caller.
+        relay_bound_idents: list[str] = []
+        for candidate_id in (
+            str(msg.get("src_subslot_device_id") or ""),
+            str(msg.get("src_device_id") or ""),
+            str(msg.get("src_nickname") or ""),
+        ):
+            for tok in _normalize_mobile_viewer_aliases(candidate_id):
+                if tok not in relay_bound_idents:
+                    relay_bound_idents.append(tok)
+        relay_bound_idents.append(f"spki:{viewer_spki_sha256}")
+
+        nick_idents = list(_normalize_mobile_viewer_aliases(viewer_nick))
+        src_did_low = str(msg.get("src_device_id") or "").strip().lower()
+        is_secondary_mobile_prefix = src_did_low.startswith("mobile:")
+
+        def _resolve_single_named_key(tokens: list[str]) -> tuple[bool, bytes | None]:
+            matched_any = False
+            chosen: bytes | None = None
+            for tok in tokens:
+                if tok in all_named_idents:
+                    matched_any = True
+                    nk = named_keys.get(tok)
+                    if nk is not None:
+                        if chosen is None:
+                            chosen = nk
+                        elif not hmac.compare_digest(chosen, nk):
+                            return True, None
+            return matched_any, chosen
+
+        relay_matched_named, relay_named_key = _resolve_single_named_key(relay_bound_idents)
+        nick_matched_named, nick_named_key = _resolve_single_named_key(nick_idents)
+
+        selected_key: bytes | None = None
+        if relay_matched_named or nick_matched_named or is_secondary_mobile_prefix:
+            if relay_matched_named and nick_matched_named:
+                if (
+                    relay_named_key is None
+                    or nick_named_key is None
+                    or not hmac.compare_digest(relay_named_key, nick_named_key)
+                ):
+                    return {
+                        "ok": False,
+                        "request_id": req_id,
+                        "error_code": "STREAM_CERT_AUTH_MAC_INVALID",
+                        "error": "Caller identity conflicts with requested named mobile device",
+                    }
+                selected_key = relay_named_key
+            elif relay_matched_named:
+                selected_key = relay_named_key
+            elif nick_matched_named:
+                selected_key = nick_named_key
+            if selected_key is None:
+                return {
+                    "ok": False,
+                    "request_id": req_id,
+                    "error_code": "STREAM_CERT_REVOKED",
+                    "error": "Named mobile device is revoked, inactive, or missing valid isolated pairing vault",
+                }
+        else:
+            selected_key = primary_key
+
+        mac_msg = (
+            f"CHAOS_STREAM_CERT_REQ|v1|{viewer_nick}|{viewer_spki_sha256}|{nonce}|{ts_ms}"
+        ).encode("utf-8")
+        expected_mac = hmac.new(selected_key, mac_msg, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(auth_mac_hex, expected_mac):
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": "STREAM_CERT_AUTH_MAC_INVALID",
+                "error": "HMAC-SHA256 auth_mac_hex verification failed",
+            }
+
+        try:
+            self.daemon._stream_cert_req_replay_cache.check_and_record(
+                f"cert_req:{viewer_spki_sha256}:{nonce}",
+                now_ms=now_ms,
+                ttl_ms=_STREAM_CERT_REQ_MAX_SKEW_MS * 2,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": str(getattr(exc, "code", "STREAM_CERT_REQ_REPLAYED")),
+                "error": scrub_sensitive_telemetry(str(exc)),
+            }
+
+        try:
+            cert = cc.issue_peer_stream_cert(
+                owner_priv_pem=owner_priv_pem,
+                owner_spki_pem=_spki_b64_to_pem(owner_pub_spki_b64),
+                viewer_device_spki_pem=viewer_spki_pem,
+                host_scope="*",
+                ttl_ms=_STREAM_CERT_DEFAULT_TTL_MS,
+                cert_epoch=eff_min_cert_epoch,
+                now_ms=now_ms,
+            )
+        except Exception as exc:
+            return {
+                "ok": False,
+                "request_id": req_id,
+                "error_code": str(getattr(exc, "code", "STREAM_CERT_ISSUE_FAILED")),
+                "error": scrub_sensitive_telemetry(str(exc)),
+            }
+        return {
+            "ok": True,
+            "request_id": req_id,
+            "peer_stream_cert": cert,
+        }
+
+    def _resolve_viewer_e2ee_keys_sync(self, viewers: list[str]) -> dict[str, bytes]:
+        """Resolve per-viewer 32-byte E2EE key (primary vs active named-device isolated vault)."""
+        with self.daemon._state_lock:
+            self.daemon.registry.reload()
+            owner_hash = str(self.daemon.vault["owner_hash"])
+            primary_key = bytes(self.daemon.vault["e2ee_master_key"])
+            viewer_meta = {k: dict(v) for k, v in self.daemon._mirror_viewer_meta.items()}
+            named_keys, all_named_idents = _load_named_mobile_e2ee_keys(
+                self.daemon.secrets_dir,
+                self.daemon.registry,
+                owner_hash=owner_hash,
+                primary_key=primary_key,
+            )
+        resolved: dict[str, bytes] = {}
+        for viewer in viewers:
+            meta = viewer_meta.get(viewer) or {}
+            tokens: list[str] = list(_normalize_mobile_viewer_aliases(viewer))
+            subslot = str(meta.get("subslot_device_id") or "").strip().lower()
+            if subslot:
+                for tok in _normalize_mobile_viewer_aliases(subslot):
+                    if tok not in tokens:
+                        tokens.append(tok)
+            spki_sha = str(meta.get("spki_sha256") or "").strip().lower()
+            if _HEX64_RE.fullmatch(spki_sha):
+                tokens.append(f"spki:{spki_sha}")
+            is_secondary_prefix = str(viewer or "").strip().lower().startswith("mobile:")
+            if any(tok in all_named_idents for tok in tokens) or is_secondary_prefix:
+                for tok in tokens:
+                    nk = named_keys.get(tok)
+                    if nk is not None:
+                        resolved[viewer] = nk
+                        break
+            else:
+                resolved[viewer] = primary_key
+        return resolved
+
     def _verify_stream_message_sync(self, mtype: str, msg: dict[str, Any]) -> dict[str, Any]:
         """Verify WS `stream.*` auth on the exec thread with registry reload and revocation checks."""
         with self.daemon._state_lock:
@@ -1419,6 +1915,7 @@ class DesktopRelayWsClient:
 
     async def _stream_pump_loop(self, writer: asyncio.StreamWriter) -> None:
         start_epoch = int(self.daemon.epoch_guard.current())
+        first_tick = True
         try:
             while not writer.is_closing() and not self._revoked:
                 with self.daemon._state_lock:
@@ -1436,8 +1933,9 @@ class DesktopRelayWsClient:
                 frame_res = await self.daemon._run_on_exec_thread(
                     self.daemon.handle_mirror_command,
                     "stream.frame",
-                    {"display_id": disp_id},
+                    {"display_id": disp_id, "force": first_tick},
                 )
+                first_tick = False
                 if (
                     isinstance(frame_res, dict)
                     and frame_res.get("ok") is True
@@ -1450,13 +1948,18 @@ class DesktopRelayWsClient:
                     )
                     ts_ms = int(frame_res.get("ts_ms") or int(time.time() * 1000))
                     raw_png = base64.b64decode(str(frame_res["frame_b64"]))
-                    e2ee_key = self.daemon.vault["e2ee_master_key"]
-                    iv = os.urandom(12)
+                    viewer_keys = await self.daemon._run_on_exec_thread(
+                        self._resolve_viewer_e2ee_keys_sync, viewers
+                    )
                     aad = f"stream.frame|{src_id}|{disp_id}|{ts_ms}".encode("utf-8")
-                    ct, tag = cc.aes256_gcm_encrypt(e2ee_key, iv, raw_png, aad)
-                    e2ee_nonce_b64 = base64.b64encode(iv).decode("ascii")
-                    e2ee_ct_b64 = base64.b64encode(ct + tag).decode("ascii")
                     for viewer in viewers:
+                        e2ee_key = viewer_keys.get(viewer)
+                        if not e2ee_key or len(e2ee_key) != 32:
+                            continue
+                        iv = os.urandom(12)
+                        ct, tag = cc.aes256_gcm_encrypt(e2ee_key, iv, raw_png, aad)
+                        e2ee_nonce_b64 = base64.b64encode(iv).decode("ascii")
+                        e2ee_ct_b64 = base64.b64encode(ct + tag).decode("ascii")
                         await self._send_json(
                             writer,
                             {
@@ -1744,6 +2247,27 @@ class DesktopRelayWsClient:
                         task = asyncio.create_task(self._handle_rpc_task(writer, req_id, msg.get("payload")))
                         self._rpc_tasks.add(task)
                         task.add_done_callback(self._rpc_tasks.discard)
+                elif mtype == "stream.cert_request":
+                    relay_src_id = (
+                        str(getattr(self, "_relay_device_id", "") or "").strip()
+                        or f"slot:desktop:{self.daemon.nickname}"
+                    )
+                    cert_res = await self.daemon._run_on_exec_thread(
+                        self._handle_stream_cert_request_sync, msg
+                    )
+                    reply: dict[str, Any] = {
+                        "type": "stream.cert_response",
+                        "ok": bool(cert_res.get("ok")),
+                        "src_device_id": relay_src_id,
+                        "dst_device_id": str(msg.get("src_device_id") or ""),
+                        "request_id": str(cert_res.get("request_id") or msg.get("request_id") or ""),
+                    }
+                    if cert_res.get("ok"):
+                        reply["peer_stream_cert"] = cert_res["peer_stream_cert"]
+                    else:
+                        reply["error_code"] = str(cert_res.get("error_code") or "STREAM_CERT_REQUEST_DENIED")
+                        reply["error"] = str(cert_res.get("error") or "Stream certificate request denied")
+                    await self._send_json(writer, reply)
                 elif mtype in ("stream.start", "stream.stop", "stream.frame", "stream.input", "stream.status"):
                     if mtype in ("stream.frame", "stream.status"):
                         # Never echo received stream.frame or relay stream.status ACKs back to relay.
@@ -2153,6 +2677,7 @@ class StandaloneDesktopDaemon:
 
         self.replay_cache = cc.BoundedReplayCache(max_entries=1024)
         self._stream_pop_replay_cache = cc.TtlStreamPopReplayCache(max_entries=4096)
+        self._stream_cert_req_replay_cache = cc.TtlStreamPopReplayCache(max_entries=4096)
         self.learning = LearningEngine(self.secrets_dir / "learning")
         self.idle_timeout_s = float(idle_timeout_s)
         sanitized_bt = _sanitize_positive_timeout_ms(batch_timeout_ms)
@@ -2263,6 +2788,7 @@ class StandaloneDesktopDaemon:
         self._mirror_active: bool = False
         self._mirror_fps: int = 0
         self._mirror_viewers: set[str] = set()
+        self._mirror_viewer_meta: dict[str, dict[str, str]] = {}
         self._mirror_active_writer: str | None = None
         self._mirror_active_writer_spki: str | None = None
         self._mirror_pipeline: dict[str, Any] | None = None
@@ -2543,14 +3069,22 @@ class StandaloneDesktopDaemon:
                             "error": "Caller SPKI does not match active control writer",
                         }
                 self._mirror_viewers.add(viewer)
+                raw_vspki = step.get("_verified_viewer_spki_sha256")
+                clean_vspki = (
+                    raw_vspki.strip().lower()
+                    if isinstance(raw_vspki, str) and raw_vspki.strip()
+                    else ""
+                )
+                clean_vsubslot = str(
+                    step.get("src_subslot_device_id") or step.get("subslot_device_id") or ""
+                ).strip()
+                self._mirror_viewer_meta[viewer] = {
+                    "spki_sha256": clean_vspki,
+                    "subslot_device_id": clean_vsubslot,
+                }
                 if req_ctrl:
                     self._mirror_active_writer = viewer
-                    raw_vspki = step.get("_verified_viewer_spki_sha256")
-                    self._mirror_active_writer_spki = (
-                        raw_vspki.strip().lower()
-                        if isinstance(raw_vspki, str) and raw_vspki.strip()
-                        else None
-                    )
+                    self._mirror_active_writer_spki = clean_vspki or None
                     self.mirror_arbiter.generation_epoch = int(self.epoch_guard.current())
                     self.mirror_arbiter.remote_control_active = True
                 self._mirror_active = req_fps > 0
@@ -2596,11 +3130,13 @@ class StandaloneDesktopDaemon:
                                 "error": "Caller SPKI does not match active control writer",
                             }
                     self._mirror_viewers.discard(viewer)
+                    self._mirror_viewer_meta.pop(viewer, None)
                     if self._mirror_active_writer == viewer:
                         self._mirror_active_writer = None
                         self._mirror_active_writer_spki = None
                 else:
                     self._mirror_viewers.clear()
+                    self._mirror_viewer_meta.clear()
                     self._mirror_active_writer = None
                     self._mirror_active_writer_spki = None
                 if not self._mirror_viewers:
