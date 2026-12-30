@@ -208,7 +208,7 @@ def audit_neutrality(repo_root: Path) -> list[str]:
         if not fpath.is_file():
             continue
         # Skip binary font/image assets
-        if fpath.suffix.lower() in {".ttf", ".woff2", ".png", ".jpg", ".jpeg", ".ico", ".jar"}:
+        if fpath.suffix.lower() in {".ttf", ".woff2", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".jar"}:
             continue
 
         txt = fpath.read_text(encoding="utf-8", errors="ignore")

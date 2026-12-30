@@ -1,0 +1,506 @@
+name: iOS Simulator Demo GIF Capture (macos-15)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/ios-simulator-demo.yml"
+      - "ios-app/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ios-simulator-demo:
+    name: Capture Real iOS Simulator Demo GIF & Preview (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify ios-app xtool package & Caliber v2.1 invariants
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_ios_xtool_package.py
+          python3 scripts/ci/check_zero_pii.py
+          (cd ios-app && swift test)
+
+      - name: Ensure xcodegen and ffmpeg are installed
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          set -euo pipefail
+          MISSING=()
+          command -v xcodegen >/dev/null 2>&1 || MISSING+=(xcodegen)
+          command -v ffmpeg >/dev/null 2>&1 || MISSING+=(ffmpeg)
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            brew install "${MISSING[@]}"
+          fi
+          xcodegen --version
+          ffmpeg -version | head -n 2
+
+      - name: Boot iPhone Simulator & prepare clean Apple demo status bar
+        id: sim
+        run: |
+          set -euo pipefail
+          UDID="$(python3 - <<'PY'
+          import json, subprocess, sys
+
+          raw = subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "-j"],
+              text=True,
+          )
+          data = json.loads(raw)
+          candidates = []
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for dev in devices:
+                  if not dev.get("isAvailable", False):
+                      continue
+                  name = dev.get("name", "")
+                  if not name.startswith("iPhone"):
+                      continue
+                  rank = 50
+                  if name == "iPhone 16":
+                      rank = 0
+                  elif name == "iPhone 16 Pro":
+                      rank = 1
+                  elif name == "iPhone 15":
+                      rank = 2
+                  elif name == "iPhone 15 Pro":
+                      rank = 3
+                  elif "Plus" not in name and "Max" not in name and "SE" not in name:
+                      rank = 10
+                  candidates.append((rank, runtime, name, dev["udid"]))
+          if not candidates:
+              raise SystemExit("No available iPhone Simulator runtime found")
+          candidates.sort(key=lambda item: (item[0], item[1]))
+          chosen = candidates[0]
+          print(f"Selected simulator: {chosen[2]} ({chosen[1]}) -> {chosen[3]}", file=sys.stderr)
+          print(chosen[3])
+          PY
+          )"
+          echo "udid=${UDID}" >> "$GITHUB_OUTPUT"
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool true || true
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          # Light system appearance contrasts sharply with Chaos Control's forced Caliber dark mode.
+          xcrun simctl ui "$UDID" appearance light || true
+          xcrun simctl status_bar "$UDID" override \
+            --time "9:41" \
+            --dataNetwork wifi \
+            --wifiMode active \
+            --wifiBars 3 \
+            --cellularMode active \
+            --cellularBars 4 \
+            --batteryState charged \
+            --batteryLevel 100
+
+      - name: Generate ephemeral Simulator Xcode project & build-for-testing (zero secrets)
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          PROJ_DIR="$RUNNER_TEMP/ios-demo-proj"
+          rm -rf "$PROJ_DIR"
+          mkdir -p "$PROJ_DIR/UITests" "$PROJ_DIR/Sources"
+          cp -R "$GITHUB_WORKSPACE/ios-app/Sources/ChaosControlCore" "$PROJ_DIR/Sources/ChaosControlCore"
+          cp -R "$GITHUB_WORKSPACE/ios-app/Sources/ChaosControlApp" "$PROJ_DIR/Sources/ChaosControlApp"
+
+          python3 - "$GITHUB_WORKSPACE/ios-app/Support/Info.xtool.plist" "$PROJ_DIR/Info.plist" <<'PY'
+          import plistlib, sys
+
+          src, dst = sys.argv[1], sys.argv[2]
+          with open(src, "rb") as fh:
+              data = plistlib.load(fh)
+          data.pop("DTPlatformName", None)
+          data["CFBundleExecutable"] = "$(EXECUTABLE_NAME)"
+          with open(dst, "wb") as fh:
+              plistlib.dump(data, fh)
+          PY
+
+          cat > "$PROJ_DIR/UITests/ChaosControlDemoUITests.swift" <<'SWIFT'
+          import XCTest
+
+          @MainActor
+          final class ChaosControlDemoUITests: XCTestCase {
+              override func setUpWithError() throws {
+                  continueAfterFailure = false
+              }
+
+              func testCaptureCaliberRelayStagingDemo() throws {
+                  let app = XCUIApplication()
+                  app.launch()
+
+                  let pairingHeading = app.staticTexts["Relay & E2EE Pairing"]
+                  XCTAssertTrue(pairingHeading.waitForExistence(timeout: 20), "Chaos Control UI did not appear")
+                  Thread.sleep(forTimeInterval: 1.4)
+
+                  let relayField = app.textFields.element(boundBy: 0)
+                  XCTAssertTrue(relayField.waitForExistence(timeout: 10), "Relay URL field missing")
+                  relayField.tap()
+                  Thread.sleep(forTimeInterval: 0.35)
+                  relayField.typeText("wss://relay.example.com/ws")
+                  Thread.sleep(forTimeInterval: 0.45)
+
+                  if app.keyboards.buttons["Return"].exists {
+                      app.keyboards.buttons["Return"].tap()
+                  } else if app.keyboards.buttons["return"].exists {
+                      app.keyboards.buttons["return"].tap()
+                  } else {
+                      relayField.typeText("\n")
+                  }
+                  Thread.sleep(forTimeInterval: 0.35)
+
+                  let stageButton = app.buttons["Validate & Stage Relay"]
+                  XCTAssertTrue(stageButton.waitForExistence(timeout: 10), "Validate & Stage Relay CTA missing")
+                  stageButton.tap()
+
+                  let readyBanner = app.staticTexts["Ready · Relay"]
+                  XCTAssertTrue(readyBanner.waitForExistence(timeout: 10), "Transport banner did not transition to Ready · Relay")
+                  Thread.sleep(forTimeInterval: 2.0)
+
+                  let scroll = app.scrollViews.firstMatch
+                  if scroll.exists {
+                      scroll.swipeUp()
+                      Thread.sleep(forTimeInterval: 1.2)
+                      scroll.swipeDown()
+                      Thread.sleep(forTimeInterval: 1.0)
+                  }
+              }
+          }
+          SWIFT
+
+          cat > "$PROJ_DIR/project.yml" <<YAML
+          name: ChaosControlDemo
+          options:
+            bundleIdPrefix: org.automatest
+            deploymentTarget:
+              iOS: "17.0"
+          targets:
+            ChaosControlCore:
+              type: library.static
+              platform: iOS
+              sources:
+                - path: Sources/ChaosControlCore
+              settings:
+                base:
+                  SWIFT_VERSION: "6.0"
+                  PRODUCT_MODULE_NAME: ChaosControlCore
+                  CODE_SIGN_IDENTITY: "-"
+                  CODE_SIGNING_REQUIRED: "NO"
+                  CODE_SIGNING_ALLOWED: "YES"
+            ChaosControlApp:
+              type: application
+              platform: iOS
+              sources:
+                - path: Sources/ChaosControlApp
+              dependencies:
+                - target: ChaosControlCore
+              settings:
+                base:
+                  SWIFT_VERSION: "6.0"
+                  PRODUCT_BUNDLE_IDENTIFIER: org.automatest.chaoscontrol
+                  PRODUCT_NAME: ChaosControlApp
+                  INFOPLIST_FILE: Info.plist
+                  GENERATE_INFOPLIST_FILE: "NO"
+                  CODE_SIGN_IDENTITY: "-"
+                  CODE_SIGNING_REQUIRED: "NO"
+                  CODE_SIGNING_ALLOWED: "YES"
+                  TARGETED_DEVICE_FAMILY: "1"
+            ChaosControlDemoUITests:
+              type: bundle.ui-testing
+              platform: iOS
+              sources:
+                - path: UITests
+              dependencies:
+                - target: ChaosControlApp
+              settings:
+                base:
+                  SWIFT_VERSION: "6.0"
+                  TEST_TARGET_NAME: ChaosControlApp
+                  GENERATE_INFOPLIST_FILE: "YES"
+                  CODE_SIGN_IDENTITY: "-"
+                  CODE_SIGNING_REQUIRED: "NO"
+                  CODE_SIGNING_ALLOWED: "YES"
+                  TARGETED_DEVICE_FAMILY: "1"
+          schemes:
+            ChaosControlApp:
+              build:
+                targets:
+                  ChaosControlApp: all
+                  ChaosControlDemoUITests: [test]
+              test:
+                targets:
+                  - ChaosControlDemoUITests
+          YAML
+
+          (
+            cd "$PROJ_DIR"
+            xcodegen generate
+            python3 -c 'import plistlib; d = plistlib.load(open("Info.plist", "rb")); assert "UILaunchScreen" in d, f"UILaunchScreen missing: {list(d)}"'
+            xcodebuild build-for-testing \
+              -project ChaosControlDemo.xcodeproj \
+              -scheme ChaosControlApp \
+              -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+              -derivedDataPath "$RUNNER_TEMP/ios-demo-dd" \
+              CODE_SIGN_IDENTITY="-" \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGNING_ALLOWED=YES \
+              | tail -n 80
+          )
+
+      - name: Record real Simulator UI flow & render <= 1.5 MB GIF + preview PNG
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/ios-demo-media"
+          mkdir -p "$OUT_DIR"
+          RAW_MP4="$OUT_DIR/raw-simulator.mp4"
+
+          # Pre-warm app launch once before recording to avoid cold shader stutter.
+          APP_BUNDLE="$(find "$RUNNER_TEMP/ios-demo-dd/Build/Products" -maxdepth 3 -name 'ChaosControlApp.app' | head -n 1)"
+          test -d "$APP_BUNDLE"
+          xcrun simctl install "$SIM_UDID" "$APP_BUNDLE"
+          xcrun simctl launch "$SIM_UDID" org.automatest.chaoscontrol || true
+          sleep 2
+          xcrun simctl io "$SIM_UDID" screenshot "$OUT_DIR/initial-raw.png"
+          xcrun simctl terminate "$SIM_UDID" org.automatest.chaoscontrol || true
+          sleep 0.5
+
+          # Record real Simulator H.264 video while driving XCUITest, then finalize cleanly with SIGINT.
+          xcrun simctl io "$SIM_UDID" recordVideo --codec=h264 --force "$RAW_MP4" >"$OUT_DIR/record.log" 2>&1 &
+          REC_PID=$!
+          sleep 0.6
+
+          TEST_RC=0
+          xcodebuild test-without-building \
+            -project "$RUNNER_TEMP/ios-demo-proj/ChaosControlDemo.xcodeproj" \
+            -scheme ChaosControlApp \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -derivedDataPath "$RUNNER_TEMP/ios-demo-dd" \
+            -only-testing:ChaosControlDemoUITests/ChaosControlDemoUITests/testCaptureCaliberRelayStagingDemo \
+            || TEST_RC=$?
+
+          kill -INT "$REC_PID" 2>/dev/null || true
+          for _ in $(seq 1 30); do
+            if ! kill -0 "$REC_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          wait "$REC_PID" || true
+
+          if [ "$TEST_RC" -ne 0 ]; then
+            echo "UITest failed with exit code $TEST_RC" >&2
+            cat "$OUT_DIR/record.log" || true
+            exit "$TEST_RC"
+          fi
+
+          test -s "$RAW_MP4"
+
+          python3 - "$RAW_MP4" "$OUT_DIR" <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          raw_mp4 = Path(sys.argv[1])
+          out_dir = Path(sys.argv[2])
+          max_gif_bytes = 1_500_000
+
+          probe = json.loads(
+              subprocess.check_output(
+                  [
+                      "ffprobe",
+                      "-v",
+                      "error",
+                      "-show_entries",
+                      "format=duration",
+                      "-of",
+                      "json",
+                      str(raw_mp4),
+                  ],
+                  text=True,
+              )
+          )
+          duration = float(probe["format"]["duration"])
+          print(f"Raw MP4 duration: {duration:.2f}s")
+
+          # Detect Caliber obsidian (#0F172A) + crimson CTA (#E11D48) frames to auto-trim Home Screen.
+          w, h, sample_fps = 64, 128, 10
+          frame_bytes = w * h * 3
+          proc = subprocess.Popen(
+              [
+                  "ffmpeg",
+                  "-v",
+                  "error",
+                  "-i",
+                  str(raw_mp4),
+                  "-vf",
+                  f"fps={sample_fps},scale={w}:{h}",
+                  "-f",
+                  "rawvideo",
+                  "-pix_fmt",
+                  "rgb24",
+                  "-",
+              ],
+              stdout=subprocess.PIPE,
+          )
+          assert proc.stdout is not None
+          app_frames: list[int] = []
+          idx = 0
+          while True:
+              buf = proc.stdout.read(frame_bytes)
+              if len(buf) < frame_bytes:
+                  break
+              obs = 0
+              crimson = 0
+              for off in range(0, frame_bytes, 3):
+                  r, g, b = buf[off], buf[off + 1], buf[off + 2]
+                  if 8 <= r <= 38 and 14 <= g <= 52 and 28 <= b <= 78:
+                      obs += 1
+                  elif r >= 180 and g <= 75 and b <= 105:
+                      crimson += 1
+              if obs >= (w * h * 0.35) and crimson >= 8:
+                  app_frames.append(idx)
+              idx += 1
+          proc.wait()
+
+          if len(app_frames) >= 15:
+              # Trim 1 frame inside edges to guarantee zero launch/exit transition artifacts.
+              start_t = max(0.0, (app_frames[0] + 1) / sample_fps)
+              end_t = min(duration, (app_frames[-1]) / sample_fps)
+          else:
+              print(f"Warning: only {len(app_frames)} Caliber frames detected; using fallback window.")
+              start_t = max(0.0, duration - 8.5)
+              end_t = duration
+
+          clip_dur = max(1.0, end_t - start_t)
+          print(f"Trimmed window: start={start_t:.2f}s end={end_t:.2f}s dur={clip_dur:.2f}s (matched {len(app_frames)}/{idx} frames)")
+
+          trimmed_mp4 = out_dir / "trimmed.mp4"
+          subprocess.check_call(
+              [
+                  "ffmpeg",
+                  "-y",
+                  "-v",
+                  "error",
+                  "-ss",
+                  f"{start_t:.3f}",
+                  "-t",
+                  f"{clip_dur:.3f}",
+                  "-i",
+                  str(raw_mp4),
+                  "-c:v",
+                  "libx264",
+                  "-pix_fmt",
+                  "yuv420p",
+                  str(trimmed_mp4),
+              ]
+          )
+
+          # Extract crisp preview PNG during the keyboard-free staged "Ready · Relay" beat.
+          preview_t = max(0.0, clip_dur - 4.0)
+          preview_png = out_dir / "ios-preview.png"
+          subprocess.check_call(
+              [
+                  "ffmpeg",
+                  "-y",
+                  "-v",
+                  "error",
+                  "-ss",
+                  f"{preview_t:.3f}",
+                  "-i",
+                  str(trimmed_mp4),
+                  "-frames:v",
+                  "1",
+                  "-vf",
+                  "scale=420:-1:flags=lanczos",
+                  str(preview_png),
+              ]
+          )
+
+          # Render 2-pass palette GIF, guaranteeing <= 1.5 MB.
+          gif_out = out_dir / "ios-demo.gif"
+          palette_png = out_dir / "palette.png"
+          profiles = [
+              (360, 10),
+              (360, 8),
+              (340, 7),
+              (320, 6),
+              (280, 5),
+          ]
+          chosen = None
+          for width, fps in profiles:
+              vf_base = f"fps={fps},scale={width}:-1:flags=lanczos"
+              subprocess.check_call(
+                  [
+                      "ffmpeg",
+                      "-y",
+                      "-v",
+                      "error",
+                      "-i",
+                      str(trimmed_mp4),
+                      "-vf",
+                      f"{vf_base},palettegen=stats_mode=diff",
+                      str(palette_png),
+                  ]
+              )
+              subprocess.check_call(
+                  [
+                      "ffmpeg",
+                      "-y",
+                      "-v",
+                      "error",
+                      "-i",
+                      str(trimmed_mp4),
+                      "-i",
+                      str(palette_png),
+                      "-lavfi",
+                      f"{vf_base}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
+                      "-loop",
+                      "0",
+                      str(gif_out),
+                  ]
+              )
+              size = gif_out.stat().st_size
+              print(f"GIF attempt width={width} fps={fps} -> {size} bytes")
+              if size <= max_gif_bytes:
+                  chosen = (width, fps, size)
+                  break
+
+          if chosen is None:
+              raise SystemExit(f"Failed to compress ios-demo.gif under {max_gif_bytes} bytes")
+
+          print(f"[PASS] ios-demo.gif={chosen[2]} bytes ({chosen[0]}px@{chosen[1]}fps), ios-preview.png={preview_png.stat().st_size} bytes")
+          PY
+
+          ls -lh "$OUT_DIR/ios-demo.gif" "$OUT_DIR/ios-preview.png"
+
+      - name: Upload iOS Simulator Demo GIF & Preview PNG artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ios-simulator-demo-media
+          path: |
+            ${{ runner.temp }}/ios-demo-media/ios-demo.gif
+            ${{ runner.temp }}/ios-demo-media/ios-preview.png
+          retention-days: 7

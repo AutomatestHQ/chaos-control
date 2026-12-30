@@ -12,6 +12,13 @@ Zero-trust, multi-device, zero-popup background automation monorepo (`Automatest
 
 > **Release status:** Current codebase baseline is **`v4.0.3`** (Android `versionCode=38`), adopting the **Caliber Design System v2.0** (`caliber-v1` pure-symbol interlocking clasp + diamond lock mark; see [docs/brand/BRAND.md](docs/brand/BRAND.md)) while preserving `org.automatest.chaoscontrol` `applicationId`, RSA-4096 signing continuity, and `MAX_APPROVALS = 1`. Signed release [`v4.0.0`](https://github.com/AutomatestHQ/chaos-control/releases/tag/v4.0.0) (`versionCode=35`, commit `1c48df7`) remains published with GitHub Release assets and `SHA256SUMS.txt`. `#57` Render cutover is closed (archived `MohabMohie/chaos-control-relay` kept intact per owner decision 2026-12-20). The `main-protection` ruleset is active. Legacy `MohabMohie/chaos-control` stays private and is archived permanently. See [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md) for the `#31` hardening review summary, reproducible asset checksums, and checklists.
 
+## Live Mobile Demos (Caliber Design System v2.1)
+
+| Android (OnePlus 13) | iOS (iPhone Simulator · xtool) |
+| :---: | :---: |
+| ![Chaos Control Android demo on OnePlus 13](docs/media/android-demo.gif)<br>[Preview PNG](docs/media/android-preview.png) | ![Chaos Control iOS demo on iPhone Simulator](docs/media/ios-demo.gif)<br>[Preview PNG](docs/media/ios-preview.png) |
+| Real OnePlus 13 (`1080×2376`): Shizuku VirtualDisplay engine, live `CONNECTED · Tunnel` relay toggles & dual-mode Obsidian/Light Caliber v2.1 theme switching. | Real iPhone 16 Simulator (`.github/workflows/ios-simulator-demo.yml`, zero Apple secrets): native SwiftUI `ios-app` staging `wss://relay.example.com/ws` → `Ready · Relay` & Single-Upfront Approval Gate (`MAX_APPROVALS = 1`). |
+
 ## Architecture Overview (`v4.0.3` + `Relay v1.3.0`)
 
 <p align="center">
