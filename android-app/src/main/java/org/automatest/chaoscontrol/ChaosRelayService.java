@@ -319,10 +319,17 @@ public final class ChaosRelayService extends Service {
 
     static String activeRelayDeviceIdOrNick(Context ctx) {
         String did = activeRelayDeviceIdRef;
-        if (did != null && !did.trim().isEmpty()) {
+        String nick = ctx != null ? ChaosConfigStore.get(ctx).deviceNickname() : "";
+        if (did != null && ChaosEnvelopeVerifier.isValidStreamTargetHost(did.trim())) {
             return did.trim();
         }
-        return ctx != null ? ChaosConfigStore.get(ctx).deviceNickname() : "";
+        if (nick != null && ChaosEnvelopeVerifier.isValidStreamTargetHost(nick.trim())) {
+            return nick.trim();
+        }
+        if ((did == null || did.trim().isEmpty()) && (nick == null || nick.trim().isEmpty())) {
+            return "";
+        }
+        return ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(did, nick);
     }
 
     static boolean hasValidPeerStreamCert(Context ctx) {
@@ -415,14 +422,21 @@ public final class ChaosRelayService extends Service {
         if (ctx == null || activeSocketRef == null) {
             return false;
         }
+        final String canonicalTargetHost = (targetHost == null || targetHost.trim().isEmpty())
+                ? ""
+                : ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(targetHost, "");
         try {
-            if (hasValidPeerStreamCert(ctx, targetHost)) {
+            if (hasValidPeerStreamCert(ctx, canonicalTargetHost)) {
                 return false;
             }
             ChaosConfigStore cfg = ChaosConfigStore.get(ctx);
             byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
             if (e2eeKey == null || e2eeKey.length != 32) {
                 Log.w(LOG_TAG, "Cannot request peer_stream_cert: E2EE master key unavailable");
+                ShizukuBridgeManager.get(ctx).appendLog(
+                        AuditLogBuffer.Category.SECURITY,
+                        AuditLogBuffer.Level.ERROR,
+                        "Stream cert request failed: E2EE master key unavailable.");
                 return false;
             }
             KeyPair kp = getOrCreateDeviceStreamKeyPair();
@@ -434,13 +448,18 @@ public final class ChaosRelayService extends Service {
                     kp,
                     e2eeKey,
                     cfg.deviceNickname(),
-                    targetHost,
+                    canonicalTargetHost,
                     reqId,
                     nonceHex,
                     System.currentTimeMillis());
             return sendStreamMessageAsync(req);
         } catch (Throwable t) {
             Log.w(LOG_TAG, "Failed requesting peer_stream_cert: " + t.getClass().getSimpleName());
+            ShizukuBridgeManager.get(ctx).appendLog(
+                    AuditLogBuffer.Category.ERRORS,
+                    AuditLogBuffer.Level.ERROR,
+                    "Stream cert request error: "
+                            + MultiTransportFailover.redactSensitive(AuditLogBuffer.formatRedactedThrowable(t)));
             return false;
         }
     }
@@ -470,6 +489,7 @@ public final class ChaosRelayService extends Service {
             long generationEpoch,
             JSONObject body
     ) throws Exception {
+        String canonicalHost = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(targetHost, "");
         JSONObject cert = getStoredPeerStreamCert(ctx);
         KeyPair kp = getOrCreateDeviceStreamKeyPair();
         byte[] spkiDer = kp.getPublic().getEncoded();
@@ -477,7 +497,7 @@ public final class ChaosRelayService extends Service {
         STREAM_NONCE_RNG.nextBytes(nonceBytes);
         String nonceHex = ChaosEnvelopeVerifier.sha256Hex(nonceBytes).substring(0, 32);
         return ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage(
-                cert, kp.getPrivate(), spkiDer, cmd, targetHost, generationEpoch,
+                cert, kp.getPrivate(), spkiDer, cmd, canonicalHost, generationEpoch,
                 nonceHex, System.currentTimeMillis(), body);
     }
 
@@ -518,6 +538,8 @@ public final class ChaosRelayService extends Service {
     ) {
         final int boundedFps = Math.max(1, Math.min(30, requestedFps));
         final long periodMs = Math.max(33L, Math.round(1000.0 / boundedFps));
+        final String canonicalHostId = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(hostTarget, replySrcId);
+        final String[] lastCaptureErrCode = new String[]{""};
         stopStreamFramePump();
         synchronized (streamPumpLock) {
             streamPumpLastFrameHash = "";
@@ -559,15 +581,35 @@ public final class ChaosRelayService extends Service {
                             streamPumpSecureNoticeSent = true;
                             JSONObject secStatus = new JSONObject()
                                     .put("type", "stream.status")
-                                    .put("src_device_id", replySrcId)
+                                    .put("src_device_id", canonicalHostId)
                                     .put("dst_device_id", dstViewerId)
-                                    .put("host_device_id", hostTarget)
+                                    .put("host_device_id", canonicalHostId)
                                     .put("payload", res);
                             sendStreamMessageAsync(secStatus);
                         }
                         return;
                     }
                     streamPumpSecureNoticeSent = false;
+                    if (!res.optBoolean("ok", true)) {
+                        String errCode = res.optString("error_code", "CAPTURE_ERROR");
+                        if (!errCode.equals(lastCaptureErrCode[0])) {
+                            lastCaptureErrCode[0] = errCode;
+                            mgr.appendLog(
+                                    AuditLogBuffer.Category.ERRORS,
+                                    AuditLogBuffer.Level.WARN,
+                                    "Stream frame pump capture error ("
+                                            + MultiTransportFailover.redactSensitive(errCode) + ").");
+                            JSONObject errStatus = new JSONObject()
+                                    .put("type", "stream.status")
+                                    .put("src_device_id", canonicalHostId)
+                                    .put("dst_device_id", dstViewerId)
+                                    .put("host_device_id", canonicalHostId)
+                                    .put("payload", res);
+                            sendStreamMessageAsync(errStatus);
+                        }
+                        return;
+                    }
+                    lastCaptureErrCode[0] = "";
                     String b64 = res.optString("jpeg_base64", res.optString("frame_b64", ""));
                     if (b64.isEmpty()) {
                         return;
@@ -581,13 +623,17 @@ public final class ChaosRelayService extends Service {
                     byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
                     if (e2eeKey == null || e2eeKey.length != 32) {
                         Log.w(LOG_TAG, "Skipping stream.frame: E2EE master key unavailable (Blind Relay forbids plaintext)");
+                        mgr.appendLog(
+                                AuditLogBuffer.Category.SECURITY,
+                                AuditLogBuffer.Level.ERROR,
+                                "Stream frame pump skipped frame: E2EE master key unavailable.");
                         return;
                     }
                     byte[] rawFrame = java.util.Base64.getDecoder().decode(b64);
                     byte[] iv = new byte[12];
                     STREAM_NONCE_RNG.nextBytes(iv);
                     String dispLabel = displayId >= 0 ? ("display-" + displayId) : "display-0";
-                    byte[] aad = ("stream.frame|" + replySrcId + "|" + dispLabel + "|" + tsMs)
+                    byte[] aad = ("stream.frame|" + canonicalHostId + "|" + dispLabel + "|" + tsMs)
                             .getBytes(StandardCharsets.UTF_8);
                     javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
                     cipher.init(
@@ -608,13 +654,18 @@ public final class ChaosRelayService extends Service {
                     res.put("sent_at_ms", tsMs);
                     JSONObject frameMsg = new JSONObject()
                             .put("type", "stream.frame")
-                            .put("src_device_id", replySrcId)
+                            .put("src_device_id", canonicalHostId)
                             .put("dst_device_id", dstViewerId)
-                            .put("host_device_id", replySrcId)
+                            .put("host_device_id", canonicalHostId)
                             .put("payload", res);
                     sendStreamMessageAsync(frameMsg);
                 } catch (Throwable t) {
                     Log.w(LOG_TAG, "Stream frame pump tick failed: " + t.getClass().getSimpleName());
+                    mgr.appendLog(
+                            AuditLogBuffer.Category.ERRORS,
+                            AuditLogBuffer.Level.ERROR,
+                            "Stream frame pump error: "
+                                    + MultiTransportFailover.redactSensitive(AuditLogBuffer.formatRedactedThrowable(t)));
                 }
             }, 0L, periodMs, TimeUnit.MILLISECONDS);
         }
@@ -1666,6 +1717,12 @@ public final class ChaosRelayService extends Service {
                     } catch (Throwable certErr) {
                         Log.w(LOG_TAG, "Failed verifying stream.cert_response: "
                                 + certErr.getClass().getSimpleName());
+                        mgr.appendLog(
+                                AuditLogBuffer.Category.SECURITY,
+                                AuditLogBuffer.Level.ERROR,
+                                "Stream cert verification failed: "
+                                        + MultiTransportFailover.redactSensitive(
+                                                AuditLogBuffer.formatRedactedThrowable(certErr)));
                     }
                 } else {
                     String errCode = msg.optString("error_code", "STREAM_CERT_REJECTED");
@@ -1712,15 +1769,36 @@ public final class ChaosRelayService extends Service {
                             hostTarget, localNick, localSpki, activeRelayDeviceId);
                     if (targetedAtSelf) {
                         final JSONObject streamMsg = msg;
-                        final String replyHostTarget = hostTarget;
-                        final String replySrcId = !activeRelayDeviceId.isEmpty() ? activeRelayDeviceId : localNick;
+                        final String replyHostTarget = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(
+                                hostTarget, localNick);
+                        final String replySrcId = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(
+                                activeRelayDeviceId, localNick);
+                        final int parsedDisplayId = OwnerPolicy.parseStreamDisplayIdForAndroidHost(
+                                streamMsg.opt("display_id"),
+                                streamMsg.optString("screen", "background"),
+                                streamMsg.optString("execution_surface", ""));
                         rpcPool.execute(() -> {
                             final String viewerSrcId = streamMsg.optString("src_device_id", "");
                             try {
+                                if ("stream.start".equals(type) || "stream.stop".equals(type)) {
+                                    mgr.appendLog(
+                                            AuditLogBuffer.Category.RPC,
+                                            AuditLogBuffer.Level.INFO,
+                                            "Incoming " + type + " from "
+                                                    + MultiTransportFailover.redactSensitive(viewerSrcId)
+                                                    + " -> " + replyHostTarget
+                                                    + (parsedDisplayId >= 0 ? (" (display-" + parsedDisplayId + ")") : " (bg)")
+                                                    + ".");
+                                }
                                 JSONObject res;
                                 JSONObject cleanStreamMsg = new JSONObject(streamMsg.toString());
                                 stripUntrustedOriginFlags(cleanStreamMsg);
                                 cleanStreamMsg.put("remote_origin", true);
+                                if (parsedDisplayId >= 0) {
+                                    cleanStreamMsg.put("display_id", parsedDisplayId);
+                                } else {
+                                    cleanStreamMsg.remove("display_id");
+                                }
                                 JSONObject peerCert = cleanStreamMsg.optJSONObject("peer_stream_cert");
                                 JSONObject streamPop = cleanStreamMsg.optJSONObject("stream_pop");
                                 if (peerCert != null || streamPop != null) {
@@ -1758,7 +1836,7 @@ public final class ChaosRelayService extends Service {
                                 }
                                 JSONObject reply = new JSONObject()
                                         .put("type", "stream.status")
-                                        .put("src_device_id", replySrcId)
+                                        .put("src_device_id", replyHostTarget)
                                         .put("dst_device_id", viewerSrcId)
                                         .put("host_device_id", replyHostTarget)
                                         .put("payload", res);
@@ -1775,7 +1853,7 @@ public final class ChaosRelayService extends Service {
                                             replyHostTarget,
                                             streamMsg.optInt("requested_fps", 30),
                                             streamMsg.optString("screen", "background"),
-                                            streamMsg.optInt("display_id", -1),
+                                            parsedDisplayId,
                                             streamMsg.optInt("max_width", 720),
                                             streamMsg.optInt("quality", 65));
                                 } else if ("stream.stop".equals(type)
@@ -1788,21 +1866,33 @@ public final class ChaosRelayService extends Service {
                             } catch (Throwable t) {
                                 String errMsg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
                                 Log.w(LOG_TAG, "Stream control " + type + " failed: " + errMsg);
+                                mgr.appendLog(
+                                        AuditLogBuffer.Category.ERRORS,
+                                        AuditLogBuffer.Level.ERROR,
+                                        "Stream control " + type + " failed: "
+                                                + MultiTransportFailover.redactSensitive(
+                                                        AuditLogBuffer.formatRedactedThrowable(t)));
                                 try {
                                     JSONObject errPayload = new JSONObject()
                                             .put("ok", false)
                                             .put("cmd", type)
                                             .put("error_code", errMsg.contains(":") ? errMsg.substring(0, errMsg.indexOf(':')).trim() : "STREAM_AUTH_ERROR")
-                                            .put("error", errMsg);
+                                            .put("error", MultiTransportFailover.redactSensitive(errMsg));
                                     JSONObject reply = new JSONObject()
                                             .put("type", "stream.status")
-                                            .put("src_device_id", replySrcId)
+                                            .put("src_device_id", replyHostTarget)
                                             .put("dst_device_id", viewerSrcId)
                                             .put("host_device_id", replyHostTarget)
                                             .put("payload", errPayload);
                                     sendStreamMessageAsync(reply);
                                 } catch (Exception replyErr) {
                                     Log.w(LOG_TAG, "Failed sending stream.status error: " + replyErr.getClass().getSimpleName());
+                                    mgr.appendLog(
+                                            AuditLogBuffer.Category.ERRORS,
+                                            AuditLogBuffer.Level.ERROR,
+                                            "Stream error reply failed: "
+                                                    + MultiTransportFailover.redactSensitive(
+                                                            AuditLogBuffer.formatRedactedThrowable(replyErr)));
                                 }
                             }
                         });

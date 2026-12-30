@@ -1516,17 +1516,28 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                                 applyRefreshActionTransition(settled, null);
                             }
                         });
-                    } else if (userInitiated) {
+                    } else {
                         final String errTag = "HTTP " + status;
-                        runOnUiThread(() -> {
-                            if (isFinishing() || isDestroyed()) return;
-                            renderConnectedDevicesUi();
-                            CaliberAsyncAction.TransitionResult errTr = refreshAction.completeError(
-                                    actionToken, errTag, System.currentTimeMillis(), isReducedMotionEnabled());
-                            applyRefreshActionTransition(errTr, () -> fetchConnectedDevicesAsync(true));
-                        });
+                        ShizukuBridgeManager.get(this).appendLog(
+                                AuditLogBuffer.Category.NETWORK,
+                                AuditLogBuffer.Level.ERROR,
+                                "Fleet devices refresh failed (" + MultiTransportFailover.redactSensitive(errTag) + ").");
+                        if (userInitiated) {
+                            runOnUiThread(() -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                renderConnectedDevicesUi();
+                                CaliberAsyncAction.TransitionResult errTr = refreshAction.completeError(
+                                        actionToken, errTag, System.currentTimeMillis(), isReducedMotionEnabled());
+                                applyRefreshActionTransition(errTr, () -> fetchConnectedDevicesAsync(true));
+                            });
+                        }
                     }
                 } catch (Throwable t) {
+                    ShizukuBridgeManager.get(this).appendLog(
+                            AuditLogBuffer.Category.NETWORK,
+                            AuditLogBuffer.Level.ERROR,
+                            "Fleet devices refresh error: "
+                                    + MultiTransportFailover.redactSensitive(AuditLogBuffer.formatRedactedThrowable(t)));
                     runOnUiThread(() -> {
                         if (isFinishing() || isDestroyed()) return;
                         hasServerSnapshot = false;
@@ -2145,6 +2156,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 try {
                     launchLiveScreenMirror(devId, nick, plat, transport);
                 } catch (Throwable t) {
+                    String safePeer = MultiTransportFailover.redactSensitive(
+                            (nick != null && !nick.trim().isEmpty()) ? nick.trim() : devId);
+                    ShizukuBridgeManager.get(this).appendLog(
+                            AuditLogBuffer.Category.ERRORS,
+                            AuditLogBuffer.Level.ERROR,
+                            "Mirror launch failed (" + safePeer + "): "
+                                    + MultiTransportFailover.redactSensitive(AuditLogBuffer.formatRedactedThrowable(t)));
                     mirrorAction.reset();
                     mirrorBtn.setText("Mirror & Control");
                     showCaliberToastBanner(
@@ -2219,9 +2237,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private void launchLiveScreenMirror(String deviceId, String nickname, String platform, String transport) {
         applyMotionPulse(fleetPeersContainer, CaliberMotionSpec.sharedElementMorph(isReducedMotionEnabled()));
+        String canonicalTargetHost = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(deviceId, nickname);
+        String displayNickname = (nickname != null && !nickname.trim().isEmpty())
+                ? nickname.trim()
+                : canonicalTargetHost;
         Intent i = new Intent(this, LiveScreenMirrorActivity.class);
-        i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_DEVICE_ID, deviceId);
-        i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_NICKNAME, nickname);
+        i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_DEVICE_ID, canonicalTargetHost);
+        i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_NICKNAME, displayNickname);
         i.putExtra(LiveScreenMirrorActivity.EXTRA_TARGET_PLATFORM, platform);
         String normTransport = transport == null ? "" : transport.toLowerCase(Locale.ROOT);
         String extraTransport = normTransport.contains("tunnel")
@@ -2250,6 +2272,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     });
                 } else {
                     final String err = resp.optString("error", "Peer " + action + " failed (HTTP " + code + ")");
+                    ShizukuBridgeManager.get(this).appendLog(
+                            AuditLogBuffer.Category.NETWORK,
+                            AuditLogBuffer.Level.ERROR,
+                            "Peer " + action + " failed (HTTP " + code + "): "
+                                    + MultiTransportFailover.redactSensitive(err));
                     runOnUiThread(() -> {
                         if (!isFinishing() && !isDestroyed()) {
                             Toast.makeText(this, err, Toast.LENGTH_LONG).show();
@@ -2257,9 +2284,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     });
                 }
             } catch (Throwable t) {
+                ShizukuBridgeManager.get(this).appendLog(
+                        AuditLogBuffer.Category.NETWORK,
+                        AuditLogBuffer.Level.ERROR,
+                        "Peer " + action + " failed: "
+                                + MultiTransportFailover.redactSensitive(AuditLogBuffer.formatRedactedThrowable(t)));
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
-                        Toast.makeText(this, "Peer " + action + " failed: " + t.getMessage(), Toast.LENGTH_SHORT).show();
+                        Toast.makeText(this, "Peer " + action + " failed " + CaliberAsyncAction.redactErrorTag(t), Toast.LENGTH_SHORT).show();
                     }
                 });
             }
