@@ -44,6 +44,8 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
     static final int WAN_IP_CONNECT_TIMEOUT_MS = 3_500;
     static final int WAN_TOTAL_CONNECT_CAP_MS = 7_000;
     static final int HANDSHAKE_SO_TIMEOUT_MS = 5_000;
+    static final int SO_TIMEOUT_MS = 65_000;
+    static final long STALE_IDLE_THRESHOLD_MS = 55_000L;
     private static final int MAX_CONNECT_IPS = 4;
 
     public interface AddressResolver {
@@ -70,6 +72,8 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
     private volatile InputStream in;
     private volatile OutputStream out;
     private volatile boolean closed = false;
+    private volatile long lastInboundMonoNs = 0L;
+    private volatile int readSoTimeoutMs = SO_TIMEOUT_MS;
 
     public Rfc6455TlsWebSocket(URI uri) {
         this(uri, null, false, DEFAULT_RESOLVER);
@@ -224,7 +228,8 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
             if (cancelled.get() || closed) {
                 throw new IOException("WebSocket connect cancelled");
             }
-            this.rawSocket.setSoTimeout(0);
+            this.rawSocket.setSoTimeout(this.readSoTimeoutMs);
+            this.lastInboundMonoNs = System.nanoTime();
             connected = true;
         } catch (IOException ex) {
             if (cancelled.get()) {
@@ -331,13 +336,19 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
                     }
                 }
 
+                if (opcode != 0x8) {
+                    this.lastInboundMonoNs = System.nanoTime();
+                }
+
                 if (opcode == 0x8) { // CLOSE
                     sendControlFrame(0x8, new byte[0]);
                     break;
                 } else if (opcode == 0x9) { // PING
                     sendControlFrame(0xA, payload);
                 } else if (opcode == 0xA) { // PONG
-                    // heartbeat ok
+                    // heartbeat ok (lastInboundMonoNs updated above)
+                } else if (opcode == 0x2) { // BINARY
+                    // binary frame observed (lastInboundMonoNs updated above)
                 } else if (opcode == 0x1 || opcode == 0x0) {
                     if (opcode == 0x1) {
                         fragBuf.reset();
@@ -459,6 +470,33 @@ public final class Rfc6455TlsWebSocket implements AutoCloseable {
     private static void safeClose(Socket s) {
         if (s != null) {
             try { s.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    public boolean isStale(long maxIdleMs) {
+        return isStale(maxIdleMs, System.nanoTime());
+    }
+
+    boolean isStale(long maxIdleMs, long nowMonoNs) {
+        long last = this.lastInboundMonoNs;
+        if (last == 0L || maxIdleMs <= 0L) {
+            return false;
+        }
+        return (nowMonoNs - last) > TimeUnit.MILLISECONDS.toNanos(maxIdleMs);
+    }
+
+    long lastInboundMonoNs() {
+        return this.lastInboundMonoNs;
+    }
+
+    void setReadSoTimeoutMs(int timeoutMs) {
+        this.readSoTimeoutMs = timeoutMs > 0 ? timeoutMs : SO_TIMEOUT_MS;
+    }
+
+    public void closeQuietly() {
+        try {
+            close();
+        } catch (Throwable ignored) {
         }
     }
 

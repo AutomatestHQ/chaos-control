@@ -7929,6 +7929,17 @@ async def _handle_ws(
                         state.devices[ws_slot]["last_seen_ms"] = hb_ms
                         state.last_phone_activity = hb_mono
                 state._pending_heartbeats[req_id] = hb_ms
+            elif mtype in ("stream.cert_request", "stream.cert_response") and authed:
+                res = await _handle_ws_stream_cert_message(
+                    state,
+                    writer,
+                    ws_slot,
+                    msg,
+                    authed_device_id=ws_device_id,
+                    ws_nickname=ws_nickname,
+                )
+                if res is not None:
+                    await _send_ws_frame_locked(state, writer, 0x1, json.dumps(res).encode("utf-8"))
             elif mtype in ("stream.start", "stream.stop", "stream.frame", "stream.input", "stream.status") and authed:
                 res = await _handle_ws_stream_message(
                     state, writer, ws_slot, msg, authed_device_id=ws_device_id
@@ -8693,6 +8704,123 @@ async def _safe_send_ws_json(state: RelayState, target_w: asyncio.StreamWriter, 
         return True
     except Exception:
         return False
+
+
+async def _handle_ws_stream_cert_message(
+    state: RelayState,
+    sender_writer: asyncio.StreamWriter,
+    sender_slot: str,
+    msg: dict[str, Any],
+    *,
+    authed_device_id: str = "",
+    ws_nickname: str = "",
+) -> dict[str, Any] | None:
+    """Blindly forward stream.cert_request (authed mobile -> online desktop) and stream.cert_response (authed desktop -> requesting mobile).
+
+    Relay holds zero signing keys and never inspects or stores E2EE keys.
+    """
+    mtype = str(msg.get("type") or "").strip().lower()
+    req_id = str(msg.get("request_id") or "").strip()[:128]
+
+    resolved_src = authed_device_id.strip() if isinstance(authed_device_id, str) else ""
+    if not resolved_src:
+        for pid, pw in state.fleet_writers.items():
+            if pw is sender_writer:
+                resolved_src = pid
+                break
+    if not resolved_src:
+        resolved_src = str(state.devices[sender_slot].get("device_id") or f"slot:{sender_slot}")
+
+    def _is_desktop_writer(w: asyncio.StreamWriter | None) -> bool:
+        if w is None or w.is_closing():
+            return False
+        if w is state.desktop_writer:
+            return True
+        for pid, pw in state.fleet_writers.items():
+            if pw is w:
+                ident = state.fleet_writer_identities.get(pid) or {}
+                if str(ident.get("slot") or "").strip().lower() == "desktop":
+                    return True
+        return False
+
+    def _is_mobile_writer(w: asyncio.StreamWriter | None) -> bool:
+        if w is None or w.is_closing():
+            return False
+        if w is state.phone_writer or w in state.mobile_writers.values():
+            return True
+        for pid, pw in state.fleet_writers.items():
+            if pw is w:
+                ident = state.fleet_writer_identities.get(pid) or {}
+                if str(ident.get("slot") or "").strip().lower() == "mobile":
+                    return True
+        return False
+
+    if mtype == "stream.cert_request":
+        if sender_slot != "mobile":
+            return {
+                "type": "stream.cert_response",
+                "ok": False,
+                "error_code": "ERR_CERT_REQUEST_MOBILE_ONLY",
+                "error": "Only authenticated mobile clients may request stream certificates",
+                "request_id": req_id,
+            }
+        target_hint = str(msg.get("dst_device_id") or msg.get("host_device_id") or "").strip()
+        target_w: asyncio.StreamWriter | None = None
+        if target_hint:
+            cand = state.resolve_writer_for_device(target_hint)
+            if _is_desktop_writer(cand):
+                target_w = cand
+        if target_w is None and _is_desktop_writer(state.desktop_writer):
+            target_w = state.desktop_writer
+        if target_w is None:
+            for pid, pw in state.fleet_writers.items():
+                if pw is not sender_writer and _is_desktop_writer(pw):
+                    target_w = pw
+                    break
+        if target_w is None or target_w is sender_writer:
+            return {
+                "type": "stream.cert_response",
+                "ok": False,
+                "error_code": "ERR_DESKTOP_OFFLINE",
+                "error": "No online desktop issuer available",
+                "request_id": req_id,
+            }
+        fwd = dict(msg)
+        fwd["type"] = "stream.cert_request"
+        fwd["src_device_id"] = resolved_src
+        if ws_nickname:
+            fwd["src_nickname"] = ws_nickname
+        sent = await _safe_send_ws_json(state, target_w, fwd)
+        if not sent:
+            return {
+                "type": "stream.cert_response",
+                "ok": False,
+                "error_code": "ERR_DESKTOP_OFFLINE",
+                "error": "Failed forwarding stream.cert_request to desktop issuer",
+                "request_id": req_id,
+            }
+        return None
+
+    if mtype == "stream.cert_response":
+        if sender_slot != "desktop":
+            return {
+                "type": "stream.cert_response",
+                "ok": False,
+                "error_code": "ERR_CERT_RESPONSE_DESKTOP_ONLY",
+                "error": "Only authenticated desktop issuers may send stream.cert_response",
+                "request_id": req_id,
+            }
+        dst_id = str(msg.get("dst_device_id") or "").strip()
+        target_w = state.resolve_writer_for_device(dst_id) if dst_id else None
+        if target_w is None or target_w is sender_writer or not _is_mobile_writer(target_w):
+            return None
+        fwd = dict(msg)
+        fwd["type"] = "stream.cert_response"
+        fwd["src_device_id"] = resolved_src
+        await _safe_send_ws_json(state, target_w, fwd)
+        return None
+
+    return None
 
 
 async def _handle_ws_stream_message(

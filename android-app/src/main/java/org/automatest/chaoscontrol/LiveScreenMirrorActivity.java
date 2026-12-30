@@ -2,6 +2,7 @@ package org.automatest.chaoscontrol;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -26,6 +27,7 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -59,6 +61,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private static final int MAX_FRAME_B64_CHARS = 2 * 1024 * 1024;
     private static final int MAX_DECODE_DIM = 1920;
     private static final long LONG_PRESS_TIMEOUT_MS = 550L;
+    private static final long CERT_PROVISION_TIMEOUT_MS = 10_000L;
     private static final float DRAG_SLOP_DP = 10f;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -75,6 +78,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private long lastLatencyMs = 0L;
     private boolean latencyFromTimestamp = false;
     private boolean streamingActive = false;
+    private boolean pendingStreamStart = false;
+    private boolean certProvisioningInFlight = false;
 
     private boolean trackpadMode = false;
     private boolean modCtrl = false;
@@ -112,13 +117,31 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private TextView titleView;
     private TextView telemetryPill;
     private TextView statusBannerView;
+    private FrameLayout canvasContainer;
     private ImageView frameView;
+    private LinearLayout canvasOverlay;
+    private TextView overlayTitleView;
+    private TextView overlayDetailView;
+    private Button retryBtn;
     private Button modeToggleBtn;
     private Button displaySwitchBtn;
     private Button ctrlBtn;
     private Button altBtn;
     private Button shiftBtn;
     private Button stopReleaseBtn;
+    private final Runnable certProvisionTimeoutRunnable = () -> {
+        if (!isFinishing() && !isDestroyed() && certProvisioningInFlight) {
+            certProvisioningInFlight = false;
+            showCanvasOverlay(
+                    "Stream certificate timed out",
+                    "Could not provision an owner-signed stream certificate from "
+                            + targetNickname + ". Tap Retry to try again.",
+                    true);
+            if (statusBannerView != null) {
+                statusBannerView.setText("Stream certificate provisioning timed out.");
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -164,12 +187,16 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     protected void onStart() {
         super.onStart();
         ChaosRelayService.setStreamListener(this);
-        sendStreamStart();
+        pendingStreamStart = true;
+        ensureCertAndStartStream();
     }
 
     @Override
     protected void onStop() {
         uiHandler.removeCallbacks(longPressRunnable);
+        uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
+        pendingStreamStart = false;
+        certProvisioningInFlight = false;
         ChaosRelayService.setStreamListener(null);
         if (streamingActive) {
             sendStreamStop(false);
@@ -180,6 +207,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(longPressRunnable);
+        uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
         decodeExec.shutdownNow();
         if (frameView != null) {
             frameView.setImageDrawable(null);
@@ -248,16 +276,63 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         statusBannerView.setPadding(0, dp(6), 0, dp(6));
         rootLayout.addView(statusBannerView);
 
+        canvasContainer = new FrameLayout(this);
+        LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        ccLp.topMargin = dp(4);
+        ccLp.bottomMargin = dp(8);
+        canvasContainer.setLayoutParams(ccLp);
+
         frameView = new ImageView(this);
         frameView.setScaleType(ImageView.ScaleType.FIT_CENTER);
         frameView.setContentDescription("Live remote screen mirror canvas");
-        LinearLayout.LayoutParams fvLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        fvLp.topMargin = dp(4);
-        fvLp.bottomMargin = dp(8);
-        frameView.setLayoutParams(fvLp);
+        frameView.setLayoutParams(new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         frameView.setOnTouchListener(this::handleCanvasTouch);
-        rootLayout.addView(frameView);
+        canvasContainer.addView(frameView);
+
+        canvasOverlay = new LinearLayout(this);
+        canvasOverlay.setOrientation(LinearLayout.VERTICAL);
+        canvasOverlay.setGravity(Gravity.CENTER);
+        canvasOverlay.setPadding(dp(20), dp(20), dp(20), dp(20));
+        canvasOverlay.setLayoutParams(new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        overlayTitleView = new TextView(this);
+        overlayTitleView.setText("Connecting to " + targetNickname + "...");
+        overlayTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        overlayTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        overlayTitleView.setGravity(Gravity.CENTER);
+        canvasOverlay.addView(overlayTitleView);
+
+        overlayDetailView = new TextView(this);
+        overlayDetailView.setText("Establishing E2EE live screen stream.");
+        overlayDetailView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        overlayDetailView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams odLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        odLp.topMargin = dp(6);
+        odLp.bottomMargin = dp(14);
+        overlayDetailView.setLayoutParams(odLp);
+        canvasOverlay.addView(overlayDetailView);
+
+        retryBtn = new Button(this);
+        retryBtn.setText("Retry");
+        retryBtn.setAllCaps(false);
+        retryBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        retryBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        retryBtn.setMinimumHeight(fittsMinPx);
+        retryBtn.setMinimumWidth(dp(120));
+        retryBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
+        retryBtn.setOnClickListener(v -> {
+            applyMotionPulse(retryBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
+            retryMirrorConnection();
+        });
+        neutralButtons.add(retryBtn);
+        canvasOverlay.addView(retryBtn);
+
+        canvasContainer.addView(canvasOverlay);
+        rootLayout.addView(canvasContainer);
 
         // Primary remote control row
         HorizontalScrollView primaryScroll = new HorizontalScrollView(this);
@@ -375,9 +450,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     String txt = input.getText() == null ? "" : input.getText().toString();
                     if (!txt.isEmpty()) {
                         try {
+                            String senderId = ChaosRelayService.activeRelayDeviceIdOrNick(this);
                             JSONObject body = new JSONObject()
-                                    .put("src_device_id", ChaosConfigStore.get(this).deviceNickname())
-                                    .put("sender_device_id", ChaosConfigStore.get(this).deviceNickname())
+                                    .put("src_device_id", senderId)
+                                    .put("sender_device_id", senderId)
                                     .put("action", "text")
                                     .put("text", txt)
                                     .put("display_id", "display-" + activeDisplayIndex);
@@ -503,26 +579,129 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         return true;
     }
 
+    private void showCanvasOverlay(String title, String detail, boolean showRetry) {
+        if (canvasOverlay == null) {
+            return;
+        }
+        if (overlayTitleView != null) {
+            overlayTitleView.setText(title == null ? "" : title);
+        }
+        if (overlayDetailView != null) {
+            overlayDetailView.setText(detail == null ? "" : detail);
+        }
+        if (retryBtn != null) {
+            retryBtn.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+        }
+        canvasOverlay.setVisibility(View.VISIBLE);
+    }
+
+    private void hideCanvasOverlay() {
+        if (canvasOverlay != null) {
+            canvasOverlay.setVisibility(View.GONE);
+        }
+    }
+
+    private void retryMirrorConnection() {
+        e2eeErrorActive = false;
+        pendingStreamStart = true;
+        if (!ChaosRelayService.isRelayConnected()) {
+            try {
+                startService(new Intent(this, ChaosRelayService.class)
+                        .setAction(ChaosRelayService.ACTION_RETRY_NOW));
+            } catch (Throwable ignored) {
+            }
+        }
+        ensureCertAndStartStream();
+    }
+
+    private void ensureCertAndStartStream() {
+        uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
+        if (!ChaosRelayService.isRelayConnected()) {
+            certProvisioningInFlight = false;
+            showCanvasOverlay(
+                    "Relay offline",
+                    "Waiting for ChaosControl relay connection to reach " + targetNickname + ".",
+                    true);
+            if (statusBannerView != null) {
+                statusBannerView.setText("Relay offline. Tap Retry to reconnect.");
+            }
+            return;
+        }
+        if (!ChaosRelayService.hasValidPeerStreamCert(this)) {
+            certProvisioningInFlight = true;
+            showCanvasOverlay(
+                    "Provisioning stream certificate...",
+                    "Requesting owner-signed stream capability for " + targetNickname + ".",
+                    true);
+            if (statusBannerView != null) {
+                statusBannerView.setText("Provisioning stream certificate...");
+            }
+            boolean sent = ChaosRelayService.requestPeerStreamCertIfNeeded(this, targetDeviceId);
+            if (!sent) {
+                certProvisioningInFlight = false;
+                showCanvasOverlay(
+                        "Stream certificate unavailable",
+                        "Unable to send stream certificate request. Tap Retry to try again.",
+                        true);
+                if (statusBannerView != null) {
+                    statusBannerView.setText("Stream certificate request failed.");
+                }
+                return;
+            }
+            uiHandler.postDelayed(certProvisionTimeoutRunnable, CERT_PROVISION_TIMEOUT_MS);
+            return;
+        }
+        certProvisioningInFlight = false;
+        if (lastRenderedBitmap == null) {
+            showCanvasOverlay(
+                    "Connecting to " + targetNickname + "...",
+                    "Starting E2EE live screen stream.",
+                    true);
+        }
+        sendStreamStart();
+    }
+
     private void sendStreamStart() {
         streamingActive = true;
+        pendingStreamStart = false;
         try {
-            String nick = ChaosConfigStore.get(this).deviceNickname();
+            String viewerId = ChaosRelayService.activeRelayDeviceIdOrNick(this);
             JSONObject body = new JSONObject()
-                    .put("src_device_id", nick)
-                    .put("viewer_device_id", nick)
+                    .put("src_device_id", viewerId)
+                    .put("viewer_device_id", viewerId)
                     .put("requested_fps", 30)
                     .put("request_control", true)
                     .put("viewer_visible", true)
                     .put("display_id", "display-" + activeDisplayIndex);
             JSONObject msg = ChaosRelayService.buildAuthenticatedStreamPayload(
                     this, "stream.start", targetDeviceId, generationEpoch, body);
-            ChaosRelayService.sendStreamMessageAsync(msg);
+            boolean sent = ChaosRelayService.sendStreamMessageAsync(msg);
+            if (!sent) {
+                streamingActive = false;
+                uiHandler.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showCanvasOverlay(
+                                "Relay offline",
+                                "Cannot start mirror while disconnected. Tap Retry.",
+                                true);
+                        if (statusBannerView != null) {
+                            statusBannerView.setText("Relay offline. Tap Retry.");
+                        }
+                    }
+                });
+            }
         } catch (Throwable t) {
             streamingActive = false;
             Log.w(LOG_TAG, "Failed sending authenticated stream.start: " + t.getClass().getSimpleName());
             uiHandler.post(() -> {
-                if (!isFinishing() && !isDestroyed() && statusBannerView != null) {
-                    statusBannerView.setText("Stream start error: " + t.getClass().getSimpleName());
+                if (!isFinishing() && !isDestroyed()) {
+                    showCanvasOverlay(
+                            "Stream start error",
+                            "Failed starting E2EE stream (" + t.getClass().getSimpleName() + "). Tap Retry.",
+                            true);
+                    if (statusBannerView != null) {
+                        statusBannerView.setText("Stream start error: " + t.getClass().getSimpleName());
+                    }
                 }
             });
         }
@@ -531,10 +710,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private void sendStreamStop(boolean releaseTakeover) {
         streamingActive = false;
         try {
-            String nick = ChaosConfigStore.get(this).deviceNickname();
+            String viewerId = ChaosRelayService.activeRelayDeviceIdOrNick(this);
             JSONObject body = new JSONObject()
-                    .put("src_device_id", nick)
-                    .put("viewer_device_id", nick)
+                    .put("src_device_id", viewerId)
+                    .put("viewer_device_id", viewerId)
                     .put("takeover", releaseTakeover)
                     .put("display_id", "display-" + activeDisplayIndex);
             JSONObject msg = ChaosRelayService.buildAuthenticatedStreamPayload(
@@ -547,10 +726,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private void sendNormalizedInput(String action, double normX, double normY) {
         try {
-            String nick = ChaosConfigStore.get(this).deviceNickname();
+            String senderId = ChaosRelayService.activeRelayDeviceIdOrNick(this);
             JSONObject body = new JSONObject()
-                    .put("src_device_id", nick)
-                    .put("sender_device_id", nick)
+                    .put("src_device_id", senderId)
+                    .put("sender_device_id", senderId)
                     .put("action", action)
                     .put("norm_x", normX)
                     .put("norm_y", normY)
@@ -563,10 +742,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private void sendDragInput(double x1, double y1, double x2, double y2) {
         try {
-            String nick = ChaosConfigStore.get(this).deviceNickname();
+            String senderId = ChaosRelayService.activeRelayDeviceIdOrNick(this);
             JSONObject body = new JSONObject()
-                    .put("src_device_id", nick)
-                    .put("sender_device_id", nick)
+                    .put("src_device_id", senderId)
+                    .put("sender_device_id", senderId)
                     .put("action", "drag")
                     .put("norm_x", x1)
                     .put("norm_y", y1)
@@ -582,10 +761,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private void sendScroll(double deltaX, double deltaY) {
         try {
-            String nick = ChaosConfigStore.get(this).deviceNickname();
+            String senderId = ChaosRelayService.activeRelayDeviceIdOrNick(this);
             JSONObject body = new JSONObject()
-                    .put("src_device_id", nick)
-                    .put("sender_device_id", nick)
+                    .put("src_device_id", senderId)
+                    .put("sender_device_id", senderId)
                     .put("action", "scroll")
                     .put("norm_x", cursorNormX)
                     .put("norm_y", cursorNormY)
@@ -600,10 +779,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private void sendKeyInput(String action, String keycode) {
         try {
-            String nick = ChaosConfigStore.get(this).deviceNickname();
+            String senderId = ChaosRelayService.activeRelayDeviceIdOrNick(this);
             JSONObject body = new JSONObject()
-                    .put("src_device_id", nick)
-                    .put("sender_device_id", nick)
+                    .put("src_device_id", senderId)
+                    .put("sender_device_id", senderId)
                     .put("action", action)
                     .put("keycode", keycode)
                     .put("ctrl", modCtrl)
@@ -635,6 +814,40 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     public void onStreamMessage(JSONObject msg) {
         if (msg == null) return;
         final String msgType = msg.optString("type", "");
+        if ("stream.cert_response".equals(msgType)) {
+            final boolean certOk = msg.optBoolean("ok", false);
+            final String certErrCode = msg.optString("error_code", "");
+            final String certErr = msg.optString("error", "");
+            uiHandler.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
+                certProvisioningInFlight = false;
+                if (certOk && ChaosRelayService.hasValidPeerStreamCert(this)) {
+                    if (statusBannerView != null) {
+                        statusBannerView.setText("Stream certificate verified. Starting mirror...");
+                    }
+                    if (pendingStreamStart || !streamingActive) {
+                        showCanvasOverlay(
+                                "Connecting to " + targetNickname + "...",
+                                "Starting E2EE live screen stream.",
+                                true);
+                        sendStreamStart();
+                    }
+                } else {
+                    String reason = !certErrCode.isEmpty()
+                            ? certErrCode
+                            : (!certErr.isEmpty() ? certErr : "STREAM_CERT_REJECTED");
+                    showCanvasOverlay(
+                            "Stream certificate rejected",
+                            "Certificate provisioning failed (" + reason + "). Tap Retry.",
+                            true);
+                    if (statusBannerView != null) {
+                        statusBannerView.setText("Stream cert error: " + reason);
+                    }
+                }
+            });
+            return;
+        }
         final JSONObject payload = msg.optJSONObject("payload");
         final JSONObject src = payload != null ? payload : msg;
         final String msgHost = OwnerPolicy.resolveAuthoritativeStreamHost(
@@ -712,6 +925,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                                         Bitmap prev = lastRenderedBitmap;
                                         lastRenderedBitmap = bmp;
                                         frameView.setImageBitmap(bmp);
+                                        hideCanvasOverlay();
                                         if (prev != null && prev != bmp && !prev.isRecycled()) {
                                             prev.recycle();
                                         }
@@ -760,6 +974,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             if ("USER_TAKEOVER_EPOCH_REVOKED".equals(errCode)) {
                 e2eeErrorActive = false;
                 statusBannerView.setText("Control revoked by local user takeover (epoch " + generationEpoch + ").");
+                showCanvasOverlay(
+                        "Control released",
+                        "Local user takeover revoked control (epoch " + generationEpoch + "). Tap Retry to reconnect.",
+                        true);
             } else if ("SECURE_SURFACE_PROTECTED".equals(state)) {
                 e2eeErrorActive = false;
                 if (frameView != null) {
@@ -770,15 +988,31 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     lastRenderedBitmap = null;
                 }
                 statusBannerView.setText("Remote window is FLAG_SECURE protected (0 fps).");
+                showCanvasOverlay(
+                        "Protected window",
+                        "Remote window is FLAG_SECURE protected (0 fps).",
+                        false);
                 currentFps = 0;
             } else if ("IDLE_LINK_REST".equals(state)) {
                 e2eeErrorActive = false;
                 statusBannerView.setText("Idle link rest (0 fps).");
+                if (lastRenderedBitmap == null) {
+                    showCanvasOverlay(
+                            "Stream idle",
+                            "Waiting for active frames from " + targetNickname + ".",
+                            true);
+                }
                 currentFps = 0;
             } else if (!state.isEmpty() && !e2eeErrorActive) {
                 statusBannerView.setText("Streaming (" + state + ", epoch " + generationEpoch + ") - tap or drag to control.");
             } else if (!errCode.isEmpty()) {
                 statusBannerView.setText("Stream error: " + errCode);
+                if (lastRenderedBitmap == null) {
+                    showCanvasOverlay(
+                            "Mirror unavailable",
+                            "Stream error: " + errCode + ". Tap Retry.",
+                            true);
+                }
             }
 
             String latLabel = latencyFromTimestamp ? (lastLatencyMs + "ms") : "--";
@@ -851,7 +1085,17 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         canvasBg.setColor(p.bgConsole);
         canvasBg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(6, 6)));
         canvasBg.setStroke(dp(1), p.border);
-        frameView.setBackground(canvasBg);
+        if (canvasContainer != null) {
+            canvasContainer.setBackground(canvasBg);
+        } else {
+            frameView.setBackground(canvasBg);
+        }
+        if (overlayTitleView != null) {
+            overlayTitleView.setTextColor(tokens.textPrimary);
+        }
+        if (overlayDetailView != null) {
+            overlayDetailView.setTextColor(tokens.textSecondary);
+        }
 
         int toolCornerPx = dp(CaliberMotionSpec.concentricOuterRadiusDp(2, 6));
         for (Button b : neutralButtons) {
@@ -905,8 +1149,13 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         e2eeErrorActive = true;
         Log.w(LOG_TAG, message);
         uiHandler.post(() -> {
-            if (!isFinishing() && !isDestroyed() && statusBannerView != null) {
-                statusBannerView.setText(message);
+            if (!isFinishing() && !isDestroyed()) {
+                if (statusBannerView != null) {
+                    statusBannerView.setText(message);
+                }
+                if (lastRenderedBitmap == null) {
+                    showCanvasOverlay("Stream decryption error", message, true);
+                }
             }
         });
     }

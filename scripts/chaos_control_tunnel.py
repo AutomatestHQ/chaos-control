@@ -37,7 +37,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable
@@ -87,6 +89,8 @@ _MAX_VAULT_BYTES = 256_000
 _NAMED_DEVICE_NICK_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _BEACON_STATE_LOCK_FILE = ".ccb1_beacon.lock"
+_TUNNEL_STATE_FILE = "cloudflared_tunnel_state.json"
+_TUNNEL_LOG_FILE = "cloudflared_tunnel.log"
 _PRIMARY_TARGET_KEY = "__primary__"
 
 
@@ -874,6 +878,226 @@ def build_and_publish_tunnel_beacon(
     }
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw_stat = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw_stat.rfind(")")
+            if rparen >= 0:
+                fields = raw_stat[rparen + 1 :].strip().split()
+                if fields and fields[0] == "Z":
+                    return False
+        except OSError:
+            return False
+    if os.name == "posix":
+        status_path = Path(f"/proc/{pid}/status")
+        if status_path.is_file():
+            try:
+                for line in status_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("Uid:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and int(parts[1]) != os.getuid():
+                            return False
+                        break
+            except (OSError, ValueError):
+                return False
+    return True
+
+
+def _read_proc_cmdline(pid: int) -> list[str] | None:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return None
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    try:
+        with open(cmdline_path, "rb") as fh:
+            raw = fh.read(_MAX_STATE_BYTES)
+    except OSError:
+        return None
+    if not raw:
+        return None
+    parts = [part for part in raw.decode("utf-8", errors="replace").split("\x00") if part]
+    return parts or None
+
+
+def _is_valid_cloudflared_cmdline(
+    cmdline: list[str] | None,
+    *,
+    mode: str,
+    local_port: int,
+) -> bool:
+    if not cmdline or not isinstance(cmdline, list):
+        return False
+    exe_name = Path(str(cmdline[0])).name.lower()
+    if exe_name not in ("cloudflared", "cloudflared.exe"):
+        return False
+    args = [str(a) for a in cmdline[1:]]
+    if "tunnel" not in args:
+        return False
+    if mode == "quick":
+        target = f"http://127.0.0.1:{local_port}"
+        for idx, tok in enumerate(args):
+            if tok == "--url" and idx + 1 < len(args) and args[idx + 1].rstrip("/") == target:
+                return True
+            if tok.startswith("--url=") and tok.split("=", 1)[1].rstrip("/") == target:
+                return True
+        return False
+    if mode == "named":
+        has_token_file = any(
+            tok == "--token-file" or tok.startswith("--token-file=") for tok in args
+        )
+        return "run" in args and has_token_file
+    return False
+
+
+def _http_healthz_ok(base_url: str, *, timeout_s: float = 3.0, bypass_proxy: bool = False) -> bool:
+    clean = str(base_url or "").strip().rstrip("/")
+    if not clean:
+        return False
+    parsed = urllib.parse.urlsplit(clean)
+    scheme = parsed.scheme.lower()
+    if bypass_proxy:
+        if scheme != "http" or parsed.hostname != "127.0.0.1":
+            return False
+    elif scheme != "https":
+        return False
+    req = urllib.request.Request(
+        f"{clean}/healthz",
+        method="GET",
+        headers={"User-Agent": "ChaosControl-Tunnel/1.0"},
+    )
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if bypass_proxy
+        else urllib.request.build_opener()
+    )
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            return 200 <= int(getattr(resp, "status", 0)) < 300
+    except (OSError, urllib.error.URLError, ValueError):
+        return False
+
+
+def _check_tunnel_health(tunnel_url: str, local_port: int, *, timeout_s: float = 3.0) -> bool:
+    if not _http_healthz_ok(f"http://127.0.0.1:{local_port}", timeout_s=timeout_s, bypass_proxy=True):
+        return False
+    return _http_healthz_ok(tunnel_url, timeout_s=timeout_s, bypass_proxy=False)
+
+
+def _save_tunnel_state(
+    secrets_dir: Path,
+    *,
+    pid: int,
+    url: str,
+    port: int,
+    mode: str,
+) -> None:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return
+    if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+        return
+    clean_url = str(url or "").strip().rstrip("/")
+    if not clean_url:
+        return
+    secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _write_json_0600(
+        secrets_dir / _TUNNEL_STATE_FILE,
+        {
+            "pid": pid,
+            "url": clean_url,
+            "port": port,
+            "mode": str(mode or "quick").strip().lower(),
+            "updated_at_ms": int(time.time() * 1000),
+        },
+    )
+
+
+def try_adopt_running_tunnel(
+    *,
+    secrets_dir: Path,
+    local_port: int,
+    mode: str,
+    named_https_url: str = "",
+    proc_cmdline_fn: Callable[[int], list[str] | None] | None = None,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+    health_check_fn: Callable[[str, int], bool] | None = None,
+) -> tuple[int, str] | None:
+    """Adopt a healthy running cloudflared process from 0600 O_NOFOLLOW state without rotating URL."""
+    state_path = secrets_dir / _TUNNEL_STATE_FILE
+    state = _read_private_json_safe(state_path, _MAX_STATE_BYTES)
+    if not state:
+        return None
+    raw_pid = state.get("pid")
+    raw_port = state.get("port")
+    raw_url = str(state.get("url") or "").strip().rstrip("/")
+    raw_mode = str(state.get("mode") or "quick").strip().lower()
+    if (
+        isinstance(raw_pid, bool)
+        or not isinstance(raw_pid, int)
+        or raw_pid <= 1
+        or isinstance(raw_port, bool)
+        or not isinstance(raw_port, int)
+        or raw_port != local_port
+        or raw_mode != mode
+        or not raw_url
+    ):
+        return None
+    if mode == "quick":
+        if not _is_quick_tunnel_url(raw_url):
+            return None
+    elif mode == "named":
+        if not named_https_url or _normalize_url_for_compare(raw_url) != _normalize_url_for_compare(named_https_url):
+            return None
+    else:
+        return None
+
+    eff_alive = pid_alive_fn or _is_pid_alive
+    eff_cmdline = proc_cmdline_fn or _read_proc_cmdline
+    eff_health = health_check_fn or _check_tunnel_health
+
+    if not eff_alive(raw_pid):
+        return None
+    cmdline = eff_cmdline(raw_pid)
+    if not _is_valid_cloudflared_cmdline(cmdline, mode=mode, local_port=local_port):
+        return None
+    if not eff_health(raw_url, local_port):
+        return None
+    return raw_pid, raw_url
+
+
+def _open_private_tunnel_log(secrets_dir: Path) -> Path:
+    secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_path = secrets_dir / _TUNNEL_LOG_FILE
+    if is_link_or_junction(log_path):
+        raise PermissionError("Refusing symlink cloudflared tunnel log file")
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(log_path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError("Refusing non-regular cloudflared tunnel log file")
+        if os.name == "posix":
+            if st.st_uid != os.getuid():
+                raise PermissionError("cloudflared tunnel log file must be owned by current uid")
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    return log_path
+
+
 def run_tunnel_supervisor(
     *,
     secrets_dir: Path,
@@ -889,6 +1113,9 @@ def run_tunnel_supervisor(
     stop_event: threading.Event | None = None,
     publish_fn: Callable[..., dict[str, Any]] | None = None,
     popen_factory: Callable[..., Any] | None = None,
+    proc_cmdline_fn: Callable[[int], list[str] | None] | None = None,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+    health_check_fn: Callable[[str, int], bool] | None = None,
 ) -> int:
     """Supervise cloudflared and auto-publish encrypted CCB1. beacons on start, rotation, and refresh."""
     norm_mode = str(mode or "quick").strip().lower()
@@ -905,15 +1132,7 @@ def run_tunnel_supervisor(
     )
     local_relay_url = f"http://127.0.0.1:{local_port}"
     eff_stop = stop_event or threading.Event()
-    spawner = popen_factory or subprocess.Popen
-
-    proc = spawner(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-    )
+    eff_pid_alive = pid_alive_fn or _is_pid_alive
 
     state_lock = threading.Lock()
     current_url: dict[str, str] = {"value": named_https_url}
@@ -921,7 +1140,80 @@ def run_tunnel_supervisor(
     if named_https_url:
         url_event.set()
 
+    proc: Any = None
+    adopted_pid: int | None = None
+    reader_thr: threading.Thread | None = None
+    log_tail_path: Path | None = None
+
+    adopted = try_adopt_running_tunnel(
+        secrets_dir=secrets_dir,
+        local_port=local_port,
+        mode=norm_mode,
+        named_https_url=named_https_url,
+        proc_cmdline_fn=proc_cmdline_fn,
+        pid_alive_fn=eff_pid_alive,
+        health_check_fn=health_check_fn,
+    )
+    if adopted is not None:
+        adopted_pid, adopted_url = adopted
+        with state_lock:
+            current_url["value"] = adopted_url
+            url_event.set()
+        _save_tunnel_state(
+            secrets_dir,
+            pid=adopted_pid,
+            url=adopted_url,
+            port=local_port,
+            mode=norm_mode,
+        )
+        _log_safe("adopted_running_cloudflared")
+    elif popen_factory is not None:
+        proc = popen_factory(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+    else:
+        log_tail_path = _open_private_tunnel_log(secrets_dir)
+        write_flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        log_fd = os.open(log_tail_path, write_flags)
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=log_fd,
+                start_new_session=True,
+            )
+        finally:
+            os.close(log_fd)
+
     def _stderr_reader() -> None:
+        if log_tail_path is not None:
+            try:
+                read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                rfd = os.open(log_tail_path, read_flags)
+                with os.fdopen(rfd, "r", encoding="utf-8", errors="replace") as fh:
+                    while not eff_stop.is_set():
+                        line = fh.readline()
+                        if not line:
+                            if proc is not None and proc.poll() is not None:
+                                break
+                            time.sleep(0.1)
+                            continue
+                        if norm_mode == "quick":
+                            found = extract_quick_tunnel_url(line)
+                            if found:
+                                with state_lock:
+                                    if current_url["value"] != found:
+                                        current_url["value"] = found
+                                        url_event.set()
+                                        _log_safe("quick_tunnel_url_updated")
+            except (OSError, ValueError):
+                pass
+            return
+
         stream = getattr(proc, "stderr", None)
         if stream is None:
             return
@@ -940,24 +1232,43 @@ def run_tunnel_supervisor(
         except (OSError, ValueError):
             pass
 
-    reader_thr = threading.Thread(target=_stderr_reader, name="chaos-tunnel-stderr", daemon=True)
-    reader_thr.start()
+    if proc is not None:
+        reader_thr = threading.Thread(target=_stderr_reader, name="chaos-tunnel-stderr", daemon=True)
+        reader_thr.start()
 
     last_published_url = ""
     observed_url = ""
+    persisted_url = ""
     published_targets_for_url: set[str] = set()
     next_refresh_mono = 0.0
     next_publish_retry_mono = 0.0
     publish_fail_count = 0
     try:
         while not eff_stop.is_set():
-            if proc.poll() is not None:
-                _log_safe(f"cloudflared_exited code={proc.returncode}")
-                return int(proc.returncode or 1)
+            if proc is not None:
+                if proc.poll() is not None:
+                    _log_safe(f"cloudflared_exited code={proc.returncode}")
+                    return int(proc.returncode or 1)
+            elif adopted_pid is not None:
+                if not eff_pid_alive(adopted_pid):
+                    _log_safe("adopted_cloudflared_exited")
+                    return 1
 
             with state_lock:
                 active_url = current_url["value"]
                 url_event.clear()
+
+            if active_url and active_url != persisted_url:
+                active_pid = adopted_pid if adopted_pid is not None else getattr(proc, "pid", None)
+                if isinstance(active_pid, int) and not isinstance(active_pid, bool) and active_pid > 1:
+                    _save_tunnel_state(
+                        secrets_dir,
+                        pid=active_pid,
+                        url=active_url,
+                        port=local_port,
+                        mode=norm_mode,
+                    )
+                persisted_url = active_url
 
             now_mono = time.monotonic()
             if active_url != observed_url:
@@ -1016,21 +1327,28 @@ def run_tunnel_supervisor(
                 url_event.wait(timeout=0.5)
         return 0
     finally:
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=5.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-        except OSError:
-            pass
-        reader_thr.join(timeout=1.0)
-        stderr_stream = getattr(proc, "stderr", None)
+        with state_lock:
+            has_healthy_url = bool(current_url["value"])
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    if eff_stop.is_set() and has_healthy_url:
+                        _log_safe("preserving_healthy_cloudflared_on_exit")
+                    else:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            try:
+                                proc.wait(timeout=5.0)
+                            except subprocess.TimeoutExpired:
+                                pass
+            except OSError:
+                pass
+        if reader_thr is not None:
+            reader_thr.join(timeout=1.0)
+        stderr_stream = getattr(proc, "stderr", None) if proc is not None else None
         if stderr_stream is not None and stderr_stream is not proc:
             close_fn = getattr(stderr_stream, "close", None)
             if callable(close_fn):
