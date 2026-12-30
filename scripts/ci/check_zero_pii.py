@@ -132,7 +132,7 @@ def audit_repository(repo_root: Path) -> list[str]:
             continue
 
         fpath = repo_root / rel
-        txt = fpath.read_text(encoding="utf-8", errors="ignore")
+        txt = fpath.read_text(encoding="utf-8", errors="replace")
 
         if PRIV_KEY_RE.search(txt):
             errors.append(f"CWE-798 private key PEM header detected in {rel}")
