@@ -45,6 +45,8 @@ final class ChaosConfigStore {
     static final boolean DEFAULT_KEEP_SCREEN_AWAKE_DURING_SESSION = true;
     static final String KEY_WAKE_SCREEN_FOR_SESSION = "wake_screen_for_active_session_and_restore";
     static final boolean DEFAULT_WAKE_SCREEN_FOR_SESSION = true;
+    static final String KEY_CACHED_PEERS_JSON = "cached_peers_json";
+    static final int MAX_CACHED_PEERS_JSON_BYTES = 32 * 1024;
     static final int MIN_RELAY_SECRET_HEX_LENGTH = 32;
     static final String THEME_SYSTEM = "system";
     static final String THEME_LIGHT = "light";
@@ -80,6 +82,7 @@ final class ChaosConfigStore {
     private volatile int minStreamCertEpoch;
     private volatile boolean paused;
     private volatile boolean relayEnabled;
+    private volatile String cachedPeersJson;
 
     private ChaosConfigStore(Context appCtx) {
         this(appCtx.getSharedPreferences(PREFS, Context.MODE_PRIVATE));
@@ -201,6 +204,10 @@ final class ChaosConfigStore {
         this.minStreamCertEpoch = parseMinStreamCertEpoch(safeGetString(prefs, KEY_MIN_STREAM_CERT_EPOCH, "1"));
         this.paused = safeGetBoolean(prefs, KEY_PAUSED, false);
         this.relayEnabled = safeGetBoolean(prefs, KEY_RELAY_ENABLED, false);
+        String rawCachedPeers = safeGetString(prefs, KEY_CACHED_PEERS_JSON, "");
+        this.cachedPeersJson = rawCachedPeers.getBytes(StandardCharsets.UTF_8).length <= MAX_CACHED_PEERS_JSON_BYTES
+                ? rawCachedPeers
+                : "";
     }
 
     private static String safeGetString(SharedPreferences p, String key, String def) {
@@ -434,6 +441,7 @@ final class ChaosConfigStore {
     boolean isPaused() { return paused; }
     boolean relayEnabled() { return relayEnabled; }
     boolean isRelayEnabled() { return relayEnabled; }
+    String cachedPeersJson() { return cachedPeersJson == null ? "" : cachedPeersJson; }
 
     private static void flushDurable(SharedPreferences.Editor ed) {
         if (ed == null) {
@@ -573,6 +581,24 @@ final class ChaosConfigStore {
         synchronized (WRITE_LOCK) {
             this.wakeScreenForSession = enabled;
             flushDurable(prefs.edit().putBoolean(KEY_WAKE_SCREEN_FOR_SESSION, enabled));
+        }
+    }
+
+    void setAllowMainDisplay(boolean allowMain) {
+        synchronized (WRITE_LOCK) {
+            this.allowMainDisplay = allowMain;
+            flushDurable(prefs.edit().putBoolean("allow_main_display", allowMain));
+        }
+    }
+
+    void setCachedPeersJson(String json) {
+        final String clean = json == null ? "" : json.trim();
+        if (clean.getBytes(StandardCharsets.UTF_8).length > MAX_CACHED_PEERS_JSON_BYTES) {
+            return;
+        }
+        synchronized (WRITE_LOCK) {
+            this.cachedPeersJson = clean;
+            flushDurable(prefs.edit().putString(KEY_CACHED_PEERS_JSON, clean));
         }
     }
 

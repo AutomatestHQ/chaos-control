@@ -12,12 +12,9 @@ import org.json.JSONObject;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
-import java.text.SimpleDateFormat;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -34,7 +31,6 @@ import rikka.shizuku.Shizuku;
  */
 final class ShizukuBridgeManager {
     static final int SHIZUKU_REQ_CODE = 4201;
-    private static final int MAX_LOG_LINES = 100;
     static final long BATCH_LEASE_WATCHDOG_MS = 90_000L;
     private static volatile ShizukuBridgeManager instance;
 
@@ -45,7 +41,7 @@ final class ShizukuBridgeManager {
     private final Context appCtx;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<StatusListener> listeners = new CopyOnWriteArrayList<>();
-    private final ArrayDeque<String> logs = new ArrayDeque<>();
+    private final AuditLogBuffer auditLog = new AuditLogBuffer();
     private final Shizuku.UserServiceArgs serviceArgs;
     private final Object takeoverLock = new Object();
     private final CommandQueueGate queueGate = new CommandQueueGate();
@@ -676,39 +672,87 @@ final class ShizukuBridgeManager {
         }
     }
 
+    AuditLogBuffer auditLog() {
+        return auditLog;
+    }
+
+    void setLogPaused(boolean paused, boolean muteInfo) {
+        auditLog.setPaused(paused, muteInfo);
+        notifyListeners();
+    }
+
+    boolean isLogPaused() {
+        return auditLog.isPaused();
+    }
+
+    boolean isMuteInfoWhilePaused() {
+        return auditLog.isMuteInfoWhilePaused();
+    }
+
+    int stagedLogCount() {
+        return auditLog.stagedCount();
+    }
+
+    long logVisibleRevision() {
+        return auditLog.visibleRevision();
+    }
+
+    Map<AuditLogBuffer.Category, Integer> logCategoryCounts() {
+        return auditLog.categoryCounts();
+    }
+
     void appendLog(String msg) {
-        String ts = new SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new Date());
-        String line = "[" + ts + "] " + msg;
-        synchronized (logs) {
-            logs.addLast(line);
-            while (logs.size() > MAX_LOG_LINES) {
-                logs.removeFirst();
-            }
-        }
+        auditLog.append(msg);
+        notifyListeners();
+    }
+
+    void appendLog(AuditLogBuffer.Category category, AuditLogBuffer.Level level, String msg) {
+        auditLog.append(category, level, msg, System.currentTimeMillis());
         notifyListeners();
     }
 
     void clearLogs() {
-        synchronized (logs) {
-            logs.clear();
-        }
+        auditLog.clear();
         notifyListeners();
     }
 
     String snapshotLogs() {
-        List<String> copy;
-        synchronized (logs) {
-            copy = new ArrayList<>(logs);
+        return snapshotLogs(AuditLogBuffer.Category.ALL);
+    }
+
+    String snapshotLogs(AuditLogBuffer.Category filter) {
+        String rendered = auditLog.renderFiltered(filter);
+        if (rendered.isEmpty()) {
+            if (filter == null || filter == AuditLogBuffer.Category.ALL) {
+                return "Ready. Grant Shizuku permission, verify Relay URL, and start the Agent Relay.";
+            }
+            return "No entries in " + filter.name() + " filter.";
         }
-        if (copy.isEmpty()) {
-            return "Ready. Grant Shizuku permission, verify Relay URL, and start the Agent Relay.";
+        return rendered;
+    }
+
+    String snapshotLogsForDiagnosticsBundle() {
+        String rendered = auditLog.renderForDiagnosticsBundle();
+        return rendered.isEmpty() ? "No audit log entries recorded." : rendered;
+    }
+
+    String formatCommandTraceSummary() {
+        List<OwnerPolicy.TraceEntry> entries = commandTrace.snapshot();
+        if (entries == null || entries.isEmpty()) {
+            return "No commands traced yet.";
         }
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < copy.size(); i++) {
-            if (i > 0) sb.append('\n');
-            sb.append(copy.get(i));
+        int start = Math.max(0, entries.size() - 20);
+        for (int i = entries.size() - 1; i >= start; i--) {
+            OwnerPolicy.TraceEntry e = entries.get(i);
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(e.tsMs)
+                    .append("  ").append(e.cmd)
+                    .append("  ok=").append(e.ok)
+                    .append(e.errorCode.isEmpty() ? "" : " err=" + e.errorCode)
+                    .append("  ").append(e.durationMs).append("ms");
         }
-        return sb.toString();
+        return LogRedactor.scrub(sb.toString());
     }
 
     void addListener(StatusListener l) { listeners.addIfAbsent(l); }

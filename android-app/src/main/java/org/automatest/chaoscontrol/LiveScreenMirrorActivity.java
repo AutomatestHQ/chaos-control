@@ -201,8 +201,24 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         rootLayout.setPadding(pad, pad, pad, pad);
         rootLayout.setOnApplyWindowInsetsListener((v, insets) -> {
             Insets sys = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            v.setPadding(pad + sys.left, pad + sys.top, pad + sys.right, pad + sys.bottom);
+            Insets gest = insets.getInsets(WindowInsets.Type.mandatorySystemGestures());
+            Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            v.setPadding(
+                    pad + sys.left,
+                    pad + sys.top,
+                    pad + sys.right,
+                    pad + Math.max(sys.bottom, Math.max(gest.bottom, ime.bottom)));
             return insets;
+        });
+        rootLayout.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+                v.requestApplyInsets();
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+            }
         });
 
         LinearLayout header = new LinearLayout(this);
