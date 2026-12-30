@@ -24,7 +24,6 @@ import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.WindowInsets;
-import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -43,6 +42,7 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Live E2EE remote screen mirroring & interactive touch/pointer control viewer (#308 / #346).
@@ -67,6 +67,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService decodeExec = Executors.newSingleThreadExecutor();
     private final AtomicBoolean decodeInFlight = new AtomicBoolean(false);
+    private final AtomicLong secureSurfaceEpoch = new AtomicLong(0L);
     private final List<Button> neutralButtons = new ArrayList<>();
 
     private String targetDeviceId = "";
@@ -87,9 +88,17 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private boolean modShift = false;
     private int activeDisplayIndex = 0;
 
-    private float zoomScale = 1.0f;
+    private static final float MIN_ZOOM_SCALE = MirrorViewportMath.MIN_ZOOM_SCALE;
+    private static final float MAX_ZOOM_SCALE = MirrorViewportMath.MAX_ZOOM_SCALE;
+
+    private float zoomScale = MIN_ZOOM_SCALE;
+    private float panX = 0f;
+    private float panY = 0f;
     private ScaleGestureDetector scaleDetector;
     private boolean scalingActive = false;
+    private boolean multiTouchGestureActive = false;
+    private float lastTwoFingerX = 0f;
+    private float lastTwoFingerY = 0f;
     private float downX = 0f;
     private float downY = 0f;
     private float lastMoveX = 0f;
@@ -99,7 +108,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private boolean movedPastSlop = false;
     private boolean longPressFired = false;
     private final Runnable longPressRunnable = () -> {
-        if (!movedPastSlop && !scalingActive) {
+        if (!movedPastSlop && !scalingActive && !multiTouchGestureActive) {
             longPressFired = true;
             double[] coords = trackpadMode
                     ? new double[]{cursorNormX, cursorNormY}
@@ -128,6 +137,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private Button ctrlBtn;
     private Button altBtn;
     private Button shiftBtn;
+    private Button zoomResetBtn;
     private Button stopReleaseBtn;
     private final Runnable certProvisionTimeoutRunnable = () -> {
         if (!isFinishing() && !isDestroyed() && certProvisioningInFlight) {
@@ -146,9 +156,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        if (getWindow() != null) {
-            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        }
         if (getIntent() != null) {
             targetDeviceId = nonEmpty(getIntent().getStringExtra(EXTRA_TARGET_DEVICE_ID), "desktop");
             targetNickname = nonEmpty(getIntent().getStringExtra(EXTRA_TARGET_NICKNAME), targetDeviceId);
@@ -159,26 +166,34 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             @Override
             public boolean onScaleBegin(ScaleGestureDetector detector) {
                 scalingActive = true;
+                multiTouchGestureActive = true;
+                movedPastSlop = true;
                 uiHandler.removeCallbacks(longPressRunnable);
                 return true;
             }
 
             @Override
             public boolean onScale(ScaleGestureDetector detector) {
-                float factor = detector.getScaleFactor();
-                zoomScale = Math.max(1.0f, Math.min(3.0f, zoomScale * factor));
+                float oldScale = zoomScale;
+                float newScale = MirrorViewportMath.clampScale(oldScale * detector.getScaleFactor());
                 if (frameView != null) {
-                    frameView.setScaleX(zoomScale);
-                    frameView.setScaleY(zoomScale);
+                    float pivotX = frameView.getWidth() * 0.5f;
+                    float pivotY = frameView.getHeight() * 0.5f;
+                    panX = computeFocalPanAfterScale(panX, detector.getFocusX(), pivotX, oldScale, newScale);
+                    panY = computeFocalPanAfterScale(panY, detector.getFocusY(), pivotY, oldScale, newScale);
                 }
+                zoomScale = newScale;
+                applyViewportTransform();
                 return true;
             }
 
             @Override
             public void onScaleEnd(ScaleGestureDetector detector) {
                 scalingActive = false;
+                applyViewportTransform();
             }
         });
+        scaleDetector.setQuickScaleEnabled(false);
         buildUi();
         applyTheme();
     }
@@ -277,23 +292,30 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         rootLayout.addView(statusBannerView);
 
         canvasContainer = new FrameLayout(this);
+        canvasContainer.setClipChildren(true);
         LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
         ccLp.topMargin = dp(4);
         ccLp.bottomMargin = dp(8);
         canvasContainer.setLayoutParams(ccLp);
+        canvasContainer.setOnTouchListener(this::handleCanvasTouch);
 
         frameView = new ImageView(this);
         frameView.setScaleType(ImageView.ScaleType.FIT_CENTER);
         frameView.setContentDescription("Live remote screen mirror canvas");
         frameView.setLayoutParams(new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        frameView.setOnTouchListener(this::handleCanvasTouch);
+        frameView.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                applyViewportTransform();
+            }
+        });
         canvasContainer.addView(frameView);
 
         canvasOverlay = new LinearLayout(this);
         canvasOverlay.setOrientation(LinearLayout.VERTICAL);
         canvasOverlay.setGravity(Gravity.CENTER);
+        canvasOverlay.setClickable(true);
         canvasOverlay.setPadding(dp(20), dp(20), dp(20), dp(20));
         canvasOverlay.setLayoutParams(new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -393,6 +415,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         Button backBtn = makeToolButton("Back", fittsMinPx, v -> sendKeyInput("back", "4"));
         Button homeBtn = makeToolButton("Home", fittsMinPx, v -> sendKeyInput("home", "3"));
         Button recentsBtn = makeToolButton("Recents", fittsMinPx, v -> sendKeyInput("recents", "187"));
+        zoomResetBtn = makeToolButton("1x", fittsMinPx, v -> resetViewportZoomAndPan());
+        zoomResetBtn.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
 
         modBar.addView(ctrlBtn);
         modBar.addView(altBtn);
@@ -401,6 +425,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         modBar.addView(backBtn);
         modBar.addView(homeBtn);
         modBar.addView(recentsBtn);
+        modBar.addView(zoomResetBtn);
         modScroll.addView(modBar);
         rootLayout.addView(modScroll);
 
@@ -428,6 +453,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         b.setAllCaps(false);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setMinimumWidth(minHeightPx);
         b.setMinimumHeight(minHeightPx);
         b.setPadding(dp(10), dp(6), dp(10), dp(6));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -486,14 +512,101 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         return rect;
     }
 
-    private double[] mapPointToNormalized(float viewX, float viewY) {
+    static float computeClampedPan(float rawPan, float contentExtent, float viewExtent, float scale) {
+        return MirrorViewportMath.computeClampedPan(rawPan, contentExtent, viewExtent, scale);
+    }
+
+    static float computeFocalPanAfterScale(
+            float currentPan,
+            float focusCoord,
+            float pivotCoord,
+            float oldScale,
+            float newScale
+    ) {
+        return MirrorViewportMath.computeFocalPanAfterScale(
+                currentPan, focusCoord, pivotCoord, oldScale, newScale);
+    }
+
+    static float inverseMapContainerToFrameCoord(
+            float containerCoord,
+            float pivotCoord,
+            float pan,
+            float scale
+    ) {
+        return MirrorViewportMath.inverseMapContainerToFrameCoord(containerCoord, pivotCoord, pan, scale);
+    }
+
+    private void applyViewportTransform() {
+        zoomScale = MirrorViewportMath.clampScale(zoomScale);
+        if (frameView != null) {
+            float viewW = frameView.getWidth();
+            float viewH = frameView.getHeight();
+            if (viewW > 0f && viewH > 0f) {
+                RectF rect = computeRenderedImageRect();
+                float contentW = (rect != null && rect.width() > 0f) ? rect.width() : viewW;
+                float contentH = (rect != null && rect.height() > 0f) ? rect.height() : viewH;
+                panX = computeClampedPan(panX, contentW, viewW, zoomScale);
+                panY = computeClampedPan(panY, contentH, viewH, zoomScale);
+                frameView.setPivotX(viewW * 0.5f);
+                frameView.setPivotY(viewH * 0.5f);
+            } else if (zoomScale <= MIN_ZOOM_SCALE) {
+                panX = 0f;
+                panY = 0f;
+            }
+            frameView.setScaleX(zoomScale);
+            frameView.setScaleY(zoomScale);
+            frameView.setTranslationX(panX);
+            frameView.setTranslationY(panY);
+        }
+        if (zoomResetBtn != null) {
+            zoomResetBtn.setText(MirrorViewportMath.formatZoomLabel(zoomScale));
+        }
+    }
+
+    private void resetViewportZoomAndPan() {
+        zoomScale = MIN_ZOOM_SCALE;
+        panX = 0f;
+        panY = 0f;
+        applyViewportTransform();
+        if (zoomResetBtn != null) {
+            applyMotionPulse(zoomResetBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
+        }
+    }
+
+    private boolean updateTwoFingerCentroid(MotionEvent event, int ignoreIndex) {
+        int count = event.getPointerCount();
+        float sumX = 0f;
+        float sumY = 0f;
+        int used = 0;
+        for (int i = 0; i < count; i++) {
+            if (i == ignoreIndex) {
+                continue;
+            }
+            sumX += event.getX(i);
+            sumY += event.getY(i);
+            used++;
+        }
+        if (used < 2) {
+            return false;
+        }
+        lastTwoFingerX = sumX / (float) used;
+        lastTwoFingerY = sumY / (float) used;
+        return true;
+    }
+
+    private double[] mapPointToNormalized(float containerX, float containerY) {
         RectF rect = computeRenderedImageRect();
-        if (rect == null || rect.width() <= 0f || rect.height() <= 0f) {
+        if (rect == null || rect.width() <= 0f || rect.height() <= 0f || frameView == null) {
             return null;
         }
-        double nx = Math.max(0.0, Math.min(1.0, (double) (viewX - rect.left) / (double) rect.width()));
-        double ny = Math.max(0.0, Math.min(1.0, (double) (viewY - rect.top) / (double) rect.height()));
-        return new double[]{nx, ny};
+        float pivotX = frameView.getWidth() * 0.5f;
+        float pivotY = frameView.getHeight() * 0.5f;
+        return MirrorViewportMath.mapContainerPointToNormalized(
+                containerX, containerY,
+                pivotX, pivotY,
+                panX, panY,
+                zoomScale,
+                rect.left, rect.top, rect.width(), rect.height());
     }
 
     private double[] mapTouchToNormalized(MotionEvent event) {
@@ -507,17 +620,105 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         if (event == null || v.getWidth() <= 0 || v.getHeight() <= 0) {
             return false;
         }
+        final int action = event.getActionMasked();
+        final int pointerCount = event.getPointerCount();
+
+        if (action == MotionEvent.ACTION_POINTER_DOWN && pointerCount >= 2) {
+            multiTouchGestureActive = true;
+            movedPastSlop = true;
+            uiHandler.removeCallbacks(longPressRunnable);
+            updateTwoFingerCentroid(event, -1);
+        } else if (action == MotionEvent.ACTION_MOVE && pointerCount >= 2) {
+            uiHandler.removeCallbacks(longPressRunnable);
+            movedPastSlop = true;
+            float sumX = 0f;
+            float sumY = 0f;
+            for (int i = 0; i < pointerCount; i++) {
+                sumX += event.getX(i);
+                sumY += event.getY(i);
+            }
+            float midX = sumX / (float) pointerCount;
+            float midY = sumY / (float) pointerCount;
+            if (!multiTouchGestureActive) {
+                multiTouchGestureActive = true;
+            } else {
+                panX += (midX - lastTwoFingerX);
+                panY += (midY - lastTwoFingerY);
+            }
+            lastTwoFingerX = midX;
+            lastTwoFingerY = midY;
+        }
+
         if (scaleDetector != null) {
             scaleDetector.onTouchEvent(event);
         }
-        if (event.getPointerCount() > 1 || scalingActive) {
+
+        if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            return true;
+        }
+        if (action == MotionEvent.ACTION_MOVE && pointerCount >= 2) {
+            applyViewportTransform();
+            return true;
+        }
+        if (action == MotionEvent.ACTION_POINTER_UP) {
+            multiTouchGestureActive = true;
+            movedPastSlop = true;
+            uiHandler.removeCallbacks(longPressRunnable);
+            updateTwoFingerCentroid(event, event.getActionIndex());
+            applyViewportTransform();
+            return true;
+        }
+        if (action == MotionEvent.ACTION_CANCEL) {
+            uiHandler.removeCallbacks(longPressRunnable);
+            if (multiTouchGestureActive || scalingActive) {
+                multiTouchGestureActive = false;
+                scalingActive = false;
+                applyViewportTransform();
+            }
+            return true;
+        }
+        if (action == MotionEvent.ACTION_UP) {
+            uiHandler.removeCallbacks(longPressRunnable);
+            if (multiTouchGestureActive || scalingActive) {
+                multiTouchGestureActive = false;
+                scalingActive = false;
+                applyViewportTransform();
+                return true;
+            }
+            if (longPressFired) {
+                return true;
+            }
+            if (trackpadMode) {
+                if (!movedPastSlop) {
+                    sendNormalizedInput("tap", cursorNormX, cursorNormY);
+                }
+                return true;
+            }
+            double[] endNorm = mapTouchToNormalized(event);
+            if (endNorm == null) {
+                return true;
+            }
+            cursorNormX = endNorm[0];
+            cursorNormY = endNorm[1];
+            if (movedPastSlop) {
+                double[] startNorm = mapPointToNormalized(downX, downY);
+                if (startNorm != null) {
+                    sendDragInput(startNorm[0], startNorm[1], endNorm[0], endNorm[1]);
+                }
+            } else {
+                sendNormalizedInput("tap", endNorm[0], endNorm[1]);
+            }
+            return true;
+        }
+        if (multiTouchGestureActive || scalingActive || pointerCount > 1) {
             uiHandler.removeCallbacks(longPressRunnable);
             movedPastSlop = true;
             return true;
         }
+
         final float slopPx = DRAG_SLOP_DP * getResources().getDisplayMetrics().density;
-        int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
+            multiTouchGestureActive = false;
             downX = event.getX();
             downY = event.getY();
             lastMoveX = downX;
@@ -543,37 +744,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
             lastMoveX = event.getX();
             lastMoveY = event.getY();
-            return true;
-        }
-        if (action == MotionEvent.ACTION_CANCEL) {
-            uiHandler.removeCallbacks(longPressRunnable);
-            return true;
-        }
-        if (action == MotionEvent.ACTION_UP) {
-            uiHandler.removeCallbacks(longPressRunnable);
-            if (longPressFired) {
-                return true;
-            }
-            if (trackpadMode) {
-                if (!movedPastSlop) {
-                    sendNormalizedInput("tap", cursorNormX, cursorNormY);
-                }
-                return true;
-            }
-            double[] endNorm = mapTouchToNormalized(event);
-            if (endNorm == null) {
-                return true;
-            }
-            cursorNormX = endNorm[0];
-            cursorNormY = endNorm[1];
-            if (movedPastSlop) {
-                double[] startNorm = mapPointToNormalized(downX, downY);
-                if (startNorm != null) {
-                    sendDragInput(startNorm[0], startNorm[1], endNorm[0], endNorm[1]);
-                }
-            } else {
-                sendNormalizedInput("tap", endNorm[0], endNorm[1]);
-            }
             return true;
         }
         return true;
@@ -860,6 +1030,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         final String e2eeCtB64 = src.optString("e2ee_ciphertext_b64", "");
         final String e2eeNonceB64 = src.optString("e2ee_nonce_b64", "");
         final String frameState = src.optString("state", "");
+        if ("SECURE_SURFACE_PROTECTED".equals(frameState) && isTargetHost) {
+            secureSurfaceEpoch.incrementAndGet();
+        }
         final boolean isControlStateFrame =
                 "SECURE_SURFACE_PROTECTED".equals(frameState) || "IDLE_LINK_REST".equals(frameState);
 
@@ -885,6 +1058,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
             if (decodeInFlight.compareAndSet(false, true)) {
                 final byte[] iv = decodedNonce;
+                final long frameEpoch = secureSurfaceEpoch.get();
                 final String frameDisplayId = src.optString("display_id", "display-0");
                 final long frameTsMs = src.optLong("ts_ms", src.optLong("sent_at_ms", 0L));
                 try {
@@ -920,12 +1094,13 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                             opts.inSampleSize = sample;
                             Bitmap bmp = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
                             if (bmp != null) {
-                                e2eeErrorActive = false;
                                 uiHandler.post(() -> {
-                                    if (!isFinishing() && !isDestroyed()) {
+                                    if (!isFinishing() && !isDestroyed() && secureSurfaceEpoch.get() == frameEpoch) {
+                                        e2eeErrorActive = false;
                                         Bitmap prev = lastRenderedBitmap;
                                         lastRenderedBitmap = bmp;
                                         frameView.setImageBitmap(bmp);
+                                        applyViewportTransform();
                                         hideCanvasOverlay();
                                         if (prev != null && prev != bmp && !prev.isRecycled()) {
                                             prev.recycle();

@@ -1380,28 +1380,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private boolean isSelfMobileSnapshotEntry(JSONObject entry, ChaosConfigStore cfg) {
         if (entry == null || cfg == null) return false;
-        String mySubslot = cfg.subslotDeviceId().trim();
-        String mySpki = cfg.deviceSpkiSha256().trim().toLowerCase(Locale.ROOT);
-        String myNick = cfg.deviceNickname().trim().toLowerCase(Locale.ROOT);
-
-        String entrySubslot = entry.optString("subslot_device_id", "").trim();
-        String entryDevId = entry.optString("device_id", "").trim();
-        String entrySpki = entry.optString("device_spki_sha256", "").trim().toLowerCase(Locale.ROOT);
-        String entryNick = entry.optString("nickname", "").trim().toLowerCase(Locale.ROOT);
-
-        if (!mySubslot.isEmpty() && (!entrySubslot.isEmpty() || !entryDevId.isEmpty())) {
-            if (mySubslot.equals(entrySubslot) || mySubslot.equals(entryDevId)) {
-                return true;
-            }
-            return false;
-        }
-        if (!mySpki.isEmpty() && !entrySpki.isEmpty()) {
-            return mySpki.equals(entrySpki);
-        }
-        if (!entryNick.isEmpty() && !myNick.isEmpty()) {
-            return myNick.equals(entryNick);
-        }
-        return false;
+        return OwnerPolicy.isSelfMobileSnapshotEntry(
+                cfg.deviceNickname(),
+                cfg.subslotDeviceId(),
+                cfg.deviceSpkiSha256(),
+                entry.optString("nickname", ""),
+                entry.optString("device_id", ""),
+                entry.optString("subslot_device_id", ""),
+                entry.optString("device_spki_sha256", ""));
     }
 
     private void addNamedDevicesIntoPeers(
@@ -1595,6 +1581,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             mergedPeers.put(peer);
         }
 
+        final String localHwModel = (Build.MANUFACTURER + " " + Build.MODEL).trim();
         for (int i = 0; i < mergedPeers.length(); i++) {
             JSONObject d = mergedPeers.optJSONObject(i);
             if (d == null) continue;
@@ -1605,9 +1592,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 if (isSelfMobileSnapshotEntry(d, cfg)) {
                     sawSelfMobile = true;
                     String nick = d.optString("nickname", "").trim();
-                    if (!nick.isEmpty()) {
+                    if (!nick.isEmpty() && !nick.equalsIgnoreCase(localHwModel)) {
                         liveMobileNickname = nick;
                         cfg.setDeviceNickname(nick);
+                    } else {
+                        liveMobileNickname = cfg.deviceNickname();
                     }
                     liveMobileOnline = d.optBoolean("online", false);
                     liveMobileDisconnectedByUser = d.optBoolean("disconnected_by_user", false);
@@ -1624,18 +1613,29 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
 
         if (!sawSelfMobile && mobileCount == 1 && soleMobile != null
-                && soleMobile.optString("subslot_device_id", "").trim().isEmpty()
-                && soleMobile.optString("device_spki_sha256", "").trim().isEmpty()) {
+                && OwnerPolicy.shouldAdoptSingleMobileFallback(
+                        cfg.deviceNickname(),
+                        cfg.subslotDeviceId(),
+                        cfg.deviceSpkiSha256(),
+                        localHwModel,
+                        soleMobile.optString("nickname", ""),
+                        soleMobile.optString("device_id", ""),
+                        soleMobile.optString("subslot_device_id", ""),
+                        soleMobile.optString("device_spki_sha256", ""))) {
             String nick = soleMobile.optString("nickname", "").trim();
-            if (!nick.isEmpty()) {
+            if (!nick.isEmpty() && !nick.equalsIgnoreCase(localHwModel)) {
                 liveMobileNickname = nick;
                 cfg.setDeviceNickname(nick);
+            } else {
+                liveMobileNickname = cfg.deviceNickname();
             }
             liveMobileOnline = soleMobile.optBoolean("online", false);
             liveMobileDisconnectedByUser = soleMobile.optBoolean("disconnected_by_user", false);
-        } else if (!sawSelfMobile && mobileCount > 1) {
-            // Multiple mobiles present and none matched local identity: keep local nickname intact.
+        } else if (!sawSelfMobile) {
+            // Unmatched mobile snapshot (secondary device or multiple mobiles): keep local nickname intact.
             liveMobileNickname = cfg.deviceNickname();
+            liveMobileOnline = false;
+            liveMobileDisconnectedByUser = false;
         }
 
         if (!sawDesktop) {
