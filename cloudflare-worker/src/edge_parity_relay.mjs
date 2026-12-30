@@ -45,12 +45,15 @@ const DEFAULT_MOBILE_CAPABILITIES = ["mobile_ui", "android_vd", "background_exec
 const DEFAULT_DESKTOP_CAPABILITIES = ["desktop_ui", "background_exec", "stream_host"];
 
 const MAX_ENVELOPE_TTL_MS = 300_000;
-const MAX_CAMPAIGN_LEASE_TTL_MS = 900_000; // 15 min — exact parity with security/chaos_crypto.py
+const MAX_CAMPAIGN_LEASE_TTL_MS = 900_000; // 15 min - exact parity with security/chaos_crypto.py
 const MAX_FUTURE_SKEW_MS = 30_000;
 const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_CIPHERTEXT_B64_LEN = 2_097_152;
 const MAX_REPLAY_NONCES = 4096;
 const MAX_SEQ_SESSIONS = 1024;
+const MAX_MOBILE_SESSIONS = 64;
+const MAX_ACTIVE_LEASES = 256;
+const MAX_CAMPAIGN_ID_LEN = 128;
 const P256_SPKI_PREFIX = new Uint8Array([
   0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
   0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
@@ -269,7 +272,7 @@ function decodeDerIntTo32Bytes(buf, offset) {
 }
 
 export function derEcdsaSigToP1363(sigBytes) {
-  // Strict canonical ASN.1 DER ONLY (zero raw 64-byte P1363 bypass — parity with Python relay).
+  // Strict canonical ASN.1 DER ONLY (zero raw 64-byte P1363 bypass - parity with Python relay).
   const seq = asn1ReadTlv(sigBytes, 0);
   if (seq.tag !== 0x30 || seq.next !== sigBytes.length) {
     throw new Error("SIGNATURE_INVALID: malformed DER SEQUENCE");
@@ -618,36 +621,69 @@ export class ChaosEdgeParityState {
     this.routedLog = [];
   }
 
-  toJSON() {
-    return {
-      primaryMobileNickname: this.primaryMobileNickname,
-      mobileSessions: Array.from(this.mobileSessions.entries()),
-      desktop: { ...this.desktop },
-      leases: Array.from(this.leases.entries()),
-      consumedNonces: Array.from(this.consumedNonces.entries()),
-      lastSeqBySession: Array.from(this.lastSeqBySession.entries()),
+  toShardedRecords() {
+    // Shard state across bounded keys (< 64 KiB each, well under DO's 128 KiB single-value cap).
+    const records = {
+      meta: {
+        primaryMobileNickname: this.primaryMobileNickname,
+        mobileSessions: Array.from(this.mobileSessions.entries()),
+        desktop: { ...this.desktop },
+        leases: Array.from(this.leases.entries()),
+        lastSeqBySession: Array.from(this.lastSeqBySession.entries()),
+      },
     };
+    const buckets = Array.from({ length: 16 }, () => []);
+    for (const [k, exp] of this.consumedNonces.entries()) {
+      const idx = parseInt(k.slice(0, 1), 16) & 0x0f;
+      buckets[Number.isNaN(idx) ? 0 : idx].push([k, exp]);
+    }
+    for (let i = 0; i < 16; i += 1) {
+      records[`nonces_${i}`] = buckets[i];
+    }
+    return records;
   }
 
-  hydrate(doc) {
-    if (!doc || typeof doc !== "object") return;
-    if (typeof doc.primaryMobileNickname === "string" && doc.primaryMobileNickname) {
-      this.primaryMobileNickname = doc.primaryMobileNickname;
+  hydrateFromShardedRecords(records) {
+    if (!records || typeof records !== "object") return;
+    const meta = records.meta;
+    if (meta && typeof meta === "object") {
+      if (typeof meta.primaryMobileNickname === "string" && meta.primaryMobileNickname) {
+        this.primaryMobileNickname = meta.primaryMobileNickname;
+      }
+      if (Array.isArray(meta.mobileSessions)) {
+        this.mobileSessions = new Map(meta.mobileSessions);
+      }
+      if (meta.desktop && typeof meta.desktop === "object") {
+        this.desktop = { ...this.desktop, ...meta.desktop };
+      }
+      if (Array.isArray(meta.leases)) {
+        this.leases = new Map(meta.leases);
+      }
+      if (Array.isArray(meta.lastSeqBySession)) {
+        this.lastSeqBySession = new Map(meta.lastSeqBySession);
+      }
     }
-    if (Array.isArray(doc.mobileSessions)) {
-      this.mobileSessions = new Map(doc.mobileSessions);
+    const nonces = new Map();
+    for (let i = 0; i < 16; i += 1) {
+      const b = records[`nonces_${i}`];
+      if (Array.isArray(b)) {
+        for (const [k, exp] of b) {
+          nonces.set(k, exp);
+        }
+      }
     }
-    if (doc.desktop && typeof doc.desktop === "object") {
-      this.desktop = { ...this.desktop, ...doc.desktop };
-    }
-    if (Array.isArray(doc.leases)) {
-      this.leases = new Map(doc.leases);
-    }
-    if (Array.isArray(doc.consumedNonces)) {
-      this.consumedNonces = new Map(doc.consumedNonces);
-    }
-    if (Array.isArray(doc.lastSeqBySession)) {
-      this.lastSeqBySession = new Map(doc.lastSeqBySession);
+    this.consumedNonces = nonces;
+  }
+
+  snapshotClone() {
+    return structuredClone(this.toShardedRecords());
+  }
+
+  _pruneExpiredLeases(nowMs) {
+    for (const [k, lease] of this.leases.entries()) {
+      if ((lease.registered_at_ms || 0) + MAX_CAMPAIGN_LEASE_TTL_MS <= nowMs) {
+        this.leases.delete(k);
+      }
     }
   }
 
@@ -659,13 +695,21 @@ export class ChaosEdgeParityState {
     }
   }
 
-  checkReplay(edgeVerified, nowMs) {
+  async checkReplay(edgeVerified, nowMs) {
     this._pruneExpiredNonces(nowMs);
-    const nonceKey = `${edgeVerified.target_nickname}\x00${edgeVerified.session_id}\x00${edgeVerified.nonce_b64}`;
+    // Key by immutable target_device_spki_sha256 (never mutable target_nickname)
+    // and compact SHA-256 digest so DO shard entries stay strictly bounded.
+    const nonceKey = await sha256Hex(
+      new TextEncoder().encode(
+        `${edgeVerified.target_device_spki_sha256}\x00${edgeVerified.session_id}\x00${edgeVerified.nonce_b64}`
+      )
+    );
     if (this.consumedNonces.has(nonceKey)) {
       return { ok: false, error_code: "REPLAY_DETECTED", error: "Envelope nonce already consumed" };
     }
-    const seqKey = `${edgeVerified.target_nickname}\x00${edgeVerified.session_id}`;
+    const seqKey = await sha256Hex(
+      new TextEncoder().encode(`${edgeVerified.target_device_spki_sha256}\x00${edgeVerified.session_id}`)
+    );
     const prevSeq = this.lastSeqBySession.get(seqKey);
     if (prevSeq !== undefined && edgeVerified.seq <= prevSeq) {
       return {
@@ -808,6 +852,7 @@ export class ChaosEdgeParityState {
       });
     }
     if (this.desktop.enrolled) {
+      const deskUp = Boolean(this.desktop.online && !this.desktop.disconnected_by_user);
       peers.push({
         device_id: this.desktop.device_id || `slot:desktop:${this.desktop.nickname}`,
         slot: "desktop",
@@ -817,10 +862,10 @@ export class ChaosEdgeParityState {
         platform: this.desktop.platform || "linux",
         form_factor: "desktop",
         paired: true,
-        online: this.desktop.online,
-        ws_connected: this.desktop.online,
-        status: this.desktop.online ? "online" : (this.desktop.disconnected_by_user ? "disconnected" : "offline"),
-        transport: this.desktop.online ? "relay_wss_e2ee" : "relay_http",
+        online: deskUp,
+        ws_connected: deskUp,
+        status: deskUp ? "online" : (this.desktop.disconnected_by_user ? "disconnected" : "offline"),
+        transport: deskUp ? "relay_wss_e2ee" : "relay_http",
         last_seen_ms: this.desktop.last_seen_ms,
         disconnected_by_user: this.desktop.disconnected_by_user,
         capabilities: [...DEFAULT_DESKTOP_CAPABILITIES],
@@ -941,7 +986,7 @@ export async function handleEdgeParityRequest(request, env, state) {
       phone_connected: active.length > 0,
       mobile_count: active.length,
       mobile_nicknames: active.map((s) => s.nickname),
-      desktop_online: state.desktop.online,
+      desktop_online: Boolean(state.desktop.online && !state.desktop.disconnected_by_user),
       devices: state.snapshotDevices(),
       named_devices: state.snapshotNamedMobileDevices(),
       fleet: state.snapshotFleet(),
@@ -1011,7 +1056,14 @@ export async function handleEdgeParityRequest(request, env, state) {
     }
 
     if (slot === "mobile") {
-      // Prevent SPKI hijacking across mobile nicknames OR desktop slot.
+      // Prevent cross-slot nickname collision & SPKI hijacking across mobile/desktop slots.
+      if (state.desktop.enrolled && state.desktop.nickname === nickname) {
+        return jsonResponse(409, {
+          ok: false,
+          error_code: "NICKNAME_CONFLICT",
+          error: `Nickname '${nickname}' is already assigned to desktop slot`,
+        });
+      }
       if (state.desktop.enrolled && state.desktop.device_spki_sha256 === deviceSpki) {
         return jsonResponse(409, { ok: false, error_code: "SPKI_CONFLICT", error: "SPKI already bound to desktop slot" });
       }
@@ -1025,6 +1077,13 @@ export async function handleEdgeParityRequest(request, env, state) {
         }
       }
       const prev = state.mobileSessions.get(nickname);
+      if (!prev && state.mobileSessions.size >= MAX_MOBILE_SESSIONS) {
+        return jsonResponse(429, {
+          ok: false,
+          error_code: "MOBILE_SESSION_CAP_EXCEEDED",
+          error: `Maximum enrolled mobile sessions (${MAX_MOBILE_SESSIONS}) reached`,
+        });
+      }
       if (prev && prev.device_spki_sha256 && prev.device_spki_sha256 !== deviceSpki) {
         return jsonResponse(409, {
           ok: false,
@@ -1052,6 +1111,13 @@ export async function handleEdgeParityRequest(request, env, state) {
       };
       state.mobileSessions.set(nickname, sess);
     } else {
+      if (state.mobileSessions.has(nickname)) {
+        return jsonResponse(409, {
+          ok: false,
+          error_code: "NICKNAME_CONFLICT",
+          error: `Nickname '${nickname}' is already assigned to mobile slot`,
+        });
+      }
       for (const [existingNick, existingSess] of state.mobileSessions.entries()) {
         if (existingSess.device_spki_sha256 === deviceSpki) {
           return jsonResponse(409, {
@@ -1162,10 +1228,11 @@ export async function handleEdgeParityRequest(request, env, state) {
   }
 
   if (path === "/campaign/register-lease" && method === "POST") {
+    state._pruneExpiredLeases(nowMs);
     const campaignId = String(body.campaign_id || "").trim();
     const targetNick = String(body.target_nickname || "").trim().toLowerCase();
     const targetSpki = String(body.target_device_spki_sha256 || "").trim().toLowerCase();
-    if (!campaignId || !targetNick || !HEX64_RE.test(targetSpki)) {
+    if (!campaignId || campaignId.length > MAX_CAMPAIGN_ID_LEN || !targetNick || !HEX64_RE.test(targetSpki)) {
       return jsonResponse(400, { ok: false, error_code: "LEASE_INVALID", error: "Invalid campaign lease registration" });
     }
     const sess = state.mobileSessions.get(targetNick);
@@ -1181,6 +1248,13 @@ export async function handleEdgeParityRequest(request, env, state) {
         ok: false,
         error_code: "CAMPAIGN_LEASE_CONFLICT",
         error: `Campaign '${campaignId}' is already bound to a different device`,
+      });
+    }
+    if (!existing && state.leases.size >= MAX_ACTIVE_LEASES) {
+      return jsonResponse(429, {
+        ok: false,
+        error_code: "CAMPAIGN_LEASE_CAP_EXCEEDED",
+        error: `Maximum active leases (${MAX_ACTIVE_LEASES}) reached`,
       });
     }
     state.leases.set(campaignId, {
@@ -1223,7 +1297,7 @@ export async function handleEdgeParityRequest(request, env, state) {
       });
     }
 
-    const replayCheck = state.checkReplay(edgeVerified, nowMs);
+    const replayCheck = await state.checkReplay(edgeVerified, nowMs);
     if (!replayCheck.ok) {
       return jsonResponse(403, {
         ok: false,
@@ -1305,8 +1379,18 @@ export async function handleEdgeParityRequest(request, env, state) {
       });
     }
 
-    const leaseId = String(edgeVerified.campaign_lease?.campaign_id || body.campaign_id || "").trim();
+    const signedLeaseId = String(edgeVerified.campaign_lease?.campaign_id || "").trim();
+    const outerLeaseId = String(body.campaign_id || "").trim();
+    if (signedLeaseId && outerLeaseId && signedLeaseId !== outerLeaseId) {
+      return jsonResponse(403, {
+        ok: false,
+        error_code: "CAMPAIGN_LEASE_DEVICE_MISMATCH",
+        error: `Outer campaign_id '${outerLeaseId}' conflicts with signed lease '${signedLeaseId}'`,
+      });
+    }
+    const leaseId = signedLeaseId || outerLeaseId;
     if (leaseId) {
+      state._pruneExpiredLeases(nowMs);
       const lease = state.leases.get(leaseId);
       if (
         !lease ||

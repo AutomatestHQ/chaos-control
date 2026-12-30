@@ -262,7 +262,8 @@ public enum ChaosLiveActivityExtContract {
         let ipv4Tokens = lower.split { ch in
             !(ch.isNumber || ch == ".")
         }
-        for tok in ipv4Tokens {
+        for rawTok in ipv4Tokens {
+            let tok = rawTok.trimmingCharacters(in: CharacterSet(charactersIn: "."))
             let parts = tok.split(separator: ".", omittingEmptySubsequences: false)
             guard parts.count == 4,
                   let a = Int(parts[0]), let b = Int(parts[1]),

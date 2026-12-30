@@ -2293,7 +2293,10 @@ def render_js() -> str:
         if (focusables.length > 0) {
           var first = focusables[0];
           var last = focusables[focusables.length - 1];
-          if (ev.shiftKey && document.activeElement === first) {
+          if (!modal.contains(document.activeElement)) {
+            ev.preventDefault();
+            (ev.shiftKey ? last : first).focus();
+          } else if (ev.shiftKey && document.activeElement === first) {
             ev.preventDefault();
             last.focus();
           } else if (!ev.shiftKey && document.activeElement === last) {
