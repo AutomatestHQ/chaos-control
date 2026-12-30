@@ -183,6 +183,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private JSONArray liveFleetConnections = new JSONArray();
     private final Map<String, String> lastPeerFingerprints = new LinkedHashMap<>();
     private final Set<String> highlightedPeerIds = new HashSet<>();
+    private final Map<String, VrCopilotCardModel.TelemetrySnapshot> vrTelemetryByPeerId = new LinkedHashMap<>();
+    private String dismissedVrCopilotPeerId = "";
 
     private TextView mobileNameView;
     private TextView mobileSubtitleView;
@@ -1712,6 +1714,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             String subslot = d.optString("subslot_device_id", "").trim();
             if (!subslot.isEmpty()) peer.put("subslot_device_id", subslot);
             if (d.has("last_seen_ms")) peer.put("last_seen_ms", d.optLong("last_seen_ms", 0L));
+            if (d.has("vr_copilot_supported")) {
+                peer.put("vr_copilot_supported", d.optBoolean("vr_copilot_supported", false));
+            }
+            JSONObject vrTelem = d.optJSONObject("vr_telemetry");
+            if (vrTelem != null) {
+                peer.put("vr_telemetry", vrTelem);
+            }
             JSONObject existing = peersById.get(dedupKey);
             if (existing == null || shouldReplacePeerJson(existing, peer)) {
                 peersById.put(dedupKey, peer);
@@ -1930,6 +1939,28 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (highlightChangedRows && !lastPeerFingerprints.isEmpty()) {
             highlightedPeerIds.addAll(CaliberAsyncAction.detectChangedPeerIds(lastPeerFingerprints, nextFingerprints));
         }
+        if (highlightChangedRows) {
+            dismissedVrCopilotPeerId = "";
+        }
+        for (int i = 0; i < mergedPeers.length(); i++) {
+            JSONObject peerObj = mergedPeers.optJSONObject(i);
+            if (peerObj == null) continue;
+            JSONObject vrTelem = peerObj.optJSONObject("vr_telemetry");
+            if (vrTelem == null) continue;
+            String pid = peerObj.optString("device_id", "").trim().toLowerCase(Locale.ROOT);
+            if (pid.isEmpty()) pid = peerObj.optString("nickname", "").trim().toLowerCase(Locale.ROOT);
+            if (pid.isEmpty()) continue;
+            vrTelemetryByPeerId.put(
+                    pid,
+                    new VrCopilotCardModel.TelemetrySnapshot(
+                            vrTelem.optInt("session_duration_s", 0),
+                            vrTelem.optInt("session_cap_min", VrCopilotCardModel.DEFAULT_SESSION_CAP_MIN),
+                            vrTelem.optDouble("audio_dba", 0.0d),
+                            vrTelem.optDouble("audio_cap_dba", VrCopilotCardModel.AUDIO_CAP_MAX_DBA),
+                            vrTelem.optBoolean("paused", false),
+                            vrTelem.optString("rest_mode", "ACTIVE"),
+                            vrTelem.optInt("rest_remaining_s", 0)));
+        }
         lastPeerFingerprints.clear();
         lastPeerFingerprints.putAll(nextFingerprints);
         persistCachedPeersJson(mergedPeers, cfg);
@@ -1944,6 +1975,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if ("windows".equals(low)) return "Windows";
         if ("macos".equals(low) || "darwin".equals(low)) return "macOS";
         if ("android".equals(low)) return "Android";
+        if ("android_vr".equals(low) || "vr".equals(low)) return "Chaos VR";
         if ("ios".equals(low)) return "iOS";
         return raw.isEmpty() ? "Desktop" : raw;
     }
@@ -2050,6 +2082,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         final boolean isConnected = snap.state == ConnectionSnapshot.State.CONNECTED;
         final long refNowMs = liveServerTimeMs > 0L ? liveServerTimeMs : System.currentTimeMillis();
         updateDozeGuidanceCard(remotePeers, refNowMs);
+        renderVrCopilotControlCard(p, snap, caliberTokens, fittsMinPx);
         StringBuilder sigBuilder = new StringBuilder();
         for (ConnectionSnapshot.PeerView pv : remotePeers) {
             if (sigBuilder.length() > 0) sigBuilder.append('|');
@@ -3391,6 +3424,179 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 dozeGuidanceActionBtn.setText(DozeExemptionPolicy.actionLabel(status));
             }
         }
+    }
+
+    private void renderVrCopilotControlCard(
+            ThemePalette p,
+            ConnectionSnapshot snap,
+            CaliberComponentKit.Tokens caliberTokens,
+            int fittsMinPx
+    ) {
+        if (fleetPeersContainer == null) {
+            return;
+        }
+        ConnectionSnapshot.PeerView vrPeer = VrCopilotCardModel.findPairedVrPeer(snap.remotePeers());
+        if (vrPeer == null) {
+            return;
+        }
+        VrCopilotCardModel.TelemetrySnapshot telem = vrTelemetryByPeerId.get(vrPeer.normalizedDeviceId());
+        VrCopilotCardModel.CardPresentation pres = VrCopilotCardModel.buildPresentation(
+                vrPeer,
+                telem,
+                snap.state == ConnectionSnapshot.State.CONNECTED,
+                dismissedVrCopilotPeerId);
+        if (pres == null || !pres.visible) {
+            return;
+        }
+
+        LinearLayout vrCard = new LinearLayout(this);
+        vrCard.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(12);
+        vrCard.setPadding(pad, pad, pad, pad);
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cardLp.topMargin = dp(8);
+        vrCard.setLayoutParams(cardLp);
+
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(caliberTokens.bgL1Card);
+        cardBg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
+        cardBg.setStroke(dp(1), p.border);
+        vrCard.setBackground(cardBg);
+
+        LinearLayout headerRow = new LinearLayout(this);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        View statusDot = new View(this);
+        int dotPx = dp(VrCopilotCardModel.STATUS_DOT_DP);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dotPx, dotPx);
+        dotLp.rightMargin = dp(8);
+        statusDot.setLayoutParams(dotLp);
+        GradientDrawable dotDrawable = new GradientDrawable();
+        dotDrawable.setShape(GradientDrawable.OVAL);
+        int dotColor = pres.statusTone == VrCopilotCardModel.StatusTone.OK
+                ? p.pillOkFg
+                : (pres.statusTone == VrCopilotCardModel.StatusTone.WARN ? p.pillWarnFg : p.pillErrFg);
+        dotDrawable.setColor(dotColor);
+        statusDot.setBackground(dotDrawable);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText("Dad Co-Pilot: " + pres.peerNickname);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setTextColor(caliberTokens.textPrimary);
+
+        TextView statusTv = new TextView(this);
+        statusTv.setText(pres.statusLabel + " (mTLS ADR-007)");
+        statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        statusTv.setTextColor(caliberTokens.textSecondary);
+        statusTv.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
+
+        titleCol.addView(titleTv);
+        titleCol.addView(statusTv);
+
+        Button closeBtn = new Button(this);
+        closeBtn.setText("\u2715");
+        closeBtn.setAllCaps(false);
+        closeBtn.setContentDescription("Close VR Co-Pilot card");
+        closeBtn.setMinWidth(fittsMinPx);
+        closeBtn.setMinimumWidth(fittsMinPx);
+        closeBtn.setMinHeight(fittsMinPx);
+        closeBtn.setMinimumHeight(fittsMinPx);
+        closeBtn.setPadding(0, 0, 0, 0);
+        styleQuietSecondaryButton(closeBtn, p);
+        closeBtn.setLayoutParams(new LinearLayout.LayoutParams(fittsMinPx, fittsMinPx));
+        closeBtn.setOnClickListener(v -> {
+            applyTapFeedback(closeBtn, isReducedMotionEnabled());
+            dismissedVrCopilotPeerId = vrPeer.normalizedDeviceId();
+            renderConnectedDevicesUi();
+        });
+
+        headerRow.addView(statusDot);
+        headerRow.addView(titleCol);
+        headerRow.addView(closeBtn);
+        vrCard.addView(headerRow);
+
+        TextView durationTv = new TextView(this);
+        durationTv.setText(pres.sessionDurationText);
+        durationTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        durationTv.setTextColor(caliberTokens.textSecondary);
+        durationTv.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
+        durationTv.setPadding(0, dp(6), 0, dp(2));
+        vrCard.addView(durationTv);
+
+        TextView audioTv = new TextView(this);
+        audioTv.setText(pres.audioHeadroomText);
+        audioTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        audioTv.setTextColor(caliberTokens.textSecondary);
+        audioTv.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
+        audioTv.setPadding(0, 0, 0, dp(8));
+        vrCard.addView(audioTv);
+
+        Button primaryCtaBtn = new Button(this);
+        primaryCtaBtn.setText(pres.primaryCtaLabel);
+        primaryCtaBtn.setAllCaps(false);
+        primaryCtaBtn.setMinimumHeight(fittsMinPx);
+        primaryCtaBtn.setEnabled(pres.peerOnline);
+        if (pres.peerOnline) {
+            stylePrimaryButton(primaryCtaBtn, p);
+        } else {
+            styleSecondaryButton(primaryCtaBtn, p);
+        }
+        primaryCtaBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        primaryCtaBtn.setOnClickListener(v -> {
+            applyTapFeedback(primaryCtaBtn, isReducedMotionEnabled());
+            dispatchVrCopilotSafetyCommand(vrPeer, pres.primaryCommand, pres.primaryTargetPaused);
+        });
+        vrCard.addView(primaryCtaBtn);
+
+        Button restBtn = new Button(this);
+        restBtn.setText(pres.secondaryCtaLabel);
+        restBtn.setAllCaps(false);
+        restBtn.setMinimumHeight(fittsMinPx);
+        restBtn.setEnabled(pres.peerOnline);
+        styleQuietSecondaryButton(restBtn, p);
+        LinearLayout.LayoutParams restLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        restLp.topMargin = dp(6);
+        restBtn.setLayoutParams(restLp);
+        restBtn.setOnClickListener(v -> {
+            applyTapFeedback(restBtn, isReducedMotionEnabled());
+            dispatchVrCopilotSafetyCommand(vrPeer, pres.secondaryCommand, true);
+        });
+        vrCard.addView(restBtn);
+
+        fleetPeersContainer.addView(vrCard);
+    }
+
+    private void dispatchVrCopilotSafetyCommand(
+            ConnectionSnapshot.PeerView vrPeer,
+            String cmd,
+            boolean targetPaused
+    ) {
+        if (vrPeer == null || !VrCopilotCardModel.isAllowedCommand(cmd)) {
+            return;
+        }
+        final String safePeer = MultiTransportFailover.redactSensitive(
+                vrPeer.nickname.isEmpty() ? vrPeer.deviceId : vrPeer.nickname);
+        final String actionSummary = VrCopilotCardModel.CMD_REST_SANCTUARY.equals(cmd)
+                ? "20-20-20 Rest Sanctuary"
+                : (targetPaused ? "Pause VR" : "Resume VR");
+        ShizukuBridgeManager.get(this).appendLog(
+                AuditLogBuffer.Category.RPC,
+                AuditLogBuffer.Level.INFO,
+                "VR Dad Co-Pilot requested " + cmd + " for " + safePeer
+                        + " (signed mTLS ADR-003 lease required; MAX_APPROVALS=1)");
+        showCaliberToastBanner(
+                actionSummary + " (" + safePeer + "): signed mTLS Co-Pilot lease required",
+                () -> fetchConnectedDevicesAsync(true));
+        fetchConnectedDevicesAsync(false);
     }
 
     private void openBatteryExemptionSettings() {

@@ -1151,6 +1151,39 @@ _RAW_SPECS: tuple[ToolSpec, ...] = (
         },
         required=("session_id",),
     ),
+
+    # --- Shared (Android + Desktop) Chaos VR Dad Co-Pilot mTLS safety controls (ADR-003/ADR-007) ---
+    _spec(
+        "vr.copilot.status",
+        "Phase 0 read-only readback of paired Chaos VR session duration, <= 82 dBA audio headroom, and rest-sanctuary state over mTLS.",
+        slot="shared", phase0_readonly=True, mutating=False, idempotent_default=True, risk_tier="none",
+        timeout_ms=5_000, queue_limit_ms=10_000,
+        properties={
+            "peer_id": {"type": "string", "description": "Optional paired Chaos VR peer identifier."},
+            "include_audio_headroom": {"type": "boolean", "description": "Include <= 82 dBA audio headroom breakdown."},
+        },
+    ),
+    _spec(
+        "vr.copilot.pause",
+        "Pause or resume an active Chaos VR session remotely over mTLS (requires signed ChaosEnvelope v3 + ADR-003 CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="low",
+        timeout_ms=5_000, queue_limit_ms=15_000,
+        properties={
+            "paused": {"type": "boolean", "description": "True to pause active VR playback, False to resume."},
+            "reason": {"type": "string", "description": "Optional parent-supplied short ASCII audit reason."},
+        },
+    ),
+    _spec(
+        "vr.copilot.rest_sanctuary",
+        "Trigger the 20-20-20 eye-rest sanctuary break on a paired Chaos VR peer over mTLS (requires signed ChaosEnvelope v3 + ADR-003 CampaignApprovalLease).",
+        slot="shared", phase0_readonly=False, mutating=True, idempotent_default=True, risk_tier="low",
+        timeout_ms=5_000, queue_limit_ms=15_000,
+        properties={
+            "duration_s": {"type": "integer", "minimum": 20, "maximum": 60, "description": "Eye-rest countdown duration in seconds (20..60)."},
+            "sanctuary_world": {"type": "string", "description": "Optional sanctuary horizon world ID (default 09-zen-lantern-courtyard)."},
+            "reason": {"type": "string", "description": "Optional parent-supplied short ASCII audit reason."},
+        },
+    ),
 )
 
 TOOL_SPECS: tuple[ToolSpec, ...] = tuple(sorted(_RAW_SPECS, key=lambda spec: spec.name))

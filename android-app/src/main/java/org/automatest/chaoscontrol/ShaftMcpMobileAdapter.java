@@ -160,7 +160,10 @@ public final class ShaftMcpMobileAdapter {
                     "stream.stop",
                     "stream.status",
                     "stream.frame",
-                    "stream.input"
+                    "stream.input",
+                    "vr.copilot.status",
+                    "vr.copilot.pause",
+                    "vr.copilot.rest_sanctuary"
             ))
     );
 
@@ -1315,7 +1318,8 @@ public final class ShaftMcpMobileAdapter {
                     "ui.assert_header", "ui.scroll_until_visible", "ui.wait_tree_settle", "ui.observe_state",
                     "ui.rehydrate_observation",
                     "device.capabilities", "device.guide",
-                    "stream.stop", "stream.status", "stream.frame"
+                    "stream.stop", "stream.status", "stream.frame",
+                    "vr.copilot.status"
             ))
     );
 
