@@ -307,7 +307,7 @@ public final class SingleMobileFallbackDriver {
                 "op13",
                 "sub-op13-001",
                 "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66667777888899990000",
-                "OnePlus CPH2655",
+                "Acme Model-B",
                 "phone",
                 "phone",
                 "",
@@ -320,14 +320,14 @@ public final class SingleMobileFallbackDriver {
         //    Must NOT hijack primary 'phone' into 'op13' (with OR without subslot/SPKI)!
         check(
             !OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "phone", "sub-phone-001", "11112222", "Samsung SM-S928B",
+                "phone", "sub-phone-001", "11112222", "Acme Model-A",
                 "op13", "op13", "", ""
             ),
             "primary phone with subslot/SPKI must NOT be hijacked by sole op13"
         );
         check(
             !OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "phone", "", "", "Samsung SM-S928B",
+                "phone", "", "", "Acme Model-A",
                 "op13", "op13", "", ""
             ),
             "primary phone without subslot/SPKI must NOT be hijacked by sole op13"
@@ -336,7 +336,7 @@ public final class SingleMobileFallbackDriver {
         // 3. Secondary 'op13' without local subslot/SPKI yet must NOT be overwritten by 'phone'.
         check(
             !OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "op13", "", "", "OnePlus CPH2655",
+                "op13", "", "", "Acme Model-B",
                 "phone", "phone", "", ""
             ),
             "op13 without subslot must still NOT be overwritten by phone"
@@ -345,7 +345,7 @@ public final class SingleMobileFallbackDriver {
         // 4. Explicit subslot disagreement MUST reject.
         check(
             !OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "phone", "sub-phone-001", "", "Samsung SM-S928B",
+                "phone", "sub-phone-001", "", "Acme Model-A",
                 "op13", "op13", "sub-op13-001", ""
             ),
             "Disagreed subslot_device_id must reject"
@@ -354,7 +354,7 @@ public final class SingleMobileFallbackDriver {
         // 5. Explicit SPKI disagreement MUST reject even if subslot matches (no split-identity bypass).
         check(
             !OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "op13", "sub-op13-001", "aaaa1111", "OnePlus CPH2655",
+                "op13", "sub-op13-001", "aaaa1111", "Acme Model-B",
                 "phone", "phone", "sub-op13-001", "bbbb2222"
             ),
             "Disagreed device_spki_sha256 must reject even when subslot matches"
@@ -374,22 +374,22 @@ public final class SingleMobileFallbackDriver {
         //    (paired same-model phones with local subslot/SPKI or disagreeing entry IDs must reject!).
         check(
             OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "op13", "", "", "OnePlus CPH2655",
-                "op13-main", "OnePlus CPH2655", "", ""
+                "op13", "", "", "Acme Model-B",
+                "op13-main", "Acme Model-B", "", ""
             ),
             "Exact hardware model match on device_id should allow adoption when local subslot/SPKI unset"
         );
         check(
             !OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "op13", "sub-op13-001", "aaaa1111", "OnePlus CPH2655",
-                "phone", "OnePlus CPH2655", "", ""
+                "op13", "sub-op13-001", "aaaa1111", "Acme Model-B",
+                "phone", "Acme Model-B", "", ""
             ),
             "Paired same-model phone with configured subslot/SPKI must NOT be overwritten via hardware model"
         );
         check(
             !OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "op13", "sub-op13-001", "aaaa1111", "OnePlus CPH2655",
-                "phone", "OnePlus CPH2655", "sub-phone-001", "bbbb2222"
+                "op13", "sub-op13-001", "aaaa1111", "Acme Model-B",
+                "phone", "Acme Model-B", "sub-phone-001", "bbbb2222"
             ),
             "Hardware-model match must reject when entry subslot/SPKI disagrees"
         );
@@ -397,14 +397,14 @@ public final class SingleMobileFallbackDriver {
         // 8. Positive match via matching subslot_device_id or device_spki_sha256 allows adoption.
         check(
             OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "op13", "sub-op13-001", "", "OnePlus CPH2655",
+                "op13", "sub-op13-001", "", "Acme Model-B",
                 "op13-renamed", "op13-renamed", "sub-op13-001", ""
             ),
             "Matching subslot_device_id should allow adoption"
         );
         check(
             OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "op13", "", "abcd1234", "OnePlus CPH2655",
+                "op13", "", "abcd1234", "Acme Model-B",
                 "op13-renamed", "op13-renamed", "", "ABCD1234"
             ),
             "Matching device_spki_sha256 (case-insensitive) should allow adoption"
@@ -413,7 +413,7 @@ public final class SingleMobileFallbackDriver {
         // 9. Same non-default nickname ('op13' == 'op13') is safe (no overwrite).
         check(
             OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "op13", "", "", "OnePlus CPH2655",
+                "op13", "", "", "Acme Model-B",
                 "op13", "op13", "", ""
             ),
             "Same nickname should be allowed"
@@ -422,8 +422,8 @@ public final class SingleMobileFallbackDriver {
         // 10. Completely unconfigured blank local identity may adopt sole mobile without conflicting IDs.
         check(
             OwnerPolicy.shouldAdoptSingleMobileFallback(
-                "", "", "", "Samsung SM-S928B",
-                "primary-s24", "primary-s24", "", ""
+                "", "", "", "Acme Model-A",
+                "primary-a", "primary-a", "", ""
             ),
             "Unconfigured blank local identity may adopt sole mobile"
         );
