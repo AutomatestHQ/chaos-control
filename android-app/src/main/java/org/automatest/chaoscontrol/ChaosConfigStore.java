@@ -25,6 +25,15 @@ final class ChaosConfigStore {
             Pattern.compile("^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)+$");
     static final String KEY_SEALED_OWNER_SPKI_B64 = "sealed_owner_spki_b64";
     static final String KEY_SEALED_DEFAULTS_SHA256 = "sealed_defaults_sha256";
+    static final String KEY_LAST_SEALED_WS_URL = "last_sealed_ws_url";
+    static final String KEY_LAST_SEALED_TUNNEL_WS_URL = "last_sealed_tunnel_ws_url";
+    static final String KEY_LAST_SEALED_LAN_WS_URL = "last_sealed_lan_ws_url";
+    static final String KEY_LAST_SEALED_CCB1_BEACON = "last_sealed_ccb1_beacon";
+    static final String KEY_LAST_SEALED_DEVICE_NICKNAME = "last_sealed_device_nickname";
+    static final String KEY_LAST_SEALED_E2EE_SHA256 = "last_sealed_e2ee_sha256";
+    static final String KEY_LAST_SEALED_DEVICE_SPKI = "last_sealed_device_spki_sha256";
+    static final String KEY_LAST_SEALED_SECRET_SHA256 = "last_sealed_secret_sha256";
+    private static final String QUICK_TUNNEL_HOST_SUFFIX = ".trycloudflare" + ".com";
     static final String KEY_BLOCKED_PACKAGES = "blocked_packages_csv";
     static final String KEY_REVOKED_SPKIS = "revoked_spkis";
     static final String KEY_MIN_STREAM_CERT_EPOCH = "min_stream_cert_epoch";
@@ -101,9 +110,13 @@ final class ChaosConfigStore {
         String defaultLan = readOptionalDefaultString("DEFAULT_LAN_WS_URL");
         String defaultBeacon = readOptionalDefaultString("DEFAULT_CCB1_BEACON");
         boolean defaultAutoFetch = readOptionalDefaultBoolean("DEFAULT_CCB1_AUTO_FETCH_ENABLED", true);
+        String defaultNick = isNonEmpty(SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME)
+                ? SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME.trim().toLowerCase(Locale.ROOT)
+                : safeTrim(SealedConfig.DEVICE_NICKNAME).toLowerCase(Locale.ROOT);
         String resolvedTunnel = safeGetString(prefs, KEY_TUNNEL_WS_URL, defaultTunnel);
         String resolvedLan = safeGetString(prefs, KEY_LAN_WS_URL, defaultLan);
         String resolvedBeacon = safeGetString(prefs, KEY_CCB1_BEACON, defaultBeacon);
+        String resolvedNick = safeGetString(prefs, "device_nickname", defaultNick);
 
         if (prefs != null
                 && SealedConfig.SEALED_MODE
@@ -118,40 +131,186 @@ final class ChaosConfigStore {
 
             if (ownerChanged || defaultsChanged) {
                 SharedPreferences.Editor editor = prefs.edit();
-                if (isNonEmpty(SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX)) {
-                    resolvedE2ee = SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX.trim();
+                String existingDevSpki = safeTrim(safeGetString(prefs, "device_spki_sha256", "")).toLowerCase(Locale.ROOT);
+                String existingE2ee = safeTrim(safeGetString(prefs, "e2ee_key_hex", "")).toLowerCase(Locale.ROOT);
+                String existingSecret = safeTrim(safeGetString(prefs, "secret_hex", ""));
+                String defaultDevSpki = safeTrim(SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256).toLowerCase(Locale.ROOT);
+                String defaultE2ee = safeTrim(SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX).toLowerCase(Locale.ROOT);
+                String defaultSecret = safeTrim(SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX);
+                String defaultWs = safeTrim(SealedPairingDefaults.DEFAULT_RELAY_WS_URL);
+                String defaultE2eeSha = sha256HexOrEmpty(defaultE2ee);
+                String defaultSecretSha = sha256HexOrEmpty(defaultSecret);
+                String lastSealedE2eeSha = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_E2EE_SHA256, "")).toLowerCase(Locale.ROOT);
+                String lastSealedDevSpki = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_DEVICE_SPKI, "")).toLowerCase(Locale.ROOT);
+                String lastSealedSecretSha = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_SECRET_SHA256, "")).toLowerCase(Locale.ROOT);
+
+                boolean hasCompiledDefaults = !compiledDefaultsSha.isEmpty();
+                boolean ownerExplicitlyChanged = !resolvedOwnerSpki.isEmpty()
+                        && !SealedConfig.OWNER_ECDSA_SPKI_B64.equals(resolvedOwnerSpki);
+                boolean compiledE2eeChanged = !defaultE2ee.isEmpty()
+                        && (lastSealedE2eeSha.isEmpty()
+                            ? !defaultE2ee.equals(existingE2ee)
+                            : !defaultE2eeSha.equals(lastSealedE2eeSha));
+                boolean compiledDevSpkiChanged = !defaultDevSpki.isEmpty()
+                        && (lastSealedDevSpki.isEmpty()
+                            ? !defaultDevSpki.equals(existingDevSpki)
+                            : !defaultDevSpki.equals(lastSealedDevSpki));
+                boolean compiledSecretChanged = !defaultSecret.isEmpty()
+                        && (lastSealedSecretSha.isEmpty()
+                            ? !defaultSecret.equals(existingSecret)
+                            : !defaultSecretSha.equals(lastSealedSecretSha));
+                boolean deviceIdentityChanged = ownerExplicitlyChanged
+                        || (hasCompiledDefaults && (compiledDevSpkiChanged || compiledE2eeChanged));
+                boolean beaconKeyChanged = ownerExplicitlyChanged
+                        || (hasCompiledDefaults && compiledE2eeChanged);
+                boolean hasAnyTransportDefault = !defaultWs.isEmpty()
+                        || !defaultTunnel.isEmpty()
+                        || !defaultLan.isEmpty()
+                        || !defaultBeacon.isEmpty();
+
+                if (ownerExplicitlyChanged || deviceIdentityChanged) {
+                    resolvedE2ee = defaultE2ee.isEmpty() ? "" : SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX.trim();
                     editor.putString("e2ee_key_hex", resolvedE2ee);
-                }
-                if (isNonEmpty(SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256)) {
-                    resolvedDevSpki = SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256
-                            .trim()
-                            .toLowerCase(Locale.ROOT);
+                    resolvedDevSpki = defaultDevSpki;
                     editor.putString("device_spki_sha256", resolvedDevSpki);
-                }
-                String existingWsPref = safeGetString(prefs, "ws_url", "");
-                if (isNonEmpty(SealedPairingDefaults.DEFAULT_RELAY_WS_URL) && !isNonEmpty(existingWsPref)) {
-                    resolvedWs = SealedPairingDefaults.DEFAULT_RELAY_WS_URL.trim();
-                    editor.putString("ws_url", resolvedWs);
-                }
-                if (isNonEmpty(SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX)) {
-                    resolvedSecret = SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX.trim();
+                    resolvedSecret = defaultSecret;
                     editor.putString("secret_hex", resolvedSecret);
+                } else {
+                    if (!defaultE2ee.isEmpty() && (compiledE2eeChanged || existingE2ee.isEmpty())) {
+                        resolvedE2ee = SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX.trim();
+                        editor.putString("e2ee_key_hex", resolvedE2ee);
+                    }
+                    if (!defaultDevSpki.isEmpty() && (compiledDevSpkiChanged || existingDevSpki.isEmpty())) {
+                        resolvedDevSpki = defaultDevSpki;
+                        editor.putString("device_spki_sha256", resolvedDevSpki);
+                    }
+                    if (!defaultSecret.isEmpty() && (compiledSecretChanged || existingSecret.isEmpty())) {
+                        resolvedSecret = defaultSecret;
+                        editor.putString("secret_hex", resolvedSecret);
+                    }
                 }
-                String existingTunnelPref = safeGetString(prefs, KEY_TUNNEL_WS_URL, "");
-                if (isNonEmpty(defaultTunnel) && !isNonEmpty(existingTunnelPref)) {
-                    resolvedTunnel = defaultTunnel.trim();
+                if (hasCompiledDefaults || ownerExplicitlyChanged) {
+                    editor.putString(KEY_LAST_SEALED_E2EE_SHA256, defaultE2eeSha);
+                    editor.putString(KEY_LAST_SEALED_DEVICE_SPKI, defaultDevSpki);
+                    editor.putString(KEY_LAST_SEALED_SECRET_SHA256, defaultSecretSha);
+                }
+
+                String existingNickPref = safeTrim(safeGetString(prefs, "device_nickname", "")).toLowerCase(Locale.ROOT);
+                String lastSealedNick = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_DEVICE_NICKNAME, "")).toLowerCase(Locale.ROOT);
+                if (deviceIdentityChanged) {
+                    resolvedNick = defaultNick;
+                    editor.putString("device_nickname", resolvedNick);
+                } else if (isNonEmpty(defaultNick) && (
+                        existingNickPref.isEmpty()
+                        || (!lastSealedNick.isEmpty() && existingNickPref.equals(lastSealedNick)))) {
+                    resolvedNick = defaultNick;
+                    editor.putString("device_nickname", resolvedNick);
+                }
+                if (hasCompiledDefaults || ownerExplicitlyChanged || isNonEmpty(defaultNick)) {
+                    editor.putString(KEY_LAST_SEALED_DEVICE_NICKNAME, defaultNick);
+                }
+
+                String existingWsPref = safeTrim(safeGetString(prefs, "ws_url", ""));
+                String lastSealedWs = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_WS_URL, ""));
+                boolean staleQuickTunnelInWs = defaultWs.isEmpty()
+                        && !existingWsPref.isEmpty()
+                        && (isQuickTunnelUrl(existingWsPref)
+                            || (!defaultTunnel.isEmpty()
+                                && normalizeUrlForCompare(existingWsPref).equals(normalizeUrlForCompare(defaultTunnel))));
+                if (deviceIdentityChanged) {
+                    resolvedWs = defaultWs;
+                    editor.putString("ws_url", resolvedWs);
+                } else if (staleQuickTunnelInWs) {
+                    resolvedWs = "";
+                    editor.putString("ws_url", "");
+                } else if (!defaultWs.isEmpty()
+                        && (existingWsPref.isEmpty()
+                            || (!lastSealedWs.isEmpty() && existingWsPref.equals(lastSealedWs)))) {
+                    resolvedWs = defaultWs;
+                    editor.putString("ws_url", resolvedWs);
+                } else if (defaultWs.isEmpty()
+                        && !lastSealedWs.isEmpty()
+                        && existingWsPref.equals(lastSealedWs)
+                        && hasAnyTransportDefault) {
+                    resolvedWs = "";
+                    editor.putString("ws_url", "");
+                }
+                if (hasCompiledDefaults || ownerExplicitlyChanged) {
+                    editor.putString(KEY_LAST_SEALED_WS_URL, defaultWs);
+                }
+
+                String existingTunnelPref = safeTrim(safeGetString(prefs, KEY_TUNNEL_WS_URL, ""));
+                String lastSealedTunnel = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_TUNNEL_WS_URL, ""));
+                if (deviceIdentityChanged) {
+                    resolvedTunnel = defaultTunnel;
                     editor.putString(KEY_TUNNEL_WS_URL, resolvedTunnel);
+                } else if (!defaultTunnel.isEmpty()
+                        && (existingTunnelPref.isEmpty()
+                            || (!lastSealedTunnel.isEmpty() && existingTunnelPref.equals(lastSealedTunnel)))) {
+                    resolvedTunnel = defaultTunnel;
+                    editor.putString(KEY_TUNNEL_WS_URL, resolvedTunnel);
+                } else if (defaultTunnel.isEmpty()
+                        && !lastSealedTunnel.isEmpty()
+                        && existingTunnelPref.equals(lastSealedTunnel)
+                        && hasAnyTransportDefault) {
+                    resolvedTunnel = "";
+                    editor.putString(KEY_TUNNEL_WS_URL, "");
                 }
-                String existingLanPref = safeGetString(prefs, KEY_LAN_WS_URL, "");
-                if (isNonEmpty(defaultLan) && !isNonEmpty(existingLanPref)) {
-                    resolvedLan = defaultLan.trim();
+                if (hasCompiledDefaults || ownerExplicitlyChanged) {
+                    editor.putString(KEY_LAST_SEALED_TUNNEL_WS_URL, defaultTunnel);
+                }
+
+                String existingLanPref = safeTrim(safeGetString(prefs, KEY_LAN_WS_URL, ""));
+                String lastSealedLan = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_LAN_WS_URL, ""));
+                if (deviceIdentityChanged) {
+                    resolvedLan = defaultLan;
                     editor.putString(KEY_LAN_WS_URL, resolvedLan);
+                } else if (!defaultLan.isEmpty()
+                        && (existingLanPref.isEmpty()
+                            || (!lastSealedLan.isEmpty() && existingLanPref.equals(lastSealedLan)))) {
+                    resolvedLan = defaultLan;
+                    editor.putString(KEY_LAN_WS_URL, resolvedLan);
+                } else if (defaultLan.isEmpty()
+                        && !lastSealedLan.isEmpty()
+                        && existingLanPref.equals(lastSealedLan)
+                        && hasAnyTransportDefault) {
+                    resolvedLan = "";
+                    editor.putString(KEY_LAN_WS_URL, "");
                 }
-                String existingBeaconPref = safeGetString(prefs, KEY_CCB1_BEACON, "");
-                if (isNonEmpty(defaultBeacon) && !isNonEmpty(existingBeaconPref)) {
-                    resolvedBeacon = defaultBeacon.trim();
+                if (hasCompiledDefaults || ownerExplicitlyChanged) {
+                    editor.putString(KEY_LAST_SEALED_LAN_WS_URL, defaultLan);
+                }
+
+                String existingBeaconPref = safeTrim(safeGetString(prefs, KEY_CCB1_BEACON, ""));
+                String lastSealedBeacon = safeTrim(safeGetString(prefs, KEY_LAST_SEALED_CCB1_BEACON, ""));
+                if (beaconKeyChanged) {
+                    resolvedBeacon = defaultBeacon;
                     editor.putString(KEY_CCB1_BEACON, resolvedBeacon);
+                    safePutLong(editor, KEY_CCB1_LAST_SEQ, 0L);
+                    safePutLong(editor, KEY_CCB1_LAST_TS_MS, 0L);
+                } else if (!defaultBeacon.isEmpty()
+                        && (existingBeaconPref.isEmpty()
+                            || (!lastSealedBeacon.isEmpty() && existingBeaconPref.equals(lastSealedBeacon)))) {
+                    resolvedBeacon = defaultBeacon;
+                    editor.putString(KEY_CCB1_BEACON, resolvedBeacon);
+                } else if (defaultBeacon.isEmpty()
+                        && !lastSealedBeacon.isEmpty()
+                        && existingBeaconPref.equals(lastSealedBeacon)) {
+                    resolvedBeacon = "";
+                    editor.putString(KEY_CCB1_BEACON, "");
                 }
+                if (deviceIdentityChanged) {
+                    editor.putString(KEY_LKG_KIND, "");
+                    editor.putString(KEY_LKG_WS_URL, "");
+                    safePutLong(editor, KEY_LKG_SUCCEEDED_AT_MS, 0L);
+                    editor.putString(KEY_SUBSLOT_DEVICE_ID, "");
+                    editor.putString(KEY_CACHED_PEERS_JSON, "");
+                    editor.putString(KEY_LAST_TRANSPORT_BANNER, "");
+                }
+                if (hasCompiledDefaults || ownerExplicitlyChanged) {
+                    editor.putString(KEY_LAST_SEALED_CCB1_BEACON, defaultBeacon);
+                }
+
                 resolvedOwnerSpki = SealedConfig.OWNER_ECDSA_SPKI_B64;
                 editor.putString(KEY_SEALED_OWNER_SPKI_B64, resolvedOwnerSpki);
                 if (!compiledDefaultsSha.isEmpty()) {
@@ -159,7 +318,7 @@ final class ChaosConfigStore {
                 }
                 final SharedPreferences.Editor migrationEditor = editor;
                 synchronized (WRITE_LOCK) {
-                    migrationEditor.apply();
+                    flushDurable(migrationEditor);
                 }
             }
         }
@@ -178,10 +337,7 @@ final class ChaosConfigStore {
         this.lastTransportBanner = safeTrim(safeGetString(prefs, KEY_LAST_TRANSPORT_BANNER, ""));
         this.secretHex = safeTrim(resolvedSecret);
         this.e2eeKeyHex = safeTrim(resolvedE2ee);
-        String defaultNick = isNonEmpty(SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME)
-                ? SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME.trim()
-                : SealedConfig.DEVICE_NICKNAME;
-        this.deviceNickname = safeGetString(prefs, "device_nickname", defaultNick);
+        this.deviceNickname = resolvedNick;
         this.deviceSpkiSha256 = safeTrim(resolvedDevSpki);
         this.sealedOwnerSpkiB64 = safeTrim(resolvedOwnerSpki);
         this.allowMainDisplay = safeGetBoolean(prefs, "allow_main_display", false);
@@ -342,16 +498,71 @@ final class ChaosConfigStore {
         return s == null ? "" : s.trim();
     }
 
+    private static String sha256HexOrEmpty(String value) {
+        String clean = safeTrim(value);
+        if (clean.isEmpty()) {
+            return "";
+        }
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(clean.getBytes(StandardCharsets.UTF_8));
+            return SealedConfig.toLowerHex(digest);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String normalizeUrlForCompare(String url) {
+        String clean = safeTrim(url);
+        if (clean.isEmpty()) {
+            return "";
+        }
+        try {
+            URI uri = URI.create(clean);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT).replaceAll("\\.+$", "");
+            int port = uri.getPort();
+            String path = uri.getRawPath() == null ? "" : uri.getRawPath().replaceAll("/+$", "");
+            if (host.isEmpty()) {
+                return clean.toLowerCase(Locale.ROOT).replaceAll("/+$", "");
+            }
+            boolean isDefaultPort = (("https".equals(scheme) || "wss".equals(scheme)) && port == 443)
+                    || (("http".equals(scheme) || "ws".equals(scheme)) && port == 80);
+            String portPart = (port > 0 && !isDefaultPort) ? (":" + port) : "";
+            return scheme + "://" + host + portPart + path;
+        } catch (IllegalArgumentException ignored) {
+            return clean.toLowerCase(Locale.ROOT).replaceAll("/+$", "");
+        }
+    }
+
+    private static boolean isQuickTunnelUrl(String url) {
+        String clean = safeTrim(url);
+        if (clean.isEmpty()) {
+            return false;
+        }
+        try {
+            String host = URI.create(clean).getHost();
+            if (host == null) {
+                return false;
+            }
+            String norm = host.toLowerCase(Locale.ROOT).replaceAll("\\.+$", "");
+            return norm.endsWith(QUICK_TUNNEL_HOST_SUFFIX);
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
     private static String computeCompiledDefaultsSha256() {
-        String e2ee = safeTrim(SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX);
+        String e2ee = safeTrim(SealedPairingDefaults.DEFAULT_E2EE_MASTER_KEY_HEX).toLowerCase(Locale.ROOT);
         String devSpki = safeTrim(SealedPairingDefaults.DEFAULT_DEVICE_SPKI_SHA256).toLowerCase(Locale.ROOT);
         String ws = safeTrim(SealedPairingDefaults.DEFAULT_RELAY_WS_URL);
         String sec = safeTrim(SealedPairingDefaults.DEFAULT_RELAY_SECRET_HEX);
         String tunnel = readOptionalDefaultString("DEFAULT_TUNNEL_WS_URL");
         String lan = readOptionalDefaultString("DEFAULT_LAN_WS_URL");
         String beacon = readOptionalDefaultString("DEFAULT_CCB1_BEACON");
+        String nick = safeTrim(SealedPairingDefaults.DEFAULT_DEVICE_NICKNAME).toLowerCase(Locale.ROOT);
         if (e2ee.isEmpty() && devSpki.isEmpty() && ws.isEmpty() && sec.isEmpty()
-                && tunnel.isEmpty() && lan.isEmpty() && beacon.isEmpty()) {
+                && tunnel.isEmpty() && lan.isEmpty() && beacon.isEmpty() && nick.isEmpty()) {
             return "";
         }
         try {
@@ -366,6 +577,9 @@ final class ChaosConfigStore {
                     + sec;
             if (!tunnel.isEmpty() || !lan.isEmpty() || !beacon.isEmpty()) {
                 material = material + "|" + tunnel + "|" + lan + "|" + beacon;
+            }
+            if (!nick.isEmpty()) {
+                material = material + "|nick:" + nick;
             }
             byte[] digest = MessageDigest.getInstance("SHA-256")
                     .digest(material.getBytes(StandardCharsets.UTF_8));
@@ -449,8 +663,10 @@ final class ChaosConfigStore {
         }
         try {
             java.lang.reflect.Method commitMethod = ed.getClass().getMethod("commit");
-            commitMethod.invoke(ed);
-            return;
+            Object res = commitMethod.invoke(ed);
+            if (!(res instanceof Boolean) || Boolean.TRUE.equals(res)) {
+                return;
+            }
         } catch (NoSuchMethodException ignored) {
             // Minimal JDK test stubs only expose apply().
         } catch (Throwable ignored) {

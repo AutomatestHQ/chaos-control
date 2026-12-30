@@ -561,18 +561,26 @@ class SealedBuilderAndZeroPiiGateTests(unittest.TestCase):
             secrets_dir = td_p / "chaos_home" / "secrets"
             out_apk = td_p / "dist" / "chaos-control-sealed.apk"
 
-            rc = sealer_cli.main([
-                "init-and-seal",
-                "--owner-email",
-                "owner@example.com",
-                "--relay-url",
-                "https://relay.example.com",
-                "--secrets-dir",
-                str(secrets_dir),
-                "--output",
-                str(out_apk),
-                "--verify-only",
-            ])
+            prev_xdg = os.environ.get("XDG_CONFIG_HOME")
+            os.environ["XDG_CONFIG_HOME"] = str(td_p / "xdg_empty")
+            try:
+                rc = sealer_cli.main([
+                    "init-and-seal",
+                    "--owner-email",
+                    "owner@example.com",
+                    "--relay-url",
+                    "https://relay.example.com",
+                    "--secrets-dir",
+                    str(secrets_dir),
+                    "--output",
+                    str(out_apk),
+                    "--verify-only",
+                ])
+            finally:
+                if prev_xdg is None:
+                    os.environ.pop("XDG_CONFIG_HOME", None)
+                else:
+                    os.environ["XDG_CONFIG_HOME"] = prev_xdg
             self.assertEqual(rc, 0)
 
             # 1. Verify 0700 directory permission & 0600 file permissions on every secret
