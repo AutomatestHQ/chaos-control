@@ -27,10 +27,10 @@ final class FileTransferBridgeTests: XCTestCase {
         XCTAssertThrowsError(try FileTransferPolicy.validatePath("Downloads/report.txt:hidden_ads")) { err in
             XCTAssertEqual(err as? FileTransferErrorCode, .pathForbidden)
         }
-        XCTAssertThrowsError(try FileTransferPolicy.validatePath("/Users/alice/.ssh/id_rsa")) { err in
+        XCTAssertThrowsError(try FileTransferPolicy.validatePath("profile/.ssh/id_rsa")) { err in
             XCTAssertEqual(err as? FileTransferErrorCode, .secretPathBlocked)
         }
-        XCTAssertThrowsError(try FileTransferPolicy.validatePath("/Users/alice/.ssh./id_dsa")) { err in
+        XCTAssertThrowsError(try FileTransferPolicy.validatePath("profile/.ssh./id_dsa")) { err in
             XCTAssertEqual(err as? FileTransferErrorCode, .secretPathBlocked)
         }
         XCTAssertThrowsError(try FileTransferPolicy.validatePath("Downloads/.env.local")) { err in
