@@ -1081,10 +1081,15 @@ public final class Bug04CrossLangDriver {
             )
         self.assertEqual(ctx7.exception.code, "KEX_SESSION_MISMATCH")
 
-        # 8. Pipe delimiter in AAD components fails closed
+        # 8. Pipe delimiter in AAD components and non-string e2ee_key_mode fail closed
         with self.assertRaises(cc.ChaosSecurityError) as ctx8:
             cc.build_stream_frame_aad(h1_id, "display-0|injected", now_ms, sid)
         self.assertEqual(ctx8.exception.code, "KEX_AAD_INVALID")
+        with self.assertRaises(cc.ChaosSecurityError) as ctx8b:
+            cc.decrypt_stream_frame(
+                dict(legacy_frame, e2ee_key_mode=False), canonical_host_id="desktop-host", master_key=master_key
+            )
+        self.assertEqual(ctx8b.exception.code, "E2EE_FRAME_INVALID")
 
         # 9. Android host/viewer concurrency & fail-closed contracts
         relay_java = (ANDROID_SRC_DIR / "ChaosRelayService.java").read_text(encoding="utf-8")
@@ -1092,6 +1097,8 @@ public final class Bug04CrossLangDriver {
         self.assertIn("sessionTransferredToPump = true;", relay_java)
         mirror_java = (ANDROID_SRC_DIR / "LiveScreenMirrorActivity.java").read_text(encoding="utf-8")
         self.assertIn("kexGeneration", mirror_java)
+        self.assertIn("kexFailed = true;", mirror_java)
+        self.assertIn("if (kexFailed)", mirror_java)
         self.assertIn("if (activeE2eeSession != null)", mirror_java)
 
 

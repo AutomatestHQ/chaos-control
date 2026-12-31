@@ -2081,39 +2081,45 @@ public final class ChaosRelayService extends Service {
                                             .put("dst_device_id", viewerSrcId)
                                             .put("host_device_id", replyHostTarget)
                                             .put("payload", res);
-                                    sendStreamMessageAsync(reply);
                                     if ("stream.start".equals(type)
                                             && res != null
                                             && res.optBoolean("ok", false)
                                             && streamMsg.optBoolean("viewer_visible", true)) {
-                                        // Acquire wake hold ONLY after authenticated stream.start succeeds with visible viewer (#402).
-                                        screenWakePolicy.onSessionStart(
-                                                "stream.start",
-                                                cfg.keepScreenAwakeDuringSession(),
-                                                cfg.wakeScreenForSession(),
-                                                System.currentTimeMillis(),
-                                                ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
-                                        int negotiatedFps = res.optInt("target_fps", streamMsg.optInt("requested_fps", 30));
-                                        startStreamFramePump(
-                                                mgr,
-                                                cfg,
-                                                replySrcId,
-                                                viewerSrcId,
-                                                replyHostTarget,
-                                                Math.max(1, negotiatedFps),
-                                                effectiveScreen,
-                                                parsedDisplayId,
-                                                streamMsg.optInt("max_width", 720),
-                                                streamMsg.optInt("quality", 65),
-                                                negotiatedE2eeSession);
-                                        sessionTransferredToPump = true;
-                                    } else if ("stream.stop".equals(type)
-                                            && res != null
-                                            && res.optBoolean("ok", false)
-                                            && ("IDLE_LINK_REST".equals(res.optString("state", ""))
-                                                || streamMsg.optBoolean("takeover", false))) {
-                                        stopStreamFramePump();
-                                        screenWakePolicy.onSessionEnd("stream.stop");
+                                        // Hold streamPumpLock across status enqueue + pump swap so concurrent
+                                        // stream.start RPCs cannot invert stream.status vs ephemeral frame key order.
+                                        synchronized (streamPumpLock) {
+                                            sendStreamMessageAsync(reply);
+                                            screenWakePolicy.onSessionStart(
+                                                    "stream.start",
+                                                    cfg.keepScreenAwakeDuringSession(),
+                                                    cfg.wakeScreenForSession(),
+                                                    System.currentTimeMillis(),
+                                                    ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+                                            int negotiatedFps = res.optInt("target_fps", streamMsg.optInt("requested_fps", 30));
+                                            startStreamFramePump(
+                                                    mgr,
+                                                    cfg,
+                                                    replySrcId,
+                                                    viewerSrcId,
+                                                    replyHostTarget,
+                                                    Math.max(1, negotiatedFps),
+                                                    effectiveScreen,
+                                                    parsedDisplayId,
+                                                    streamMsg.optInt("max_width", 720),
+                                                    streamMsg.optInt("quality", 65),
+                                                    negotiatedE2eeSession);
+                                            sessionTransferredToPump = true;
+                                        }
+                                    } else {
+                                        sendStreamMessageAsync(reply);
+                                        if ("stream.stop".equals(type)
+                                                && res != null
+                                                && res.optBoolean("ok", false)
+                                                && ("IDLE_LINK_REST".equals(res.optString("state", ""))
+                                                    || streamMsg.optBoolean("takeover", false))) {
+                                            stopStreamFramePump();
+                                            screenWakePolicy.onSessionEnd("stream.stop");
+                                        }
                                     }
                                 } finally {
                                     if (negotiatedE2eeSession != null && !sessionTransferredToPump) {

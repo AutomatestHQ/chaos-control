@@ -119,6 +119,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private final AtomicLong kexGeneration = new AtomicLong(0L);
     private volatile StreamE2eeKeyExchange.PendingOffer pendingKexOffer = null;
     private volatile StreamE2eeKeyExchange.SessionKey activeE2eeSession = null;
+    private volatile boolean kexFailed = false;
     private volatile String activeFileTransferId = "";
     private volatile String currentRemoteFileDir = "";
     private volatile Runnable lastFileTransferRetry = null;
@@ -2697,6 +2698,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private void clearE2eeKexState() {
         synchronized (kexStateLock) {
             kexGeneration.incrementAndGet();
+            kexFailed = false;
             if (pendingKexOffer != null) {
                 pendingKexOffer.destroy();
                 pendingKexOffer = null;
@@ -3167,6 +3169,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                             stillCurrent = (kexGeneration.get() == expectedGen);
                             if (stillCurrent) {
                                 kexGeneration.incrementAndGet();
+                                kexFailed = true;
                                 if (activeE2eeSession != null) {
                                     activeE2eeSession.destroy();
                                     activeE2eeSession = null;
@@ -3174,6 +3177,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                             }
                         }
                         if (stillCurrent) {
+                            streamingActive = false;
+                            uiHandler.removeCallbacks(streamStartTimeoutRunnable);
                             String errMsg = kexErr.getMessage() == null ? kexErr.getClass().getSimpleName() : kexErr.getMessage();
                             String errCode = errMsg.contains(":") ? errMsg.substring(0, errMsg.indexOf(':')).trim() : "KEX_VERIFY_FAILED";
                             logStreamAudit(
@@ -3220,6 +3225,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     decodeExec.execute(() -> {
                         byte[] ephemeralKeyCopy = null;
                         try {
+                            if (kexFailed) {
+                                // Fail closed after KEX verification failure; never fall back to master key.
+                                return;
+                            }
                             final byte[] key;
                             final String aadSessionId;
                             if (StreamE2eeKeyExchange.KEX_SUITE.equals(frameKeyMode)) {

@@ -5046,8 +5046,14 @@ def decrypt_stream_frame(
     raw_ts = frame_payload.get("ts_ms", frame_payload.get("sent_at_ms", 0))
     if not _is_strict_int(raw_ts):
         raise ChaosSecurityError("E2EE_FRAME_INVALID", "stream.frame ts_ms must be an integer")
-    key_mode = str(frame_payload.get("e2ee_key_mode") or "").strip()
-    frame_sid = str(frame_payload.get("e2ee_session_id") or "").strip()
+    raw_key_mode = frame_payload.get("e2ee_key_mode")
+    if raw_key_mode is not None and not isinstance(raw_key_mode, str):
+        raise ChaosSecurityError("E2EE_FRAME_INVALID", "stream.frame e2ee_key_mode must be a string")
+    raw_frame_sid = frame_payload.get("e2ee_session_id")
+    if raw_frame_sid is not None and not isinstance(raw_frame_sid, str):
+        raise ChaosSecurityError("E2EE_FRAME_INVALID", "stream.frame e2ee_session_id must be a string")
+    key_mode = raw_key_mode.strip() if isinstance(raw_key_mode, str) else ""
+    frame_sid = raw_frame_sid.strip() if isinstance(raw_frame_sid, str) else ""
     if key_mode == A2A_STREAM_KEX_SUITE:
         if (
             session_key is None

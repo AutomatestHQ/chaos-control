@@ -576,8 +576,8 @@ public final class StreamE2eeKeyExchange {
     }
 
     static ECPublicKey validateP256PublicKey(byte[] spkiDer, String fieldName) {
-        if (spkiDer == null || spkiDer.length == 0 || spkiDer.length > 384) {
-            throw new SecurityException("KEX_KEY_INVALID: " + fieldName + " DER length invalid");
+        if (spkiDer == null || spkiDer.length != 91 || spkiDer[26] != 0x04) {
+            throw new SecurityException("KEX_KEY_INVALID: " + fieldName + " must be uncompressed 91-byte NIST P-256 SPKI DER");
         }
         try {
             KeyFactory kf = KeyFactory.getInstance("EC");
