@@ -234,7 +234,7 @@ public class SliceBHarness {
         ok(DozeExemptionPolicy.detectOemFamily("OPPO") == DozeExemptionPolicy.OemFamily.OXYGEN_COLOR_OS, "OPPO -> ColorOS");
         ok(DozeExemptionPolicy.detectOemFamily("samsung") == DozeExemptionPolicy.OemFamily.ONE_UI, "Samsung -> OneUI");
         ok(DozeExemptionPolicy.detectOemFamily("Xiaomi") == DozeExemptionPolicy.OemFamily.HYPER_OS, "Xiaomi -> HyperOS");
-        ok(DozeExemptionPolicy.detectOemFamily("Google") == DozeExemptionPolicy.OemFamily.AOSP, "Google -> AOSP");
+        ok(DozeExemptionPolicy.detectOemFamily("GenericAosp") == DozeExemptionPolicy.OemFamily.AOSP, "Generic -> AOSP");
 
         ok(DozeExemptionPolicy.oemChecklist("OnePlus").size() == 3, "OxygenOS 3-step checklist");
         ok(!DozeExemptionPolicy.oemDeepLinkTargets("OnePlus").isEmpty(), "OxygenOS deep link targets");

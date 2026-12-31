@@ -197,10 +197,12 @@ public final class ExitInfoFormatter {
     }
 
     /** Formats a redacted structured audit log line when OemFreezeGapDetector detects a >45s freeze gap (#405). */
-    public static String formatOemFreezeAuditEntry(long gapMs, String manufacturer) {
+    public static String formatOemFreezeAuditEntry(long gapMs, String oemLabel) {
         long secs = Math.max(0L, gapMs) / 1000L;
-        String oem = DozeExemptionPolicy.normalizeOemLabel(manufacturer);
-        return "OEM_FREEZE_DETECTED (" + oem + "): heartbeat delayed " + secs
+        String cleanOem = (oemLabel == null || oemLabel.trim().isEmpty())
+                ? "Android"
+                : LogRedactor.scrub(oemLabel.trim());
+        return "OEM_FREEZE_DETECTED (" + cleanOem + "): heartbeat delayed " + secs
                 + "s (>45s cgroup freeze gap); probing/reconnecting relay.";
     }
 

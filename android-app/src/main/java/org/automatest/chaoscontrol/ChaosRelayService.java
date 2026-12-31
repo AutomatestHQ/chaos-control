@@ -1406,7 +1406,8 @@ public final class ChaosRelayService extends Service {
                                 mgr.appendLog(
                                         AuditLogBuffer.Category.ERRORS,
                                         AuditLogBuffer.Level.WARN,
-                                        ExitInfoFormatter.formatOemFreezeAuditEntry(gap.gapMs, Build.MANUFACTURER));
+                                        ExitInfoFormatter.formatOemFreezeAuditEntry(
+                                                gap.gapMs, DozeExemptionPolicy.normalizeOemLabel(Build.MANUFACTURER)));
                                 if (ws.isStale(Rfc6455TlsWebSocket.STALE_IDLE_THRESHOLD_MS)) {
                                     staleClosed.set(true);
                                     ws.closeQuietly();
