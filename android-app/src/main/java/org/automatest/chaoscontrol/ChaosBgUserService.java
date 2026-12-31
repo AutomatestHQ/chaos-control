@@ -1565,6 +1565,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
             case "ui.if_present_tap": {
                 final String selText, selTarget, selDesc, selResId, selRef;
+                final boolean exactMatch;
                 final Set<String> excludedPkgs;
                 try {
                     selText = optStrictString(req, "text");
@@ -1572,6 +1573,15 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     selDesc = optStrictString(req, "content_desc");
                     selResId = optStrictString(req, "resource_id");
                     selRef = optStrictString(req, "node_ref");
+                    boolean parsedExact = false;
+                    if (req.has("exact") && !req.isNull("exact")) {
+                        Object rawExact = req.opt("exact");
+                        if (!(rawExact instanceof Boolean)) {
+                            throw new IllegalArgumentException("exact must be a boolean");
+                        }
+                        parsedExact = (Boolean) rawExact;
+                    }
+                    exactMatch = parsedExact;
                     excludedPkgs = ownerPolicy.effectiveExcludedPackages(extractExcludedPackages(req));
                 } catch (IllegalArgumentException iae) {
                     String msg = String.valueOf(iae.getMessage());
@@ -1584,7 +1594,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int displayId = resolveTargetDisplayId(req);
                 int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
                 List<Map<String, Object>> nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
-                Map<String, Object> matched = refineSpatialMatch(req, nodes, findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef, true), true);
+                Map<String, Object> matched = refineSpatialMatch(
+                        req, nodes, findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef, true, exactMatch), true, exactMatch);
                 int[] center = matched == null ? null : extractCenterFromBounds(matched);
                 if (matched == null || center == null) {
                     return new JSONObject()
@@ -2862,53 +2873,21 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             String resourceId,
             String nodeRef,
             boolean forTap) {
-        String wantTextLow = safeTrim(text).toLowerCase(Locale.ROOT);
-        String wantTarget = safeTrim(target);
-        String wantTargetLow = wantTarget.toLowerCase(Locale.ROOT);
-        String wantDescLow = safeTrim(contentDesc).toLowerCase(Locale.ROOT);
-        String wantRes = safeTrim(resourceId);
-        String wantRef = safeTrim(nodeRef);
-        if (nodes == null || (wantTextLow.isEmpty() && wantTarget.isEmpty()
-                && wantDescLow.isEmpty() && wantRes.isEmpty() && wantRef.isEmpty())) {
-            return null;
-        }
-        for (Map<String, Object> n : nodes) {
-            if (n == null || Boolean.TRUE.equals(n.get("masked"))) continue;
-            boolean isPw = Boolean.TRUE.equals(n.get("password"))
-                    || Boolean.TRUE.equals(n.get("isPassword"))
-                    || Boolean.TRUE.equals(n.get("is_password"))
-                    || "password".equalsIgnoreCase(nodeStr(n, "input_type"));
-            if (forTap && (isPw || Boolean.FALSE.equals(n.get("enabled")))) continue;
-            String nRef = nodeStr(n, "ref");
-            String nId = nodeStr(n, "id");
-            String nResId = nodeStr(n, "resource_id");
-            String nTextLow = isPw ? "" : nodeStr(n, "text").toLowerCase(Locale.ROOT);
-            String nDesc = isPw ? "" : firstNonEmpty(
-                    nodeStr(n, "desc"), nodeStr(n, "content_desc"), nodeStr(n, "contentDescription"));
-            String nDescLow = nDesc.toLowerCase(Locale.ROOT);
+        return UiNodeMatcher.findMatchingNode(
+                nodes, text, target, contentDesc, resourceId, nodeRef, forTap, false);
+    }
 
-            if (!wantRef.isEmpty() && !wantRef.equals(nRef)) continue;
-            if (!wantRes.isEmpty()) {
-                boolean qualified = wantRes.contains(":id/");
-                boolean resMatch = qualified
-                        ? nResId.equals(wantRes)
-                        : (nId.equals(wantRes) || nResId.equals(wantRes) || nResId.endsWith(":id/" + wantRes));
-                if (!resMatch) {
-                    continue;
-                }
-            }
-            if (!wantDescLow.isEmpty() && !nDescLow.contains(wantDescLow)) continue;
-            if (!wantTextLow.isEmpty() && !nTextLow.contains(wantTextLow)) continue;
-            if (!wantTarget.isEmpty() && !(nTextLow.contains(wantTargetLow)
-                    || nDescLow.contains(wantTargetLow)
-                    || nId.toLowerCase(Locale.ROOT).contains(wantTargetLow)
-                    || nResId.toLowerCase(Locale.ROOT).contains(wantTargetLow)
-                    || nRef.equals(wantTarget))) {
-                continue;
-            }
-            return n;
-        }
-        return null;
+    static Map<String, Object> findMatchingNode(
+            List<Map<String, Object>> nodes,
+            String text,
+            String target,
+            String contentDesc,
+            String resourceId,
+            String nodeRef,
+            boolean forTap,
+            boolean exactMatch) {
+        return UiNodeMatcher.findMatchingNode(
+                nodes, text, target, contentDesc, resourceId, nodeRef, forTap, exactMatch);
     }
 
     static List<Map<String, Object>> findAllMatchingNodes(
@@ -2919,13 +2898,25 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             String resourceId,
             String nodeRef,
             boolean forTap) {
+        return findAllMatchingNodes(nodes, text, target, contentDesc, resourceId, nodeRef, forTap, false);
+    }
+
+    static List<Map<String, Object>> findAllMatchingNodes(
+            List<Map<String, Object>> nodes,
+            String text,
+            String target,
+            String contentDesc,
+            String resourceId,
+            String nodeRef,
+            boolean forTap,
+            boolean exactMatch) {
         List<Map<String, Object>> hits = new ArrayList<>();
         if (nodes == null) {
             return hits;
         }
         for (Map<String, Object> n : nodes) {
             Map<String, Object> hit = findMatchingNode(
-                    Collections.singletonList(n), text, target, contentDesc, resourceId, nodeRef, forTap);
+                    Collections.singletonList(n), text, target, contentDesc, resourceId, nodeRef, forTap, exactMatch);
             if (hit != null) {
                 hits.add(hit);
             }
@@ -2971,6 +2962,15 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             List<Map<String, Object>> nodes,
             Map<String, Object> fallback,
             boolean forTap) {
+        return refineSpatialMatch(req, nodes, fallback, forTap, false);
+    }
+
+    static Map<String, Object> refineSpatialMatch(
+            JSONObject req,
+            List<Map<String, Object>> nodes,
+            Map<String, Object> fallback,
+            boolean forTap,
+            boolean exactMatch) {
         String rel = spatialRelationOf(req);
         if (rel.isEmpty()) {
             return fallback;
@@ -3000,7 +3000,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             return fallback;
         }
         List<Map<String, Object>> candidates = hasSelector(selText, selTarget, selDesc, selResId, selRef)
-                ? findAllMatchingNodes(nodes, selText, selTarget, selDesc, selResId, selRef, forTap)
+                ? findAllMatchingNodes(nodes, selText, selTarget, selDesc, selResId, selRef, forTap, exactMatch)
                 : (nodes == null ? Collections.emptyList() : nodes);
         for (Map<String, Object> cand : candidates) {
             if (cand == null || Boolean.TRUE.equals(cand.get("masked"))) continue;

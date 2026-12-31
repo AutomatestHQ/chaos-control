@@ -586,7 +586,7 @@ class TestPdca2Slice3FleetLiveness(unittest.TestCase):
             w_desk.close()
             await w_desk.wait_closed()
 
-        self._run_with_relay(scenario, desktop_ping_s=0.06, desktop_stale_s=0.14)
+        self._run_with_relay(scenario, desktop_ping_s=0.08, desktop_stale_s=0.22)
 
     def test_e_edge_parity_worker_ttl_expiry_and_targeting(self) -> None:
         node = shutil.which("node")

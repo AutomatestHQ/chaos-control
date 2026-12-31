@@ -350,10 +350,26 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         inFlightMirrorDeviceId = "";
         connectAction.reset();
         activeConnectToken = -1L;
+        ChaosConfigStore resumeCfg = ChaosConfigStore.get(this);
+        if (resumeCfg.isPostUpdateRecoveryPending()) {
+            if ((!SealedConfig.SEALED_MODE || PackageReplacedReceiver.isSealedRuntimeValid())
+                    && resumeCfg.isRelayEnabled()
+                    && PackageReplacedReceiver.hasValidRelayConfig(
+                    resumeCfg.wsUrl(), resumeCfg.tunnelWsUrl(), resumeCfg.lanWsUrl(),
+                    resumeCfg.ccb1Beacon(), resumeCfg.secretHex())) {
+                try {
+                    startForegroundService(new Intent(this, ChaosRelayService.class)
+                            .setAction(ChaosRelayService.ACTION_START));
+                } catch (RuntimeException ignored) {
+                }
+            } else {
+                ChaosRelayService.clearPostUpdateRecovery(this);
+            }
+        }
         int nightMode = currentSystemNightMode();
         if (nightMode != lastNightMode) {
             lastNightMode = nightMode;
-            if (ThemePalette.MODE_SYSTEM.equals(ChaosConfigStore.get(this).themeMode()) && rootScroll != null) {
+            if (ThemePalette.MODE_SYSTEM.equals(resumeCfg.themeMode()) && rootScroll != null) {
                 applyThemeInPlace();
                 ChaosGuideOverlayManager.get(this).refreshTheme(nightMode);
             } else {
@@ -3753,7 +3769,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void openBatteryExemptionSettings() {
         boolean ignoring = isIgnoringBatteryOptimizations();
         boolean oemFrozen = ShizukuBridgeManager.get(this).hasOemFreezeDetected();
-        if (oemFrozen) {
+        boolean isOxygenOrColorOs = DozeExemptionPolicy.detectOemFamily(Build.MANUFACTURER)
+                == DozeExemptionPolicy.OemFamily.OXYGEN_COLOR_OS;
+        if (oemFrozen || (!ignoring && isOxygenOrColorOs)) {
             for (DozeExemptionPolicy.DeepLinkTarget target : DozeExemptionPolicy.oemDeepLinkTargets(Build.MANUFACTURER)) {
                 try {
                     Intent oemIntent = new Intent();

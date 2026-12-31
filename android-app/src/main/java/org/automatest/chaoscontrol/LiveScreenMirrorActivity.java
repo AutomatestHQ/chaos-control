@@ -102,8 +102,19 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private final AtomicLong fileReqSeq = new AtomicLong(0L);
     private final AtomicBoolean fileTransferCancelled = new AtomicBoolean(false);
     private final AtomicBoolean fileTransferInFlight = new AtomicBoolean(false);
+    private static final class PendingCertUpgrade {
+        final String reqId;
+        final java.util.concurrent.CompletableFuture<Boolean> future;
+
+        PendingCertUpgrade(String reqId, java.util.concurrent.CompletableFuture<Boolean> future) {
+            this.reqId = reqId == null ? "" : reqId;
+            this.future = future;
+        }
+    }
+
     private volatile java.util.concurrent.CompletableFuture<JSONObject> activeFileRpcFuture = null;
-    private volatile java.util.concurrent.CompletableFuture<Boolean> pendingFileCertUpgradeFuture = null;
+    private volatile PendingCertUpgrade pendingFileCertUpgrade = null;
+    private volatile String activeStreamCertReqId = "";
     private volatile String activeFileTransferId = "";
     private volatile String currentRemoteFileDir = "";
     private volatile Runnable lastFileTransferRetry = null;
@@ -137,7 +148,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private boolean androidUseBackgroundDisplay = false;
     private volatile boolean streamingActive = false;
     private volatile boolean pendingStreamStart = false;
-    private volatile boolean certProvisioningInFlight = false;
     private boolean staleErrorBlockingInput = false;
 
     private volatile long pendingEchoSentElapsedMs = -1L;
@@ -237,8 +247,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private Button moreBtn;
 
     private final Runnable certProvisionTimeoutRunnable = () -> {
-        if (!isFinishing() && !isDestroyed() && certProvisioningInFlight) {
-            certProvisioningInFlight = false;
+        if (!isFinishing() && !isDestroyed() && !activeStreamCertReqId.isEmpty()) {
+            activeStreamCertReqId = "";
             logStreamAudit(
                     AuditLogBuffer.Category.RPC,
                     AuditLogBuffer.Level.ERROR,
@@ -381,7 +391,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             retryBtn.setText(retryAction.idleLabel());
         }
         pendingStreamStart = false;
-        certProvisioningInFlight = false;
+        activeStreamCertReqId = "";
         dismissOpenDialogs();
         ChaosRelayService.setStreamListener(null);
         if (streamingActive) {
@@ -397,11 +407,12 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             f.cancel(true);
         }
         pendingFileResponses.clear();
-        java.util.concurrent.CompletableFuture<Boolean> certUpgradeFut = pendingFileCertUpgradeFuture;
-        if (certUpgradeFut != null) {
-            certUpgradeFut.cancel(true);
-            pendingFileCertUpgradeFuture = null;
+        PendingCertUpgrade certUpgrade = pendingFileCertUpgrade;
+        if (certUpgrade != null) {
+            pendingFileCertUpgrade = null;
+            certUpgrade.future.cancel(true);
         }
+        activeStreamCertReqId = "";
         dismissOpenDialogs();
         retryAction.detach();
         activeRetryToken = -1L;
@@ -524,25 +535,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         zoomLp.setMarginEnd(dp(4));
         zoomPercentBadge.setLayoutParams(zoomLp);
         topBar.addView(zoomPercentBadge);
-        // Fitts >= 48dp TouchDelegate around compact zoomPercentBadge without expanding topBar height.
+        // Fitts >= 48dp TouchDelegate around compact zoomPercentBadge only while zoomed (> 1.0f) (#432).
         topBar.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            if (zoomPercentBadge == null) {
-                return;
-            }
-            android.graphics.Rect hit = new android.graphics.Rect();
-            zoomPercentBadge.getHitRect(hit);
-            if (hit.isEmpty()) {
-                return;
-            }
-            int padW = Math.max(0, (fittsMinPx - hit.width() + 1) / 2);
-            int padH = Math.max(0, (fittsMinPx - hit.height() + 1) / 2);
-            hit.inset(-padW, -padH);
-            hit.top = Math.max(0, hit.top);
-            hit.bottom = Math.min(bottom - top, hit.bottom);
-            if (disconnectBtn != null && disconnectBtn.getLeft() > hit.left) {
-                hit.right = Math.min(hit.right, disconnectBtn.getLeft());
-            }
-            topBar.setTouchDelegate(new android.view.TouchDelegate(hit, zoomPercentBadge));
+            updateZoomBadgeTouchDelegate();
         });
 
         telemetryPill = new TextView(this);
@@ -1019,9 +1014,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private boolean requestFileCertUpgradeSync(String canonicalHost) {
         java.util.concurrent.CompletableFuture<Boolean> upgradeFut = new java.util.concurrent.CompletableFuture<>();
-        pendingFileCertUpgradeFuture = upgradeFut;
+        String reqId = ChaosRelayService.nextStreamCertRequestId();
+        PendingCertUpgrade holder = new PendingCertUpgrade(reqId, upgradeFut);
+        pendingFileCertUpgrade = holder;
         try {
-            boolean sent = ChaosRelayService.requestPeerStreamCertIfNeeded(this, canonicalHost);
+            boolean sent = ChaosRelayService.requestPeerStreamCertIfNeededWithId(this, canonicalHost, reqId);
             if (!sent) {
                 return false;
             }
@@ -1030,8 +1027,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         } catch (Throwable ignored) {
             return false;
         } finally {
-            if (pendingFileCertUpgradeFuture == upgradeFut) {
-                pendingFileCertUpgradeFuture = null;
+            if (pendingFileCertUpgrade == holder) {
+                pendingFileCertUpgrade = null;
             }
         }
     }
@@ -1576,10 +1573,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         if (activeFut != null) {
             activeFut.cancel(true);
         }
-        java.util.concurrent.CompletableFuture<Boolean> certUpgradeFut = pendingFileCertUpgradeFuture;
-        if (certUpgradeFut != null) {
-            pendingFileCertUpgradeFuture = null;
-            certUpgradeFut.cancel(true);
+        PendingCertUpgrade certUpgrade = pendingFileCertUpgrade;
+        if (certUpgrade != null) {
+            pendingFileCertUpgrade = null;
+            certUpgrade.future.cancel(true);
         }
         sendFileCancelBestEffort(tid);
         updateFilesUi("Cancelling transfer...", 0, false, false, false);
@@ -2086,8 +2083,38 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             zoomPercentBadge.setContentDescription(zoomed
                     ? "Reset viewport zoom to 100%"
                     : "Viewport zoom percentage");
+            updateZoomBadgeTouchDelegate();
         }
         refreshCursorOverlay();
+    }
+
+    private void updateZoomBadgeTouchDelegate() {
+        if (topBar == null || zoomPercentBadge == null) {
+            return;
+        }
+        boolean zoomed = zoomScale > MIN_ZOOM_SCALE + 0.001f;
+        if (!zoomed) {
+            topBar.setTouchDelegate(null);
+            return;
+        }
+        android.graphics.Rect hit = new android.graphics.Rect();
+        zoomPercentBadge.getHitRect(hit);
+        if (hit.isEmpty()) {
+            return;
+        }
+        int fittsMinPx = dp(48);
+        int padW = Math.max(0, (fittsMinPx - hit.width() + 1) / 2);
+        int padH = Math.max(0, (fittsMinPx - hit.height() + 1) / 2);
+        hit.inset(-padW, -padH);
+        hit.top = Math.max(0, hit.top);
+        int barHeight = topBar.getHeight();
+        if (barHeight > 0) {
+            hit.bottom = Math.min(barHeight, hit.bottom);
+        }
+        if (disconnectBtn != null && disconnectBtn.getLeft() > hit.left) {
+            hit.right = Math.min(hit.right, disconnectBtn.getLeft());
+        }
+        topBar.setTouchDelegate(new android.view.TouchDelegate(hit, zoomPercentBadge));
     }
 
     private void resetViewportZoomAndPan() {
@@ -2607,7 +2634,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
         final String canonicalTargetHost = canonicalTargetHost();
         if (!ChaosRelayService.isRelayConnected()) {
-            certProvisioningInFlight = false;
+            activeStreamCertReqId = "";
             telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.OFFLINE);
             logStreamAudit(
                     AuditLogBuffer.Category.NETWORK,
@@ -2622,16 +2649,19 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             return;
         }
         if (!ChaosRelayService.hasValidPeerStreamCert(this, canonicalTargetHost)) {
-            certProvisioningInFlight = true;
+            String certReqId = ChaosRelayService.nextStreamCertRequestId();
+            activeStreamCertReqId = certReqId;
             telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.CONNECTING);
             applyErrorSurface(
                     "Provisioning stream certificate...",
                     "Requesting owner-signed stream capability for " + targetNickname + ".",
                     "Reconnecting...");
             updateTelemetryUi();
-            boolean sent = ChaosRelayService.requestPeerStreamCertIfNeeded(this, canonicalTargetHost);
+            boolean sent = ChaosRelayService.requestPeerStreamCertIfNeededWithId(this, canonicalTargetHost, certReqId);
             if (!sent) {
-                certProvisioningInFlight = false;
+                if (certReqId.equals(activeStreamCertReqId)) {
+                    activeStreamCertReqId = "";
+                }
                 telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.ERROR);
                 logStreamAudit(
                         AuditLogBuffer.Category.RPC,
@@ -2648,7 +2678,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             uiHandler.postDelayed(certProvisionTimeoutRunnable, CERT_PROVISION_TIMEOUT_MS);
             return;
         }
-        certProvisioningInFlight = false;
+        activeStreamCertReqId = "";
         telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.CONNECTING);
         applyErrorSurface(
                 "Connecting to " + targetNickname + "...",
@@ -2967,27 +2997,37 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             return;
         }
         if ("stream.cert_response".equals(msgType)) {
+            final String respReqId = msg.optString("request_id", "").trim();
+            if (respReqId.isEmpty()) {
+                return;
+            }
             final boolean certOk = msg.optBoolean("ok", false);
             final boolean certVerified = msg.optBoolean("cert_verified", false);
             final String certErrCode = msg.optString("error_code", "");
             final String certErr = msg.optString("error", "");
-            java.util.concurrent.CompletableFuture<Boolean> upgradeWaiter = pendingFileCertUpgradeFuture;
-            if (upgradeWaiter != null) {
-                pendingFileCertUpgradeFuture = null;
-                upgradeWaiter.complete(certOk && certVerified);
-                if (!certProvisioningInFlight && !pendingStreamStart) {
-                    return;
+            PendingCertUpgrade upgradeHolder = pendingFileCertUpgrade;
+            if (upgradeHolder != null
+                    && !upgradeHolder.reqId.isEmpty()
+                    && upgradeHolder.reqId.equals(respReqId)) {
+                if (pendingFileCertUpgrade == upgradeHolder) {
+                    pendingFileCertUpgrade = null;
                 }
+                upgradeHolder.future.complete(certOk && certVerified);
+                return;
             }
+            final String expectedStreamReqId = activeStreamCertReqId;
+            if (expectedStreamReqId.isEmpty() || !expectedStreamReqId.equals(respReqId)) {
+                // Unsolicited, stale, or mismatched stream.cert_response; fail closed without touching mirror UI.
+                return;
+            }
+            activeStreamCertReqId = "";
             uiHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) {
                     return;
                 }
-                final boolean wasProvisioningStream = certProvisioningInFlight || pendingStreamStart;
                 uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
-                certProvisioningInFlight = false;
                 if (certOk && certVerified) {
-                    if (pendingStreamStart || (!streamingActive && wasProvisioningStream)) {
+                    if (pendingStreamStart || !streamingActive) {
                         telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.CONNECTING);
                         applyErrorSurface(
                                 "Connecting to " + targetNickname + "...",
@@ -2996,7 +3036,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         updateTelemetryUi();
                         sendStreamStart();
                     }
-                } else if (wasProvisioningStream || !streamingActive) {
+                } else {
                     String reason = !certErrCode.isEmpty()
                             ? certErrCode
                             : (!certErr.isEmpty() ? certErr : "STREAM_CERT_REJECTED");
@@ -3223,6 +3263,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         && !"ERR_TARGET_OFFLINE".equals(effErrCode)
                         && !"USER_TAKEOVER_EPOCH_REVOKED".equals(effErrCode)
                         && !"MAIN_DISPLAY_LOCKED".equals(effErrCode)
+                        && !"MAIN_DISPLAY_FORBIDDEN".equals(effErrCode)
                         && !"OWNER_PAUSED".equals(effErrCode)
                         && lastRenderedBitmap != null;
                 if (!isBenignInputErr) {

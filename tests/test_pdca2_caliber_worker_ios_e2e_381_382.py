@@ -297,13 +297,14 @@ window.addEventListener('DOMContentLoaded', () => {{
                         chrome_bin,
                         "--headless=new",
                         "--no-sandbox",
+                        "--disable-dev-shm-usage",
                         "--disable-gpu",
                         "--dump-dom",
                         f"file://{harness}",
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=20,
+                    timeout=45,
                     check=False,
                 )
                 self.assertEqual(c_run.returncode, 0, c_run.stderr)

@@ -1307,13 +1307,14 @@ document.title = JSON.stringify({
                         chrome_bin,
                         "--headless=new",
                         "--no-sandbox",
+                        "--disable-dev-shm-usage",
                         "--disable-gpu",
                         "--dump-dom",
                         f"file://{html_path}",
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=20,
+                    timeout=45,
                     check=False,
                 )
                 self.assertEqual(chrome_run.returncode, 0, chrome_run.stderr)

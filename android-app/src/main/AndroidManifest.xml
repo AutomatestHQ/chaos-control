@@ -103,6 +103,12 @@
             </intent-filter>
         </service>
 
+        <service
+            android:name=".PostUpdateReconnectJobService"
+            android:enabled="true"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
         <receiver
             android:name=".PackageReplacedReceiver"
             android:enabled="true"
