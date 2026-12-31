@@ -2840,15 +2840,21 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         if ("file.response".equals(msgType)) {
             JSONObject filePayload = msg.optJSONObject("payload");
             final String reqId = msg.optString("request_id", "");
+            final String outerSrc = msg.optString("src_device_id", "");
+            final String outerHost = msg.optString("host_device_id", "");
+            final String payloadHost = filePayload != null ? filePayload.optString("host_device_id", "") : "";
             final String fileMsgHost = OwnerPolicy.resolveAuthoritativeStreamHost(
-                    msg.optString("src_device_id", ""),
-                    msg.optString("host_device_id", ""),
-                    filePayload != null ? filePayload.optString("host_device_id", "") : "");
-            final boolean isRelayOriginatedError = fileMsgHost.isEmpty()
-                    && filePayload != null
-                    && !filePayload.optBoolean("ok", true)
-                    && !reqId.isEmpty()
-                    && pendingFileResponses.containsKey(reqId);
+                    outerSrc, outerHost, payloadHost);
+            final boolean hasExplicitOkFalse = filePayload != null
+                    && filePayload.has("ok")
+                    && !filePayload.optBoolean("ok", true);
+            final boolean isRelayOriginatedError = OwnerPolicy.isRelayOriginatedFileError(
+                    outerSrc,
+                    outerHost,
+                    payloadHost,
+                    hasExplicitOkFalse,
+                    reqId,
+                    !reqId.isEmpty() && pendingFileResponses.containsKey(reqId));
             if (!isRelayOriginatedError
                     && !OwnerPolicy.isMatchingStreamHost(fileMsgHost, targetDeviceId, targetNickname)) {
                 return;

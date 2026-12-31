@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real Android-to-Relay-to-Desktop WebSocket regression tests for #422.
 
-Reproduces the live OnePlus 13 (`13ec0e21`) -> `rog` failure where a secondary/named
+Reproduces the live secondary-mobile (`op13-test-01`) -> `rog` failure where a named
 mobile peer holding its own isolated per-device `e2ee_master_key` streamed live frames
 successfully while `Files` (`file.list`, upload, download) failed with
 `FILE_REQ_MAC_INVALID` collapsed to `Browse failed [NetworkError]`.
@@ -301,7 +301,7 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                     slot="mobile",
                     platform="android",
                     device_spki_b64=base64.b64encode(op13_enroll_pub).decode("ascii"),
-                    subslot_device_id="sub-op13-13ec0e21",
+                    subslot_device_id="sub-op13-test-01",
                 )
                 op13_vault_path = secrets_dir / "mobile_pairing_vault_oneplus13.json"
                 op13_vault_path.write_text(
@@ -363,7 +363,7 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                         port,
                         secret_hex,
                         nickname="oneplus13",
-                        subslot_device_id="sub-op13-13ec0e21",
+                        subslot_device_id="sub-op13-test-01",
                     )
 
                     async def _send_and_await(msg: dict[str, Any], expect_type: str, req_id: str) -> dict[str, Any]:
@@ -865,6 +865,13 @@ public final class TestHarness422 {
         ok("[NetworkError]".equals(CaliberAsyncAction.redactErrorCode("https://relay.example.com/ws?token=secret")), "URL still redacted");
         ok("[NetworkError]".equals(CaliberAsyncAction.redactErrorCode("Bearer super_secret_token")), "Bearer still redacted");
 
+        // 1b. Verify OwnerPolicy.isRelayOriginatedFileError fails closed on contradictory/spoofed hosts and ok:true
+        ok(OwnerPolicy.isRelayOriginatedFileError("", "", "", true, "ft-1", true), "all-empty ok:false accepted");
+        ok(!OwnerPolicy.isRelayOriginatedFileError("rog", "evil", "", true, "ft-1", true), "contradictory outer host rejected");
+        ok(!OwnerPolicy.isRelayOriginatedFileError("rog", "", "evil", true, "ft-1", true), "contradictory payload host rejected");
+        ok(!OwnerPolicy.isRelayOriginatedFileError("", "", "", false, "ft-1", true), "all-empty ok:true rejected");
+        ok(!OwnerPolicy.isRelayOriginatedFileError("", "", "", true, "ft-1", false), "unsolicited reqId rejected");
+
         // 2. Connect real Android Rfc6455TlsWebSocket to live relay + desktop daemon as named `oneplus13`
         BlockingQueue<String> inbox = new LinkedBlockingQueue<>();
         URI uri = new URI("ws://127.0.0.1:" + port + "/ws?role=mobile&slot=mobile&nickname=oneplus13&subslot_device_id=sub-java-op13");
@@ -956,6 +963,7 @@ public final class TestHarness422 {
                     str(stub_dir / "android" / "util" / "Log.java"),
                     str(ANDROID_JAVA_DIR / "ui" / "caliber" / "CaliberMotionSpec.java"),
                     str(ANDROID_JAVA_DIR / "ui" / "caliber" / "CaliberAsyncAction.java"),
+                    str(ANDROID_JAVA_DIR / "OwnerPolicy.java"),
                     str(ANDROID_JAVA_DIR / "FileTransferClient.java"),
                     str(ANDROID_JAVA_DIR / "Rfc6455TlsWebSocket.java"),
                     str(harness),
