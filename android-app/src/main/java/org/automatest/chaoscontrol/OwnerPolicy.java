@@ -588,6 +588,31 @@ final class OwnerPolicy {
     }
 
     /**
+     * Returns true strictly for relay-originated fail-closed {@code file.response} error frames
+     * where all three host attribution headers are absent (never contradictory/spoofed),
+     * {@code payload.ok} is explicitly {@code false}, and {@code request_id} matches an in-flight RPC.
+     */
+    static boolean isRelayOriginatedFileError(
+            String outerSrc,
+            String outerHost,
+            String payloadHost,
+            boolean hasExplicitOkFalse,
+            String reqId,
+            boolean hasPendingRequest
+    ) {
+        String oSrc = outerSrc == null ? "" : outerSrc.trim();
+        String oHost = outerHost == null ? "" : outerHost.trim();
+        String pHost = payloadHost == null ? "" : payloadHost.trim();
+        String cleanReqId = reqId == null ? "" : reqId.trim();
+        return oSrc.isEmpty()
+                && oHost.isEmpty()
+                && pHost.isEmpty()
+                && hasExplicitOkFalse
+                && !cleanReqId.isEmpty()
+                && hasPendingRequest;
+    }
+
+    /**
      * Only decode image frames from `stream.frame` messages emitted by the active target host (#311).
      */
     static boolean shouldDecodeStreamFrame(

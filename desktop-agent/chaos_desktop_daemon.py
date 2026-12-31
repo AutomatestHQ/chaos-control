@@ -1957,7 +1957,11 @@ class DesktopRelayWsClient:
             "peer_stream_cert": cert,
         }
 
-    def _resolve_viewer_e2ee_keys_sync(self, viewers: list[str]) -> dict[str, bytes]:
+    def _resolve_viewer_e2ee_keys_sync(
+        self,
+        viewers: list[str],
+        extra_viewer_meta: dict[str, dict[str, str]] | None = None,
+    ) -> dict[str, bytes]:
         """Resolve per-viewer 32-byte E2EE key (primary vs active named-device isolated vault)."""
         with self.daemon._state_lock:
             self.daemon.registry.reload()
@@ -1967,6 +1971,15 @@ class DesktopRelayWsClient:
                 str(x).strip().lower() for x in getattr(self.daemon.registry, "revoked_spkis", ()) if str(x).strip()
             }
             viewer_meta = {k: dict(v) for k, v in self.daemon._mirror_viewer_meta.items()}
+            if extra_viewer_meta:
+                for ek, ev in extra_viewer_meta.items():
+                    if not isinstance(ev, dict):
+                        continue
+                    merged = dict(viewer_meta.get(ek) or {})
+                    for mk, mv in ev.items():
+                        if isinstance(mv, str) and mv.strip():
+                            merged[mk] = mv.strip()
+                    viewer_meta[ek] = merged
             named_keys, all_named_idents, ident_to_nick, nick_to_key, nick_to_enrolled_spki = _load_named_mobile_e2ee_catalog(
                 self.daemon.secrets_dir,
                 self.daemon.registry,
@@ -2766,24 +2779,51 @@ class DesktopRelayWsClient:
                                     "error_code": "UNLEASED_MUTATION_FORBIDDEN",
                                     "error": "Verified viewer SPKI required for peer_stream_cert file transfer",
                                 }
-                            elif not self.daemon.verify_file_transfer_request_mac(
-                                mtype,
-                                dispatch_msg,
-                                viewer_spki_sha256=owner_spki,
-                                target_host=str(dispatch_msg.get("_verified_target_host") or relay_src_id),
-                            ):
-                                file_res = {
-                                    "ok": False,
-                                    "cmd": mtype,
-                                    "error_code": "FILE_REQ_MAC_INVALID",
-                                    "error": "File transfer request MAC missing or invalid for authenticated peer",
-                                }
                             else:
-                                file_res = await self.daemon._run_on_exec_thread(
-                                    lambda: self.daemon.handle_file_transfer_command(
-                                        mtype, dispatch_msg, owner_spki=owner_spki
-                                    )
+                                viewer_id_raw = str(msg.get("src_device_id") or "").strip()
+                                viewer_key_id = viewer_id_raw or f"spki:{owner_spki}"
+                                extra_meta = {
+                                    viewer_key_id: {
+                                        "spki_sha256": owner_spki,
+                                        "src_nickname": str(msg.get("src_nickname") or "").strip(),
+                                        "subslot_device_id": str(
+                                            msg.get("src_subslot_device_id") or msg.get("subslot_device_id") or ""
+                                        ).strip(),
+                                    }
+                                }
+                                viewer_keys = await self.daemon._run_on_exec_thread(
+                                    self._resolve_viewer_e2ee_keys_sync,
+                                    [viewer_key_id],
+                                    extra_meta,
                                 )
+                                viewer_e2ee_key = viewer_keys.get(viewer_key_id)
+                                if not isinstance(viewer_e2ee_key, (bytes, bytearray)) or len(viewer_e2ee_key) != 32:
+                                    file_res = {
+                                        "ok": False,
+                                        "cmd": mtype,
+                                        "error_code": "E2EE_REQUIRED",
+                                        "error": "Verified viewer E2EE key unavailable or device revoked",
+                                    }
+                                elif not self.daemon.verify_file_transfer_request_mac(
+                                    mtype,
+                                    dispatch_msg,
+                                    viewer_spki_sha256=owner_spki,
+                                    target_host=str(dispatch_msg.get("_verified_target_host") or relay_src_id),
+                                    e2ee_key=bytes(viewer_e2ee_key),
+                                ):
+                                    file_res = {
+                                        "ok": False,
+                                        "cmd": mtype,
+                                        "error_code": "FILE_REQ_MAC_INVALID",
+                                        "error": "File transfer request MAC missing or invalid for authenticated peer",
+                                    }
+                                else:
+                                    eff_key = bytes(viewer_e2ee_key)
+                                    file_res = await self.daemon._run_on_exec_thread(
+                                        lambda: self.daemon.handle_file_transfer_command(
+                                            mtype, dispatch_msg, owner_spki=owner_spki, e2ee_key=eff_key
+                                        )
+                                    )
                         else:
                             file_res = {
                                 "ok": False,
@@ -2796,6 +2836,7 @@ class DesktopRelayWsClient:
                         {
                             "type": "file.response",
                             "src_device_id": relay_src_id,
+                            "host_device_id": relay_src_id,
                             "dst_device_id": str(msg.get("src_device_id") or ""),
                             "request_id": str(msg.get("request_id") or ""),
                             "payload": file_res,
@@ -3807,17 +3848,18 @@ class StandaloneDesktopDaemon:
         *,
         viewer_spki_sha256: str,
         target_host: str,
+        e2ee_key: bytes | None = None,
     ) -> bool:
         """Verify domain-separated HMAC-SHA256 binding file verb, target, viewer SPKI, and request fields."""
         if _file_transfer_mod is None:
             return False
         ftc = getattr(_file_transfer_mod, "ftc", None)
-        e2ee_key = self.vault.get("e2ee_master_key")
-        if ftc is None or not isinstance(e2ee_key, (bytes, bytearray)) or len(e2ee_key) != 32:
+        eff_key = e2ee_key if e2ee_key is not None else self.vault.get("e2ee_master_key")
+        if ftc is None or not isinstance(eff_key, (bytes, bytearray)) or len(eff_key) != 32:
             return False
         return bool(
             ftc.verify_file_request_mac(
-                bytes(e2ee_key),
+                bytes(eff_key),
                 params.get("file_req_mac"),
                 verb=verb,
                 target_host=target_host,
@@ -3839,6 +3881,7 @@ class StandaloneDesktopDaemon:
         params: dict[str, Any] | None = None,
         *,
         owner_spki: str = "",
+        e2ee_key: bytes | None = None,
     ) -> dict[str, Any]:
         """Handle authenticated cross-OS E2EE `file.*` commands (#410)."""
         if self.file_transfer_backend is None:
@@ -3848,9 +3891,9 @@ class StandaloneDesktopDaemon:
                 "error_code": "FILE_TRANSFER_UNAVAILABLE",
                 "error": "Desktop file transfer backend is not installed",
             }
-        e2ee_key = self.vault.get("e2ee_master_key")
+        eff_key = e2ee_key if e2ee_key is not None else self.vault.get("e2ee_master_key")
         return self.file_transfer_backend.handle_command(
-            cmd, params or {}, e2ee_key=e2ee_key, owner_spki=owner_spki
+            cmd, params or {}, e2ee_key=eff_key, owner_spki=owner_spki
         )
 
     def start_worker_mux(self) -> dict[str, Any]:
