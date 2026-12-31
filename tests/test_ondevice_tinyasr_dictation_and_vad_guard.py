@@ -34,17 +34,25 @@ class TestOndeviceTinyAsrDictationAndVadGuard(unittest.TestCase):
 
     def test_excluded_package_blocks_voice_capture(self) -> None:
         frames = [{"speech_prob": 0.92, "tinylid": "en"}]
-        res = evaluate_vad_speech_only_lid_gate(
-            frames,
+        for blocked_pkg in (
             "com.bitwarden.mobile.autofill",
-        )
-        self.assertFalse(res["allowed"])
-        self.assertEqual(res["reason"], "EXCLUDED_PACKAGE_VOICE_CAPTURE_BLOCKED")
-        self.assertFalse(res["outbound_cloud_egress"])
+            "com.bitwarden.mobile:autofill",
+            "com.android.settings/.Settings",
+            "com.bitwarden.mobile\x00",
+            "com.onepassword.android",
+            "   ",
+        ):
+            res = evaluate_vad_speech_only_lid_gate(frames, blocked_pkg)
+            self.assertFalse(res["allowed"], blocked_pkg)
+            self.assertEqual(res["reason"], "EXCLUDED_PACKAGE_VOICE_CAPTURE_BLOCKED")
+            self.assertFalse(res["outbound_cloud_egress"])
 
-        empty_pkg = evaluate_vad_speech_only_lid_gate(frames, "   ")
-        self.assertFalse(empty_pkg["allowed"])
-        self.assertEqual(empty_pkg["reason"], "EXCLUDED_PACKAGE_VOICE_CAPTURE_BLOCKED")
+        res_empty_ex = evaluate_vad_speech_only_lid_gate(frames, "com.bitwarden.mobile", excluded_packages=())
+        self.assertFalse(res_empty_ex["allowed"])
+        res_bad_ex = evaluate_vad_speech_only_lid_gate(
+            frames, "org.automatest.notes", excluded_packages="com.bitwarden.mobile"  # type: ignore[arg-type]
+        )
+        self.assertFalse(res_bad_ex["allowed"])
 
     def test_vad_speech_only_lid_ignores_music_and_foley(self) -> None:
         frames = [
@@ -52,46 +60,72 @@ class TestOndeviceTinyAsrDictationAndVadGuard(unittest.TestCase):
             {"speech_prob": 0.40, "tinylid": "ru"},
             {"speech_prob": 0.54, "tinylid": "ru"},
             {"speech_prob": math.nan, "tinylid": "ru"},
+            {"speech_prob": 5.0, "tinylid": "ru"},
+            {"speech_prob": 0.90, "tinylid": "\x1b[31mfr\n"},
             {"speech_prob": 0.55, "tinylid": "ar"},
             {"speech_prob": 0.88, "tinylid": "ar"},
             {"speech_prob": 0.72, "tinylid": "en"},
         ]
         res = evaluate_vad_speech_only_lid_gate(frames, "org.automatest.notes")
         self.assertTrue(res["allowed"])
-        self.assertEqual(res["speech_frame_count"], 3)
-        self.assertEqual(res["dropped_frame_count"], 4)
+        self.assertEqual(res["speech_frame_count"], 4)
+        self.assertEqual(res["dropped_frame_count"], 5)
         self.assertEqual(res["dominant_lang"], "ar")
+        self.assertNotIn("\x1b[31mfr\n", res["lang_counts"])
 
-    def test_scrub_spoken_pii_redacts_email_digits_and_tokens(self) -> None:
+    def test_scrub_spoken_pii_redacts_email_digits_jwt_and_tokens(self) -> None:
+        jwt_hdr = "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
+        jwt_pay = "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0"
+        jwt_sig = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        jwt = ".".join((jwt_hdr, jwt_pay, jwt_sig))
+        tok_sk = "sk-" + "proj1234567890"
+        tok_ghp = "ghp_" + "abcdefghij12345"
+        tok_aws = "ASIA" + "IOSFODNN7EXAMPLE"
         raw = (
-            "Send code 482910 to alice.smith@example.com "
-            "or call 010-2345-6789 with sk-proj1234567890 and ghp_abcdefghij12345"
+            "Send OTP482910 to alice.smith@example.com "
+            "or call (555) 123-4567 / +1.555.987.6543 with bearer abcd1234+ef/gh== "
+            f"and {tok_sk} {tok_ghp} {tok_aws} {jwt}"
         )
         scrubbed = scrub_spoken_pii_for_observation(raw)
-        self.assertNotIn("alice.smith@example.com", scrubbed)
-        self.assertNotIn("482910", scrubbed)
-        self.assertNotIn("010-2345-6789", scrubbed)
-        self.assertNotIn("sk-proj1234567890", scrubbed)
-        self.assertNotIn("ghp_abcdefghij12345", scrubbed)
+        for leaked in (
+            "alice.smith@example.com",
+            "482910",
+            "555",
+            "123-4567",
+            "987.6543",
+            "abcd1234+ef/gh==",
+            tok_sk,
+            tok_ghp,
+            tok_aws,
+            jwt_hdr,
+        ):
+            self.assertNotIn(leaked, scrubbed)
         self.assertIn("[REDACTED_EMAIL]", scrubbed)
         self.assertIn("[REDACTED_DIGITS]", scrubbed)
         self.assertIn("[REDACTED_TOKEN]", scrubbed)
+        self.assertGreaterEqual(scrubbed.count("[REDACTED_TOKEN]"), 5)
 
     def test_stop_guide_epoch_revocation_halts_immediately(self) -> None:
-        res = guard_voice_intent_mutation_lease(
-            transcript="delete item",
-            eou_prob=0.95,
-            mutability="MUTATING",
-            has_campaign_lease=True,
-            approvals_consumed=0,
-            generation_epoch=3,
-            active_takeover_epoch=4,
-        )
-        self.assertFalse(res["allowed"])
-        self.assertEqual(res["reason"], "USER_TAKEOVER_EPOCH_REVOKED")
+        for gen, active, tx in (
+            (3, 4, "delete item"),
+            (0, 0, "delete item"),
+            (-1, -1, "delete item"),
+            (1, 2, None),
+        ):
+            res = guard_voice_intent_mutation_lease(
+                transcript=tx,  # type: ignore[arg-type]
+                eou_prob=0.95,
+                mutability="MUTATING",
+                has_campaign_lease=True,
+                approvals_consumed=0,
+                generation_epoch=gen,
+                active_takeover_epoch=active,
+            )
+            self.assertFalse(res["allowed"])
+            self.assertEqual(res["reason"], "USER_TAKEOVER_EPOCH_REVOKED")
 
     def test_open_utterance_eou_hold_no_dispatch(self) -> None:
-        for prob in (0.5, 0.0, math.nan, math.inf, -math.inf):
+        for prob in (0.5, 0.0, -0.1, 1.5, math.nan, math.inf, -math.inf):
             res = guard_voice_intent_mutation_lease(
                 transcript="replace subject with",
                 eou_prob=prob,
@@ -143,18 +177,32 @@ class TestOndeviceTinyAsrDictationAndVadGuard(unittest.TestCase):
         self.assertEqual(read_only["phase"], "INVESTIGATE")
         self.assertEqual(read_only["approvals_required"], 0)
 
-        unleased = guard_voice_intent_mutation_lease(
-            transcript="type password 123456",
-            eou_prob=0.85,
-            mutability="MUTATING",
-            has_campaign_lease=False,
-            approvals_consumed=1,
-            generation_epoch=1,
-            active_takeover_epoch=1,
-        )
-        self.assertFalse(unleased["allowed"])
-        self.assertEqual(unleased["status_code"], 403)
-        self.assertIn("UNLEASED_MUTATION_FORBIDDEN", unleased["reason"])
+        for bad_mut in ("", "UNKNOWN", "READONLY", None):
+            bad_m_res = guard_voice_intent_mutation_lease(
+                transcript="update note",
+                eou_prob=0.9,
+                mutability=bad_mut,  # type: ignore[arg-type]
+                has_campaign_lease=True,
+                approvals_consumed=1,
+                generation_epoch=1,
+                active_takeover_epoch=1,
+            )
+            self.assertFalse(bad_m_res["allowed"])
+            self.assertEqual(bad_m_res["status_code"], 403)
+
+        for bad_lease in (False, "false", "0", 1, {"valid": False}):
+            unleased = guard_voice_intent_mutation_lease(
+                transcript="type password 123456",
+                eou_prob=0.85,
+                mutability="MUTATING",
+                has_campaign_lease=bad_lease,  # type: ignore[arg-type]
+                approvals_consumed=1,
+                generation_epoch=1,
+                active_takeover_epoch=1,
+            )
+            self.assertFalse(unleased["allowed"])
+            self.assertEqual(unleased["status_code"], 403)
+            self.assertIn("UNLEASED_MUTATION_FORBIDDEN", unleased["reason"])
 
         leased = guard_voice_intent_mutation_lease(
             transcript="replace title with release 482910",
@@ -174,6 +222,10 @@ class TestOndeviceTinyAsrDictationAndVadGuard(unittest.TestCase):
         self.assertTrue(gpu["allowed"])
         self.assertEqual(gpu["artifact"], "encoder_fp16.tflite")
         self.assertFalse(gpu["outbound_cloud_egress"])
+
+        truthy_gpu = select_mobile_litert_or_rust_pack(640, 38.5, "false")  # type: ignore[arg-type]
+        self.assertTrue(truthy_gpu["allowed"])
+        self.assertEqual(truthy_gpu["delegate"], "cpu_4_thread")
 
         warm = select_mobile_litert_or_rust_pack(640, 42.0, True)
         self.assertTrue(warm["allowed"])

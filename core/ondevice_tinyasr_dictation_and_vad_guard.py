@@ -7,8 +7,10 @@ import re
 from collections import Counter
 from typing import Any
 
-TARGET_APP_VERSION = "4.0.3"
-TARGET_APP_VERSION_CODE = 38
+from core.linear_jwt_scrubber import scrub_jwts_linear
+from core.version import APP_VERSION as TARGET_APP_VERSION
+from core.version import APP_VERSION_CODE as TARGET_APP_VERSION_CODE
+
 MAX_APPROVALS = 1
 MID_RUN_APPROVALS_ALLOWED = 0
 POST_RUN_APPROVALS_ALLOWED = 0
@@ -16,6 +18,7 @@ POST_RUN_APPROVALS_ALLOWED = 0
 DEFAULT_EXCLUDED_PACKAGES: tuple[str, ...] = (
     "com.google.android.apps.authenticator2",
     "com.bitwarden.mobile",
+    "com.onepassword.android",
     "com.android.settings",
 )
 
@@ -25,36 +28,50 @@ LITERT_GPU_MAX_TEMP_C = 42.0
 CPU_INT4_MIN_RAM_MIB = 160
 CPU_INT4_RAM_BUDGET_MIB = 120
 
+_BCP47_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$")
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _TOKEN_RE = re.compile(
-    r"(?:\bBearer\s+[A-Za-z0-9._\-]{8,}|\b(?:sk-[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|ghu_[A-Za-z0-9]{10,}|ghs_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|AKIA[0-9A-Z]{16}))"
+    r"(?:"
+    r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
+    r"|\b(?:sk-[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{10,}|gho_[A-Za-z0-9]{10,}|ghu_[A-Za-z0-9]{10,}"
+    r"|ghs_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_\-]{20,}|xox[baprs]-[0-9A-Za-z\-]{10,}|GOCSPX-[0-9A-Za-z_\-]{10,}|ya29\.[0-9A-Za-z._\-]{10,})"
+    r")",
+    re.IGNORECASE,
 )
-_DIGIT_SEQ_RE = re.compile(r"(?<!\w)(?:\+?\d[\d\s\-]{4,}\d|\d{6,})(?!\w)")
+_DIGIT_SEQ_RE = re.compile(
+    r"(?<!\d)(?:\+?\(?\d[\d\s.\-()]{4,}\d|\d{6,})(?!\d)"
+)
 
 
-def _is_excluded_package(foreground_package: str, excluded_packages: tuple[str, ...]) -> bool:
-    if not isinstance(foreground_package, str):
+def _is_excluded_package(foreground_package: str, excluded_packages: Any) -> bool:
+    if not isinstance(foreground_package, str) or "\x00" in foreground_package:
+        return True
+    if not isinstance(excluded_packages, (list, tuple, set, frozenset)):
         return True
     pkg = foreground_package.strip().lower()
     if not pkg:
         return True
+    effective_excluded: set[str] = {p.strip().lower() for p in DEFAULT_EXCLUDED_PACKAGES}
     for excluded in excluded_packages:
-        if not isinstance(excluded, str):
-            continue
-        ex = excluded.strip().lower()
-        if ex and (pkg == ex or pkg.startswith(ex + ".")):
+        if isinstance(excluded, str) and excluded.strip():
+            effective_excluded.add(excluded.strip().lower())
+    for ex in effective_excluded:
+        if ex and (pkg == ex or pkg.startswith((ex + ".", ex + ":", ex + "/"))):
             return True
     return False
 
 
-def _finite_float(value: Any, default: float = 0.0) -> float:
+def _finite_unit_prob(value: Any) -> float | None:
     if isinstance(value, bool):
-        return default
+        return None
     try:
         parsed = float(value)
     except (TypeError, ValueError):
-        return default
-    return parsed if math.isfinite(parsed) else default
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0 or parsed > 1.0:
+        return None
+    return parsed
 
 
 def evaluate_vad_speech_only_lid_gate(
@@ -77,19 +94,22 @@ def evaluate_vad_speech_only_lid_gate(
             "outbound_cloud_egress": False,
         }
 
-    speech_frames = [
-        frame
-        for frame in frames
-        if isinstance(frame, dict)
-        and _finite_float(frame.get("speech_prob", 0.0), 0.0) >= VAD_SPEECH_PROB_THRESHOLD
-    ]
+    speech_frames = []
+    for frame in frames:
+        if not isinstance(frame, dict):
+            continue
+        prob = _finite_unit_prob(frame.get("speech_prob", 0.0))
+        if prob is not None and prob >= VAD_SPEECH_PROB_THRESHOLD:
+            speech_frames.append(frame)
     dropped = len(frames) - len(speech_frames)
 
     counts: Counter[str] = Counter()
     for frame in speech_frames:
         lang = frame.get("tinylid") or frame.get("lang")
-        if isinstance(lang, str) and lang.strip():
-            counts[lang.strip().lower()] += 1
+        if isinstance(lang, str):
+            norm_lang = lang.strip().lower()
+            if _BCP47_RE.fullmatch(norm_lang):
+                counts[norm_lang] += 1
 
     if not speech_frames or not counts:
         return {
@@ -127,10 +147,11 @@ def _replace_long_digits(match: re.Match[str]) -> str:
 
 
 def scrub_spoken_pii_for_observation(transcript: str) -> str:
-    """Redact emails, secret tokens, and digit sequences >= 6 digits for 0600 observations."""
+    """Redact JWTs, emails, secret tokens, and digit sequences >= 6 digits for 0600 observations."""
     if not isinstance(transcript, str):
         raise TypeError("transcript must be a string")
-    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", transcript)
+    cleaned = scrub_jwts_linear(transcript)
+    cleaned = _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
     cleaned = _TOKEN_RE.sub("[REDACTED_TOKEN]", cleaned)
     cleaned = _DIGIT_SEQ_RE.sub(_replace_long_digits, cleaned)
     return cleaned
@@ -145,12 +166,15 @@ def guard_voice_intent_mutation_lease(
     generation_epoch: int,
     active_takeover_epoch: int,
 ) -> dict:
-    """Enforce Stop Guide epoch safety, EOU gate, MAX_APPROVALS, and campaign lease."""
-    scrubbed = scrub_spoken_pii_for_observation(transcript)
+    """Enforce Stop Guide epoch safety, EOU gate, MAX_APPROVALS, and verified-lease pre-check.
+
+    Note: `has_campaign_lease` MUST come from a verified ECDSA P-256 `CampaignApprovalLease`
+    check (`core.lease_verifier`) in the caller; this guard enforces policy invariants fail-closed.
+    """
     base: dict[str, Any] = {
         "app_version": TARGET_APP_VERSION,
         "app_version_code": TARGET_APP_VERSION_CODE,
-        "transcript_scrubbed": scrubbed,
+        "transcript_scrubbed": "",
         "generation_epoch": generation_epoch,
         "active_takeover_epoch": active_takeover_epoch,
         "approvals_consumed": approvals_consumed,
@@ -165,6 +189,8 @@ def guard_voice_intent_mutation_lease(
         or isinstance(active_takeover_epoch, bool)
         or not isinstance(generation_epoch, int)
         or not isinstance(active_takeover_epoch, int)
+        or generation_epoch <= 0
+        or active_takeover_epoch <= 0
         or generation_epoch != active_takeover_epoch
     ):
         return {
@@ -175,12 +201,11 @@ def guard_voice_intent_mutation_lease(
             "action": None,
         }
 
-    if (
-        isinstance(eou_prob, bool)
-        or not isinstance(eou_prob, (int, float))
-        or not math.isfinite(eou_prob)
-        or eou_prob <= 0.5
-    ):
+    scrubbed = scrub_spoken_pii_for_observation(transcript)
+    base["transcript_scrubbed"] = scrubbed
+
+    valid_eou = _finite_unit_prob(eou_prob)
+    if valid_eou is None or valid_eou <= 0.5:
         return {
             **base,
             "allowed": False,
@@ -215,7 +240,16 @@ def guard_voice_intent_mutation_lease(
             "approvals_required": 0,
         }
 
-    if not bool(has_campaign_lease):
+    if norm_mutability != "MUTATING":
+        return {
+            **base,
+            "allowed": False,
+            "status_code": 403,
+            "reason": "403 INVALID_MUTABILITY_FORBIDDEN",
+            "action": None,
+        }
+
+    if has_campaign_lease is not True:
         return {
             **base,
             "allowed": False,
@@ -241,14 +275,18 @@ def select_mobile_litert_or_rust_pack(
     gpu_delegate_available: bool,
 ) -> dict:
     """Select LiteRT 2.5.0 FP16 GPU, 4-thread INT4 CPU/.tzf.gz, or backpressure."""
-    valid_ram = not isinstance(ram_free_mib, bool) and isinstance(ram_free_mib, int)
+    valid_ram = (
+        not isinstance(ram_free_mib, bool)
+        and isinstance(ram_free_mib, (int, float))
+        and math.isfinite(ram_free_mib)
+    )
     valid_temp = (
         not isinstance(battery_temp_c, bool)
         and isinstance(battery_temp_c, (int, float))
         and math.isfinite(battery_temp_c)
     )
     if (
-        bool(gpu_delegate_available)
+        gpu_delegate_available is True
         and valid_ram
         and valid_temp
         and ram_free_mib >= LITERT_GPU_MIN_RAM_MIB
