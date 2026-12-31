@@ -59,6 +59,10 @@ public final class StreamE2eeKeyExchange {
             "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", 16);
     private static final BigInteger P256_N = new BigInteger(
             "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 16);
+    private static final BigInteger P256_GX = new BigInteger(
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296", 16);
+    private static final BigInteger P256_GY = new BigInteger(
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5", 16);
 
     private StreamE2eeKeyExchange() {}
 
@@ -453,11 +457,15 @@ public final class StreamE2eeKeyExchange {
     }
 
     public static byte[] buildFrameAad(String canonicalHostId, String displayLabel, long tsMs, String sessionId) {
-        String base = "stream.frame|" + (canonicalHostId == null ? "" : canonicalHostId)
-                + "|" + (displayLabel == null ? "display-0" : displayLabel)
-                + "|" + tsMs;
-        if (sessionId != null && !sessionId.isEmpty()) {
-            return (base + "|" + sessionId).getBytes(StandardCharsets.UTF_8);
+        String host = canonicalHostId == null ? "" : canonicalHostId;
+        String disp = displayLabel == null ? "display-0" : displayLabel;
+        String sid = sessionId == null ? "" : sessionId;
+        if (host.contains("|") || disp.contains("|") || sid.contains("|")) {
+            throw new SecurityException("KEX_AAD_INVALID: frame AAD components must not contain '|'");
+        }
+        String base = "stream.frame|" + host + "|" + disp + "|" + tsMs;
+        if (!sid.isEmpty()) {
+            return (base + "|" + sid).getBytes(StandardCharsets.UTF_8);
         }
         return base.getBytes(StandardCharsets.UTF_8);
     }
@@ -567,7 +575,7 @@ public final class StreamE2eeKeyExchange {
         return sig.sign();
     }
 
-    private static ECPublicKey validateP256PublicKey(byte[] spkiDer, String fieldName) {
+    static ECPublicKey validateP256PublicKey(byte[] spkiDer, String fieldName) {
         if (spkiDer == null || spkiDer.length == 0 || spkiDer.length > 384) {
             throw new SecurityException("KEX_KEY_INVALID: " + fieldName + " DER length invalid");
         }
@@ -581,6 +589,12 @@ public final class StreamE2eeKeyExchange {
             ECParameterSpec params = ecPub.getParams();
             if (params == null || params.getCofactor() != 1 || !P256_N.equals(params.getOrder())) {
                 throw new SecurityException("KEX_KEY_INVALID: " + fieldName + " is not NIST P-256");
+            }
+            ECPoint gen = params.getGenerator();
+            if (gen == null
+                    || !P256_GX.equals(gen.getAffineX())
+                    || !P256_GY.equals(gen.getAffineY())) {
+                throw new SecurityException("KEX_KEY_INVALID: " + fieldName + " generator mismatch");
             }
             EllipticCurve curve = params.getCurve();
             ECField field = curve.getField();
@@ -639,6 +653,9 @@ public final class StreamE2eeKeyExchange {
             byte[] decoded = Base64.getDecoder().decode(b64);
             if (decoded == null || decoded.length == 0) {
                 throw new SecurityException(errCode + ": empty base64 payload");
+            }
+            if (!Base64.getEncoder().encodeToString(decoded).equals(b64)) {
+                throw new SecurityException(errCode + ": non-canonical base64");
             }
             return decoded;
         } catch (IllegalArgumentException e) {

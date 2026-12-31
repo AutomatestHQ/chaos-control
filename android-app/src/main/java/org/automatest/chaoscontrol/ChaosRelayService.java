@@ -636,8 +636,8 @@ public final class ChaosRelayService extends Service {
         final String[] lastCaptureErrCode = new String[]{""};
         final int[] consecutiveFatalErrors = new int[]{0};
         final int MAX_CONSECUTIVE_FATAL_CAPTURE_ERRORS = 3;
-        stopStreamFramePump();
         synchronized (streamPumpLock) {
+            stopStreamFramePumpLocked();
             activeStreamE2eeSession = e2eeSession;
             streamPumpLastFrameHash = "";
             streamPumpSecureNoticeSent = false;
@@ -803,24 +803,28 @@ public final class ChaosRelayService extends Service {
         }
     }
 
+    private void stopStreamFramePumpLocked() {
+        if (streamPumpFuture != null) {
+            streamPumpFuture.cancel(true);
+            streamPumpFuture = null;
+        }
+        if (activeStreamE2eeSession != null) {
+            activeStreamE2eeSession.destroy();
+            activeStreamE2eeSession = null;
+        }
+        streamPumpLastFrameHash = "";
+        streamPumpSecureNoticeSent = false;
+    }
+
     private void stopStreamFramePump() {
         synchronized (streamPumpLock) {
-            if (streamPumpFuture != null) {
-                streamPumpFuture.cancel(true);
-                streamPumpFuture = null;
-            }
-            if (activeStreamE2eeSession != null) {
-                activeStreamE2eeSession.destroy();
-                activeStreamE2eeSession = null;
-            }
-            streamPumpLastFrameHash = "";
-            streamPumpSecureNoticeSent = false;
+            stopStreamFramePumpLocked();
         }
     }
 
     private void shutdownStreamFramePump() {
         synchronized (streamPumpLock) {
-            stopStreamFramePump();
+            stopStreamFramePumpLocked();
             if (streamPumpExec != null) {
                 streamPumpExec.shutdownNow();
                 streamPumpExec = null;
@@ -1990,125 +1994,130 @@ public final class ChaosRelayService extends Service {
                                 }
                                 JSONObject peerCert = cleanStreamMsg.optJSONObject("peer_stream_cert");
                                 JSONObject streamPop = cleanStreamMsg.optJSONObject("stream_pop");
-                                boolean peerAuthVerified = false;
-                                byte[] verifiedViewerSpkiDer = null;
-                                if (peerCert != null || streamPop != null) {
-                                    String verifiedViewerSha = ChaosEnvelopeVerifier.verifyPeerStreamAuth(
-                                            peerCert,
-                                            streamPop,
-                                            resolvePinnedOwnerSpkiB64(),
-                                            type,
-                                            replyHostTarget,
-                                            cfg.revokedSpkis(),
-                                            cfg.minStreamCertEpoch(),
-                                            System.currentTimeMillis());
-                                    peerAuthVerified = true;
-                                    String viewerSpkiB64 = streamPop != null
-                                            ? streamPop.optString("viewer_device_spki_b64", "").trim()
-                                            : "";
-                                    if (!viewerSpkiB64.isEmpty()) {
-                                        verifiedViewerSpkiDer = java.util.Base64.getDecoder().decode(viewerSpkiB64);
-                                    }
-                                    cleanStreamMsg.put("peer_stream_viewer_spki_sha256", verifiedViewerSha);
-                                    JSONObject verifiedReq = new JSONObject(cleanStreamMsg.toString());
-                                    verifiedReq.put("cmd", type);
-                                    verifiedReq.put("peer_stream_auth_verified", true);
-                                    verifiedReq.put("peer_stream_viewer_spki_sha256", verifiedViewerSha);
-                                    verifiedReq.put("owner_allow_main_display", cfg.allowMainDisplay());
-                                    verifiedReq.put("owner_paused", cfg.isPaused());
-                                    verifiedReq.put("owner_blocked_packages", new JSONArray(cfg.blockedPackages()));
-                                    res = mgr.executeRpc(verifiedReq);
-                                } else {
-                                    if ("stream.stop".equals(type)
-                                            && cleanStreamMsg.optBoolean("takeover", false)
-                                            && !cleanStreamMsg.has("chaos_envelope_v3")
-                                            && !cleanStreamMsg.has("chaos_envelope_v2")
-                                            && cleanStreamMsg.optJSONObject("campaign_lease") == null) {
-                                        throw new SecurityException(
-                                                "ERR_TAKEOVER_UNAUTHORIZED: unauthenticated remote stream.stop takeover rejected");
-                                    }
-                                    JSONObject payloadToVerify = cleanStreamMsg.has("chaos_envelope_v3")
-                                            ? cleanStreamMsg
-                                            : new JSONObject(cleanStreamMsg.toString()).put("cmd", type);
-                                    res = dispatchAuthenticatedPayload(mgr, payloadToVerify);
-                                }
-                                StreamE2eeKeyExchange.SessionKey negotiatedE2eeSession = null;
                                 JSONObject incomingKex = "stream.start".equals(type)
                                         ? cleanStreamMsg.optJSONObject("e2ee_kex")
                                         : null;
-                                if ("stream.start".equals(type)
-                                        && incomingKex != null
-                                        && res != null
-                                        && res.optBoolean("ok", false)) {
-                                    if (!peerAuthVerified || verifiedViewerSpkiDer == null) {
-                                        throw new SecurityException(
-                                                "KEX_VIEWER_AUTH_REQUIRED: e2ee_kex requires verified peer_stream_cert + stream_pop");
+                                StreamE2eeKeyExchange.HostExchangeResult kexRes = null;
+                                StreamE2eeKeyExchange.SessionKey negotiatedE2eeSession = null;
+                                boolean sessionTransferredToPump = false;
+                                try {
+                                    if (peerCert != null || streamPop != null) {
+                                        String verifiedViewerSha = ChaosEnvelopeVerifier.verifyPeerStreamAuth(
+                                                peerCert,
+                                                streamPop,
+                                                resolvePinnedOwnerSpkiB64(),
+                                                type,
+                                                replyHostTarget,
+                                                cfg.revokedSpkis(),
+                                                cfg.minStreamCertEpoch(),
+                                                System.currentTimeMillis());
+                                        if (incomingKex != null) {
+                                            String viewerSpkiB64 = streamPop != null
+                                                    ? streamPop.optString("viewer_device_spki_b64", "").trim()
+                                                    : "";
+                                            if (viewerSpkiB64.isEmpty()) {
+                                                throw new SecurityException(
+                                                        "KEX_VIEWER_AUTH_REQUIRED: e2ee_kex requires verified viewer_device_spki_b64");
+                                            }
+                                            byte[] verifiedViewerSpkiDer = java.util.Base64.getDecoder().decode(viewerSpkiB64);
+                                            KeyPair hostKp = getOrCreateDeviceStreamKeyPair();
+                                            JSONObject hostCert = getStoredPeerStreamCert(ChaosRelayService.this);
+                                            boolean hostCertValid = hostCert != null && isPeerStreamCertValidForKey(
+                                                    ChaosRelayService.this,
+                                                    hostCert,
+                                                    hostKp.getPublic().getEncoded(),
+                                                    System.currentTimeMillis());
+                                            if (!hostCertValid) {
+                                                requestPeerStreamCertIfNeeded(ChaosRelayService.this, "");
+                                                throw new SecurityException(
+                                                        "HOST_CERT_UNAVAILABLE: host owner-signed stream certificate not yet provisioned; retry");
+                                            }
+                                            kexRes = StreamE2eeKeyExchange.acceptOffer(
+                                                    incomingKex,
+                                                    hostKp,
+                                                    hostCert,
+                                                    verifiedViewerSpkiDer,
+                                                    replyHostTarget,
+                                                    STREAM_NONCE_RNG);
+                                            negotiatedE2eeSession = kexRes.sessionKey;
+                                        }
+                                        cleanStreamMsg.put("peer_stream_viewer_spki_sha256", verifiedViewerSha);
+                                        JSONObject verifiedReq = new JSONObject(cleanStreamMsg.toString());
+                                        verifiedReq.put("cmd", type);
+                                        verifiedReq.put("peer_stream_auth_verified", true);
+                                        verifiedReq.put("peer_stream_viewer_spki_sha256", verifiedViewerSha);
+                                        verifiedReq.put("owner_allow_main_display", cfg.allowMainDisplay());
+                                        verifiedReq.put("owner_paused", cfg.isPaused());
+                                        verifiedReq.put("owner_blocked_packages", new JSONArray(cfg.blockedPackages()));
+                                        res = mgr.executeRpc(verifiedReq);
+                                    } else {
+                                        if (incomingKex != null) {
+                                            throw new SecurityException(
+                                                    "KEX_VIEWER_AUTH_REQUIRED: e2ee_kex requires verified peer_stream_cert + stream_pop");
+                                        }
+                                        if ("stream.stop".equals(type)
+                                                && cleanStreamMsg.optBoolean("takeover", false)
+                                                && !cleanStreamMsg.has("chaos_envelope_v3")
+                                                && !cleanStreamMsg.has("chaos_envelope_v2")
+                                                && cleanStreamMsg.optJSONObject("campaign_lease") == null) {
+                                            throw new SecurityException(
+                                                    "ERR_TAKEOVER_UNAUTHORIZED: unauthenticated remote stream.stop takeover rejected");
+                                        }
+                                        JSONObject payloadToVerify = cleanStreamMsg.has("chaos_envelope_v3")
+                                                ? cleanStreamMsg
+                                                : new JSONObject(cleanStreamMsg.toString()).put("cmd", type);
+                                        res = dispatchAuthenticatedPayload(mgr, payloadToVerify);
                                     }
-                                    KeyPair hostKp = getOrCreateDeviceStreamKeyPair();
-                                    JSONObject hostCert = getStoredPeerStreamCert(ChaosRelayService.this);
-                                    boolean hostCertValid = hostCert != null && isPeerStreamCertValidForKey(
-                                            ChaosRelayService.this,
-                                            hostCert,
-                                            hostKp.getPublic().getEncoded(),
-                                            System.currentTimeMillis());
-                                    if (!hostCertValid) {
-                                        requestPeerStreamCertIfNeeded(ChaosRelayService.this, "");
-                                        throw new SecurityException(
-                                                "HOST_CERT_UNAVAILABLE: host owner-signed stream certificate not yet provisioned; retry");
+                                    if ("stream.start".equals(type)
+                                            && kexRes != null
+                                            && res != null
+                                            && res.optBoolean("ok", false)) {
+                                        res.put("e2ee_kex_response", kexRes.responseJson);
+                                        res.put("e2ee_key_mode", StreamE2eeKeyExchange.KEX_SUITE);
                                     }
-                                    StreamE2eeKeyExchange.HostExchangeResult kexRes = StreamE2eeKeyExchange.acceptOffer(
-                                            incomingKex,
-                                            hostKp,
-                                            hostCert,
-                                            verifiedViewerSpkiDer,
-                                            replyHostTarget,
-                                            STREAM_NONCE_RNG);
-                                    negotiatedE2eeSession = kexRes.sessionKey;
-                                    res.put("e2ee_kex_response", kexRes.responseJson);
-                                    res.put("e2ee_key_mode", StreamE2eeKeyExchange.KEX_SUITE);
-                                }
-                                JSONObject reply = new JSONObject()
-                                        .put("type", "stream.status")
-                                        .put("src_device_id", replyHostTarget)
-                                        .put("dst_device_id", viewerSrcId)
-                                        .put("host_device_id", replyHostTarget)
-                                        .put("payload", res);
-                                sendStreamMessageAsync(reply);
-                                if ("stream.start".equals(type)
-                                        && res != null
-                                        && res.optBoolean("ok", false)
-                                        && streamMsg.optBoolean("viewer_visible", true)) {
-                                    // Acquire wake hold ONLY after authenticated stream.start succeeds with visible viewer (#402).
-                                    screenWakePolicy.onSessionStart(
-                                            "stream.start",
-                                            cfg.keepScreenAwakeDuringSession(),
-                                            cfg.wakeScreenForSession(),
-                                            System.currentTimeMillis(),
-                                            ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
-                                    int negotiatedFps = res.optInt("target_fps", streamMsg.optInt("requested_fps", 30));
-                                    startStreamFramePump(
-                                            mgr,
-                                            cfg,
-                                            replySrcId,
-                                            viewerSrcId,
-                                            replyHostTarget,
-                                            Math.max(1, negotiatedFps),
-                                            effectiveScreen,
-                                            parsedDisplayId,
-                                            streamMsg.optInt("max_width", 720),
-                                            streamMsg.optInt("quality", 65),
-                                            negotiatedE2eeSession);
-                                } else {
-                                    if (negotiatedE2eeSession != null) {
-                                        negotiatedE2eeSession.destroy();
-                                    }
-                                    if ("stream.stop".equals(type)
+                                    JSONObject reply = new JSONObject()
+                                            .put("type", "stream.status")
+                                            .put("src_device_id", replyHostTarget)
+                                            .put("dst_device_id", viewerSrcId)
+                                            .put("host_device_id", replyHostTarget)
+                                            .put("payload", res);
+                                    sendStreamMessageAsync(reply);
+                                    if ("stream.start".equals(type)
+                                            && res != null
+                                            && res.optBoolean("ok", false)
+                                            && streamMsg.optBoolean("viewer_visible", true)) {
+                                        // Acquire wake hold ONLY after authenticated stream.start succeeds with visible viewer (#402).
+                                        screenWakePolicy.onSessionStart(
+                                                "stream.start",
+                                                cfg.keepScreenAwakeDuringSession(),
+                                                cfg.wakeScreenForSession(),
+                                                System.currentTimeMillis(),
+                                                ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+                                        int negotiatedFps = res.optInt("target_fps", streamMsg.optInt("requested_fps", 30));
+                                        startStreamFramePump(
+                                                mgr,
+                                                cfg,
+                                                replySrcId,
+                                                viewerSrcId,
+                                                replyHostTarget,
+                                                Math.max(1, negotiatedFps),
+                                                effectiveScreen,
+                                                parsedDisplayId,
+                                                streamMsg.optInt("max_width", 720),
+                                                streamMsg.optInt("quality", 65),
+                                                negotiatedE2eeSession);
+                                        sessionTransferredToPump = true;
+                                    } else if ("stream.stop".equals(type)
                                             && res != null
                                             && res.optBoolean("ok", false)
                                             && ("IDLE_LINK_REST".equals(res.optString("state", ""))
                                                 || streamMsg.optBoolean("takeover", false))) {
                                         stopStreamFramePump();
                                         screenWakePolicy.onSessionEnd("stream.stop");
+                                    }
+                                } finally {
+                                    if (negotiatedE2eeSession != null && !sessionTransferredToPump) {
+                                        negotiatedE2eeSession.destroy();
                                     }
                                 }
                             } catch (Throwable t) {

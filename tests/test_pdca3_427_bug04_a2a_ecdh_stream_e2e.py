@@ -406,7 +406,7 @@ class TestPdca3427Bug04A2aEcdhStreamE2e(unittest.TestCase):
                         relay,
                         port,
                         secret=secret,
-                        nickname="op13",
+                        nickname="phone-b",
                         device_id=host_dev_id,
                         spki_sha256=host_sha,
                         priv_pem=host_priv,
@@ -651,6 +651,46 @@ public final class Bug04CrossLangDriver {
             return;
         }
 
+        if ("java_viewer_interactive".equals(mode)) {
+            StreamE2eeKeyExchange.PendingOffer offer = StreamE2eeKeyExchange.createOffer(
+                    javaKp, meta.optString("py_dev_id"), new SecureRandom());
+            System.out.println(offer.offerJson().toString());
+            System.out.flush();
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(System.in, StandardCharsets.UTF_8));
+            String line = br.readLine();
+            if (line == null || line.trim().isEmpty()) {
+                throw new AssertionError("Missing Python host response line on stdin");
+            }
+            JSONObject pyIn = new JSONObject(line);
+            JSONObject pyResp = pyIn.getJSONObject("response");
+            JSONObject pyFrame = pyIn.getJSONObject("frame");
+            String ownerSpkiB64 = meta.optString("owner_spki_b64");
+            long nowMs = meta.optLong("now_ms", System.currentTimeMillis());
+            StreamE2eeKeyExchange.SessionKey sk = StreamE2eeKeyExchange.completeOffer(
+                    offer, pyResp, ownerSpkiB64, Collections.emptySet(), 1, nowMs);
+            byte[] keyCopy = sk.copyKeyBytesOrNull();
+            byte[] iv = Base64.getDecoder().decode(pyFrame.getString("e2ee_nonce_b64"));
+            byte[] ct = Base64.getDecoder().decode(pyFrame.getString("e2ee_ciphertext_b64"));
+            byte[] aad = StreamE2eeKeyExchange.buildFrameAad(
+                    meta.optString("py_dev_id"),
+                    pyFrame.optString("display_id", "display-0"),
+                    pyFrame.optLong("ts_ms", 0L),
+                    pyFrame.optString("e2ee_session_id", ""));
+            byte[] plain = StreamE2eeKeyExchange.decryptFrame(keyCopy, iv, ct, aad);
+            String plainStr = new String(plain, StandardCharsets.UTF_8);
+            if (!"PY_HOST_TO_JAVA_VIEWER_FRAME".equals(plainStr)) {
+                throw new AssertionError("Decrypted frame mismatch: " + plainStr);
+            }
+            String expectedKeyB64 = pyIn.getString("session_key_b64");
+            if (!expectedKeyB64.equals(Base64.getEncoder().encodeToString(keyCopy))) {
+                throw new AssertionError("Java Viewer and Python Host derived keys diverged");
+            }
+            sk.destroy();
+            System.out.println("JAVA_VIEWER_INTERACTIVE_OK");
+            return;
+        }
+
         if ("java_viewer_roundtrip".equals(mode)) {
             StreamE2eeKeyExchange.PendingOffer offer = StreamE2eeKeyExchange.createOffer(
                     javaKp, meta.optString("py_dev_id"), new SecureRandom());
@@ -658,6 +698,29 @@ public final class Bug04CrossLangDriver {
             JSONObject javaCert = new JSONObject(Files.readString(ioDir.resolve("java_cert.json"), StandardCharsets.UTF_8));
             String ownerSpkiB64 = meta.optString("owner_spki_b64");
             long nowMs = meta.optLong("now_ms", System.currentTimeMillis());
+
+            // Negative check: secp384r1 key rejected by validateP256PublicKey
+            KeyPairGenerator kpg384 = KeyPairGenerator.getInstance("EC");
+            kpg384.initialize(new ECGenParameterSpec("secp384r1"));
+            KeyPair kp384 = kpg384.generateKeyPair();
+            try {
+                StreamE2eeKeyExchange.validateP256PublicKey(kp384.getPublic().getEncoded(), "secp384r1_test");
+                throw new AssertionError("Expected KEX_KEY_INVALID for secp384r1 key");
+            } catch (SecurityException se) {
+                if (!se.getMessage().startsWith("KEX_KEY_INVALID")) {
+                    throw new AssertionError("Unexpected curve error: " + se.getMessage());
+                }
+            }
+
+            // Negative check: pipe delimiter in displayLabel rejected by buildFrameAad
+            try {
+                StreamE2eeKeyExchange.buildFrameAad("dev-android-112233445566", "display-0|evil", 1000L, "");
+                throw new AssertionError("Expected KEX_AAD_INVALID for '|' in displayLabel");
+            } catch (SecurityException se) {
+                if (!se.getMessage().startsWith("KEX_AAD_INVALID")) {
+                    throw new AssertionError("Unexpected AAD error: " + se.getMessage());
+                }
+            }
 
             KeyPairGenerator kpg2 = KeyPairGenerator.getInstance("EC");
             kpg2.initialize(new ECGenParameterSpec("secp256r1"));
@@ -815,7 +878,51 @@ public final class Bug04CrossLangDriver {
             )
             self.assertEqual(decrypted_java_frame, b"JAVA_HOST_TO_PY_VIEWER_FRAME")
 
-            # 3. Direction B: Java Viewer creates offer -> Python Host accepts -> verify offer signature + Java security checks
+            # 3. Direction B (FULL round-trip): Java Viewer creates offer -> Python Host accepts & encrypts frame
+            #    -> Java Viewer completes KEX & decrypts Python's AES-256-GCM frame!
+            proc = subprocess.Popen(
+                [java, "-cp", str(classes_dir), "org.automatest.chaoscontrol.Bug04CrossLangDriver", "java_viewer_interactive", td],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert proc.stdout is not None and proc.stdin is not None
+            offer_line = proc.stdout.readline().strip()
+            java_live_offer = json.loads(offer_line)
+            py_host_key, py_host_resp = cc.accept_a2a_stream_kex_offer(
+                java_live_offer,
+                host_identity_priv_pem=py_priv,
+                host_identity_spki_pem_or_der=py_spki_der,
+                host_peer_cert=py_cert,
+                verified_viewer_identity_spki_der=java_spki_der,
+                canonical_host_id=py_dev_id,
+                backend="stdlib",
+            )
+            py_frame = cc.encrypt_stream_frame(
+                py_host_key,
+                b"PY_HOST_TO_JAVA_VIEWER_FRAME",
+                canonical_host_id=py_dev_id,
+                display_label="display-0",
+                ts_ms=now_ms + 77,
+                session_id=java_live_offer["session_id"],
+                backend="stdlib",
+            )
+            out_rest, err_rest = proc.communicate(
+                json.dumps(
+                    {
+                        "response": py_host_resp,
+                        "frame": py_frame,
+                        "session_key_b64": base64.b64encode(py_host_key).decode("ascii"),
+                    }
+                )
+                + "\n",
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=err_rest + out_rest)
+            self.assertIn("JAVA_VIEWER_INTERACTIVE_OK", out_rest)
+
+            # 4. Java-side negative checks (secp384r1 rejection, AAD '|' rejection, tamper, replay)
             r3 = subprocess.run(
                 [java, "-cp", str(classes_dir), "org.automatest.chaoscontrol.Bug04CrossLangDriver", "java_viewer_roundtrip", td],
                 capture_output=True,
@@ -825,18 +932,31 @@ public final class Bug04CrossLangDriver {
             self.assertEqual(r3.returncode, 0, msg=r3.stderr + r3.stdout)
             self.assertIn("JAVA_ROUNDTRIP_AND_NEGATIVES_OK", r3.stdout)
 
-            java_offer = json.loads((td_path / "java_offer.json").read_text(encoding="utf-8"))
-            py_host_key, py_host_resp = cc.accept_a2a_stream_kex_offer(
-                java_offer,
-                host_identity_priv_pem=py_priv,
-                host_identity_spki_pem_or_der=py_spki_der,
-                host_peer_cert=py_cert,
-                verified_viewer_identity_spki_der=java_spki_der,
-                canonical_host_id=py_dev_id,
-                backend="stdlib",
-            )
-            self.assertEqual(len(py_host_key), 32)
-            self.assertEqual(py_host_resp["session_id"], java_offer["session_id"])
+            # Also verify default/cryptography backend parity when installed
+            for backend_name in ("stdlib", None):
+                o_b, p_b = cc.create_a2a_stream_kex_offer(
+                    viewer_identity_priv_pem=py_priv,
+                    viewer_identity_spki_pem_or_der=py_spki_der,
+                    canonical_target_host=py_dev_id,
+                    backend=backend_name,
+                )
+                hk_b, resp_b = cc.accept_a2a_stream_kex_offer(
+                    o_b,
+                    host_identity_priv_pem=py_priv,
+                    host_identity_spki_pem_or_der=py_spki_der,
+                    host_peer_cert=py_cert,
+                    verified_viewer_identity_spki_der=py_spki_der,
+                    canonical_host_id=py_dev_id,
+                    backend=backend_name,
+                )
+                vk_b = cc.complete_a2a_stream_kex_offer(
+                    p_b,
+                    resp_b,
+                    owner_spki_pem=owner_spki_pem,
+                    now_ms=now_ms,
+                    backend=backend_name,
+                )
+                self.assertEqual(hk_b, vk_b)
 
     def test_03_security_fail_closed_mitm_substitution_revocation_replay_and_legacy_fallback(self) -> None:
         owner_priv, owner_spki_der = cc.generate_p256_keypair()
@@ -941,15 +1061,38 @@ public final class Bug04CrossLangDriver {
             )
         self.assertEqual(ctx6.exception.code, "KEX_SESSION_MISMATCH")
 
-        # 7. Legacy frame (no e2ee_key_mode) still decrypts cleanly with shared master_key
+        # 7. Legacy frame (no e2ee_key_mode) still decrypts cleanly with shared master_key when no ephemeral session is active,
+        #    but MUST fail closed with KEX_SESSION_MISMATCH if an ephemeral session is active!
         legacy_frame = cc.encrypt_stream_frame(
-            master_key, b"LEGACY_DESKTOP_FRAME", canonical_host_id="rog", display_label="display-0", ts_ms=now_ms
+            master_key, b"LEGACY_DESKTOP_FRAME", canonical_host_id="desktop-host", display_label="display-0", ts_ms=now_ms
         )
         self.assertNotIn("e2ee_key_mode", legacy_frame)
         self.assertEqual(
-            cc.decrypt_stream_frame(legacy_frame, canonical_host_id="rog", master_key=master_key),
+            cc.decrypt_stream_frame(legacy_frame, canonical_host_id="desktop-host", master_key=master_key),
             b"LEGACY_DESKTOP_FRAME",
         )
+        with self.assertRaises(cc.ChaosSecurityError) as ctx7:
+            cc.decrypt_stream_frame(
+                legacy_frame,
+                canonical_host_id="desktop-host",
+                session_key=eph_key,
+                expected_session_id=sid,
+                master_key=master_key,
+            )
+        self.assertEqual(ctx7.exception.code, "KEX_SESSION_MISMATCH")
+
+        # 8. Pipe delimiter in AAD components fails closed
+        with self.assertRaises(cc.ChaosSecurityError) as ctx8:
+            cc.build_stream_frame_aad(h1_id, "display-0|injected", now_ms, sid)
+        self.assertEqual(ctx8.exception.code, "KEX_AAD_INVALID")
+
+        # 9. Android host/viewer concurrency & fail-closed contracts
+        relay_java = (ANDROID_SRC_DIR / "ChaosRelayService.java").read_text(encoding="utf-8")
+        self.assertIn("stopStreamFramePumpLocked();", relay_java)
+        self.assertIn("sessionTransferredToPump = true;", relay_java)
+        mirror_java = (ANDROID_SRC_DIR / "LiveScreenMirrorActivity.java").read_text(encoding="utf-8")
+        self.assertIn("kexGeneration", mirror_java)
+        self.assertIn("if (activeE2eeSession != null)", mirror_java)
 
 
 if __name__ == "__main__":

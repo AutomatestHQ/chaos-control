@@ -4389,6 +4389,7 @@ def verify_peer_stream_cert(
     revoked_spkis: Iterable[str] = (),
     min_cert_epoch: int = 1,
     now_ms: int | None = None,
+    backend: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed verification of a PeerStreamCapabilityCert against pinned owner SPKI and revocation controls."""
     if not isinstance(cert, dict):
@@ -4465,7 +4466,7 @@ def verify_peer_stream_cert(
         "schema": cert_schema,
         "viewer_device_spki_sha256": viewer_sha,
     }
-    if not ecdsa_p256_verify(owner_der, _canonical_json_bytes(claims), sig_der):
+    if not ecdsa_p256_verify(owner_der, _canonical_json_bytes(claims), sig_der, backend=backend):
         raise ChaosSecurityError("STREAM_CERT_INVALID", "Owner ECDSA P-256 certificate signature invalid")
     return {"ok": True, **claims}
 
@@ -4791,6 +4792,9 @@ def accept_a2a_stream_kex_offer(
     )
     _stdlib_decode_spki_der(host_id_der)
     host_id_sha = hashlib.sha256(host_id_der).hexdigest()
+    cert_host_sha = host_peer_cert.get("viewer_device_spki_sha256")
+    if not isinstance(cert_host_sha, str) or not hmac.compare_digest(cert_host_sha, host_id_sha):
+        raise ChaosSecurityError("KEX_HOST_IDENTITY_MISMATCH", "host_peer_cert does not match host identity key")
 
     v = offer.get("v")
     if not _is_strict_int(v) or v != A2A_STREAM_KEX_VERSION:
@@ -4888,8 +4892,10 @@ def complete_a2a_stream_kex_offer(
     if not isinstance(pending_state, dict) or pending_state.get("consumed"):
         raise ChaosSecurityError("KEX_VERIFY_FAILED", "pending e2ee_kex offer is missing or already consumed")
     eph_priv_pem = pending_state.get("eph_priv_pem")
+    viewer_nonce_local = bytes(pending_state.get("viewer_nonce") or b"")
     pending_state["consumed"] = True
     pending_state["eph_priv_pem"] = ""
+    pending_state["viewer_nonce"] = b""
 
     if not isinstance(response, dict):
         raise ChaosSecurityError("KEX_VERIFY_FAILED", "e2ee_kex_response must be a JSON object")
@@ -4932,6 +4938,7 @@ def complete_a2a_stream_kex_offer(
         revoked_spkis=revoked_spkis,
         min_cert_epoch=min_cert_epoch,
         now_ms=now_ms,
+        backend=backend,
     )
     certified_host_sha = verified_host_cert["viewer_device_spki_sha256"]
     if not hmac.compare_digest(host_id_sha, certified_host_sha):
@@ -4967,7 +4974,7 @@ def complete_a2a_stream_kex_offer(
     return _derive_a2a_stream_session_key(
         local_eph_priv_pem=str(eph_priv_pem),
         remote_eph_spki_der=host_eph_der,
-        viewer_nonce=bytes(pending_state["viewer_nonce"]),
+        viewer_nonce=viewer_nonce_local,
         host_nonce=host_nonce,
         session_id=expected_sid,
         canonical_host_id=canonical_host,
@@ -4983,6 +4990,8 @@ def build_stream_frame_aad(
     ts_ms: int,
     session_id: str = "",
 ) -> bytes:
+    if "|" in str(canonical_host_id) or "|" in str(display_label) or "|" in str(session_id):
+        raise ChaosSecurityError("KEX_AAD_INVALID", "frame AAD components must not contain '|'")
     base = f"stream.frame|{canonical_host_id}|{display_label}|{ts_ms}"
     if session_id:
         return f"{base}|{session_id}".encode("utf-8")
@@ -5053,6 +5062,11 @@ def decrypt_stream_frame(
     elif key_mode:
         raise ChaosSecurityError("E2EE_FRAME_INVALID", f"Unsupported e2ee_key_mode {key_mode!r}")
     else:
+        if expected_session_id or session_key is not None:
+            raise ChaosSecurityError(
+                "KEX_SESSION_MISMATCH",
+                "Legacy master-key frame rejected while ephemeral A2A session is active",
+            )
         if master_key is None or len(master_key) != 32:
             raise ChaosSecurityError("KEY_INVALID", "Legacy stream.frame requires 32-byte master_key")
         key = master_key

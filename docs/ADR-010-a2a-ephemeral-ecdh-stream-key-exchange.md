@@ -9,7 +9,7 @@
 
 Secondary mobile devices enrolled via `seal-secondary-mobile` hold an isolated per-device `e2ee_master_key_hex` distinct from the primary mobile's `owner_e2ee_master.key` so compromise of one mobile vault does not expose another mobile's long-term master key.
 
-Prior to this ADR, `ChaosRelayService` encrypted `stream.frame` payloads directly with the host's `e2ee_master_key`, and `LiveScreenMirrorActivity` decrypted them with the viewer's `e2ee_master_key`. That worked for `mobile <-> desktop` streams (because the owner desktop daemon holds the vault catalog for its paired mobiles), but caused deterministic `AEADBadTagException` / `GCM_AUTH_FAILED` (`[E2EEDecryptError]`) on Android-to-Android (`phone <-> op13`) mirroring across isolated mobile vaults.
+Prior to this ADR, `ChaosRelayService` encrypted `stream.frame` payloads directly with the host's `e2ee_master_key`, and `LiveScreenMirrorActivity` decrypted them with the viewer's `e2ee_master_key`. That worked for `mobile <-> desktop` streams (because the owner desktop daemon holds the vault catalog for its paired mobiles), but caused deterministic `AEADBadTagException` / `GCM_AUTH_FAILED` (`[E2EEDecryptError]`) on Android-to-Android (`mobile-a <-> mobile-b`) mirroring across isolated mobile vaults.
 
 ## Decision
 
@@ -59,7 +59,8 @@ Both peers already share the pinned Owner CA public key (`owner_signing_pub.spki
 - **Isolated Vault Integrity:** Long-term `e2ee_master_key` values are never shared across mobile devices.
 - **Forward Secrecy:** Ephemeral ECDH P-256 keys are freshly generated per `stream.start` session and destroyed immediately after key derivation.
 - **MITM & Relay Tampering Resistance:** Both ephemeral public keys, both nonces, `session_id`, and `canonical_host_id` are bound inside ECDSA P-256 signatures backed by owner-signed `PeerStreamCapabilityCert`s verified against the pinned Owner CA SPKI.
-- **Cross-Device Substitution Resistance:** Targeting `dev-android-<spki12>` enforces that the responding host's owner-certified SPKI SHA-256 prefix matches the targeted canonical Android device ID.
+- **Cross-Device Substitution Resistance:** Targeting `dev-android-<spki12>` (which `MainActivity` always selects when a canonical fleet `device_id` is available) enforces that the responding host's owner-certified SPKI SHA-256 prefix matches the targeted canonical Android device ID. Legacy nickname-only targets remain authenticated to the Owner CA fleet via `host_peer_cert`.
+- **No Silent Per-Frame Downgrade:** Once an ephemeral ECDH session is established on a viewer, frames omitting `e2ee_key_mode` are rejected fail-closed (`KEX_SESSION_MISMATCH`) rather than falling back to `e2ee_master_key`.
 - **Downgrade Safety:** If a malicious relay strips `e2ee_kex` between two isolated vaults, the host encrypts with Vault B's key and the viewer's AES-256-GCM decryption under Vault A's key fails closed with `GCM_AUTH_FAILED` (zero plaintext exposure).
 - **Blind Relay Compatibility:** No plaintext secrets or frame bytes ever appear in `e2ee_kex` / `e2ee_kex_response`; both Python relay and Cloudflare Worker forward stream messages unchanged.
 

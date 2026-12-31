@@ -863,7 +863,7 @@ public final class CaliberAsyncAction {
             case "KEX_RESPONSE_SIG_INVALID":
             case "KEX_HOST_IDENTITY_MISMATCH":
             case "KEX_VIEWER_AUTH_REQUIRED":
-                return "Ephemeral E2EE key exchange verification failed. Ensure both devices belong to the same owner vault and tap Retry.";
+                return "Ephemeral E2EE key exchange verification failed. Ensure both devices belong to the same owner signing key / fleet and tap Retry.";
             case "KEX_SESSION_MISMATCH":
                 return "Ephemeral stream session key expired or mismatched. Tap Retry to start a fresh encrypted session.";
             case "STREAM_AUTH_ERROR":

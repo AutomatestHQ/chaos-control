@@ -116,6 +116,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private volatile PendingCertUpgrade pendingFileCertUpgrade = null;
     private volatile String activeStreamCertReqId = "";
     private final Object kexStateLock = new Object();
+    private final AtomicLong kexGeneration = new AtomicLong(0L);
     private volatile StreamE2eeKeyExchange.PendingOffer pendingKexOffer = null;
     private volatile StreamE2eeKeyExchange.SessionKey activeE2eeSession = null;
     private volatile String activeFileTransferId = "";
@@ -2695,6 +2696,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private void clearE2eeKexState() {
         synchronized (kexStateLock) {
+            kexGeneration.incrementAndGet();
             if (pendingKexOffer != null) {
                 pendingKexOffer.destroy();
                 pendingKexOffer = null;
@@ -2729,6 +2731,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             StreamE2eeKeyExchange.PendingOffer offer = StreamE2eeKeyExchange.createOffer(
                     viewerKp, canonicalTargetHost, null);
             synchronized (kexStateLock) {
+                kexGeneration.incrementAndGet();
+                if (pendingKexOffer != null) {
+                    pendingKexOffer.destroy();
+                }
                 pendingKexOffer = offer;
             }
             body.put("e2ee_kex", offer.offerJson());
@@ -3106,38 +3112,79 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         if ("stream.status".equals(msgType) && isTargetHost) {
             JSONObject kexResp = src.optJSONObject("e2ee_kex_response");
             if (kexResp != null) {
-                try {
-                    StreamE2eeKeyExchange.PendingOffer offer;
-                    synchronized (kexStateLock) {
+                final String respSid = kexResp.optString("session_id", "").trim();
+                final StreamE2eeKeyExchange.PendingOffer offer;
+                final long expectedGen;
+                synchronized (kexStateLock) {
+                    if (pendingKexOffer == null) {
+                        // Duplicate, late, or unsolicited e2ee_kex_response; never disrupt an active session.
+                        if (activeE2eeSession != null) {
+                            logStreamAudit(
+                                    AuditLogBuffer.Category.SECURITY,
+                                    AuditLogBuffer.Level.WARN,
+                                    "Ignored unexpected e2ee_kex_response while ephemeral session is active.");
+                        }
+                        offer = null;
+                        expectedGen = -1L;
+                    } else if (respSid.isEmpty() || !pendingKexOffer.sessionId().equals(respSid)) {
+                        // Stale or mismatched session_id; preserve active pending offer for the real host reply.
+                        logStreamAudit(
+                                AuditLogBuffer.Category.SECURITY,
+                                AuditLogBuffer.Level.WARN,
+                                "Ignored e2ee_kex_response with mismatched session_id for " + targetNickname + ".");
+                        offer = null;
+                        expectedGen = -1L;
+                    } else {
                         offer = pendingKexOffer;
                         pendingKexOffer = null;
+                        expectedGen = kexGeneration.get();
                     }
-                    ChaosConfigStore kexCfg = ChaosConfigStore.get(this);
-                    String ownerSpki = ChaosRelayService.resolvePinnedOwnerSpkiB64Static(this);
-                    StreamE2eeKeyExchange.SessionKey derived = StreamE2eeKeyExchange.completeOffer(
-                            offer,
-                            kexResp,
-                            ownerSpki,
-                            kexCfg.revokedSpkis(),
-                            kexCfg.minStreamCertEpoch(),
-                            System.currentTimeMillis());
-                    synchronized (kexStateLock) {
-                        if (activeE2eeSession != null) {
-                            activeE2eeSession.destroy();
+                }
+                if (offer != null) {
+                    try {
+                        ChaosConfigStore kexCfg = ChaosConfigStore.get(this);
+                        String ownerSpki = ChaosRelayService.resolvePinnedOwnerSpkiB64Static(this);
+                        StreamE2eeKeyExchange.SessionKey derived = StreamE2eeKeyExchange.completeOffer(
+                                offer,
+                                kexResp,
+                                ownerSpki,
+                                kexCfg.revokedSpkis(),
+                                kexCfg.minStreamCertEpoch(),
+                                System.currentTimeMillis());
+                        synchronized (kexStateLock) {
+                            if (kexGeneration.get() == expectedGen && !isFinishing() && !isDestroyed()) {
+                                if (activeE2eeSession != null) {
+                                    activeE2eeSession.destroy();
+                                }
+                                activeE2eeSession = derived;
+                            } else {
+                                derived.destroy();
+                            }
                         }
-                        activeE2eeSession = derived;
+                    } catch (Throwable kexErr) {
+                        boolean stillCurrent;
+                        synchronized (kexStateLock) {
+                            stillCurrent = (kexGeneration.get() == expectedGen);
+                            if (stillCurrent) {
+                                kexGeneration.incrementAndGet();
+                                if (activeE2eeSession != null) {
+                                    activeE2eeSession.destroy();
+                                    activeE2eeSession = null;
+                                }
+                            }
+                        }
+                        if (stillCurrent) {
+                            String errMsg = kexErr.getMessage() == null ? kexErr.getClass().getSimpleName() : kexErr.getMessage();
+                            String errCode = errMsg.contains(":") ? errMsg.substring(0, errMsg.indexOf(':')).trim() : "KEX_VERIFY_FAILED";
+                            logStreamAudit(
+                                    AuditLogBuffer.Category.SECURITY,
+                                    AuditLogBuffer.Level.ERROR,
+                                    "A2A ephemeral ECDH key exchange failed for " + targetNickname + " "
+                                            + CaliberAsyncAction.redactErrorCode(errCode) + ".");
+                            showE2eeError(CaliberAsyncAction.guidanceForErrorCode(errCode));
+                            return;
+                        }
                     }
-                } catch (Throwable kexErr) {
-                    clearE2eeKexState();
-                    String errMsg = kexErr.getMessage() == null ? kexErr.getClass().getSimpleName() : kexErr.getMessage();
-                    String errCode = errMsg.contains(":") ? errMsg.substring(0, errMsg.indexOf(':')).trim() : "KEX_VERIFY_FAILED";
-                    logStreamAudit(
-                            AuditLogBuffer.Category.SECURITY,
-                            AuditLogBuffer.Level.ERROR,
-                            "A2A ephemeral ECDH key exchange failed for " + targetNickname + " "
-                                    + CaliberAsyncAction.redactErrorCode(errCode) + ".");
-                    showE2eeError(CaliberAsyncAction.guidanceForErrorCode(errCode));
-                    return;
                 }
             }
         }
@@ -3194,6 +3241,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                                 showE2eeError("Stream E2EE error: unsupported key mode.");
                                 return;
                             } else {
+                                if (activeE2eeSession != null) {
+                                    // Never allow silent per-frame downgrade to master key once an ephemeral session is active.
+                                    showE2eeError(CaliberAsyncAction.guidanceForErrorCode("KEX_SESSION_MISMATCH"));
+                                    return;
+                                }
                                 key = ChaosConfigStore.get(LiveScreenMirrorActivity.this).e2eeKeyBytesOrNull();
                                 if (key == null || key.length != 32) {
                                     showE2eeError("Stream E2EE error: master key missing.");
