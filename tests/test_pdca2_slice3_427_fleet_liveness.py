@@ -1196,6 +1196,79 @@ console.log(JSON.stringify({
             self.assertEqual(aliases, {"shared-alias"})
             self.assertEqual(preferred, [])
 
+            # 4. R2-B2: Fabricated offline host IDs via stream.input / stream.frame / stream.status / stream.stop
+            #    MUST NOT allocate dead stream_sessions or exhaust MAX_STREAM_SESSIONS.
+            before_sess_keys = set(state.stream_sessions.keys())
+            for i in range(70):
+                ghost_host = f"dev-ghost-offline-{i:03d}"
+                for mtype in ("stream.input", "stream.frame", "stream.status"):
+                    w_prim.write(
+                        _make_ws_frame(
+                            0x1,
+                            json.dumps({
+                                "type": mtype,
+                                "host_device_id": ghost_host,
+                                "dst_device_id": ghost_host,
+                                "generation_epoch": 1,
+                            }).encode("utf-8"),
+                            masked=True,
+                        )
+                    )
+                    await w_prim.drain()
+                    rej = await _ws_read_json(r_prim)
+                    self.assertFalse(rej.get("ok"), (mtype, rej))
+                    self.assertEqual(rej.get("error_code"), "ERR_TARGET_OFFLINE", (mtype, rej))
+                w_prim.write(
+                    _make_ws_frame(
+                        0x1,
+                        json.dumps({
+                            "type": "stream.stop",
+                            "host_device_id": ghost_host,
+                            "dst_device_id": ghost_host,
+                        }).encode("utf-8"),
+                        masked=True,
+                    )
+                )
+                await w_prim.drain()
+                stop_ack = await _ws_read_json(r_prim)
+                self.assertTrue(stop_ack.get("ok"), stop_ack)
+            self.assertEqual(set(state.stream_sessions.keys()), before_sess_keys)
+
+            # 5. R2-B1: Primary mobile device_hello MUST NOT hijack an offline peer's canonical device_id
+            #    by spoofing cand_nick in device_hello payload.
+            victim_did = "dev-android-998877665544"
+            state.fleet_peers[victim_did] = {
+                "device_id": victim_did,
+                "slot": "mobile",
+                "nickname": "victim-phone",
+                "platform": "android",
+                "online": False,
+                "ws_connected": False,
+                "last_seen_ms": state.now_ms() - 5_000,
+            }
+            w_prim.write(
+                _make_ws_frame(
+                    0x1,
+                    json.dumps({
+                        "type": "device_hello",
+                        "slot": "mobile",
+                        "nickname": "victim-phone",
+                        "device_id": victim_did,
+                        "platform": "android",
+                    }).encode("utf-8"),
+                    masked=True,
+                )
+            )
+            await w_prim.drain()
+            # Probe via ping/pong barrier so device_hello is processed cleanly (no sleep).
+            w_prim.write(_make_ws_frame(0x9, b"b1-sync", masked=True))
+            await w_prim.drain()
+            op, payload = await _ws_read_frame(r_prim)
+            self.assertEqual(op, 0xA)
+            self.assertEqual(payload, b"b1-sync")
+            self.assertNotEqual(state.devices["mobile"].get("device_id"), victim_did)
+            self.assertFalse(state.fleet_peers[victim_did].get("online"))
+
             w_desk.close()
             w_prim.close()
             await w_desk.wait_closed()

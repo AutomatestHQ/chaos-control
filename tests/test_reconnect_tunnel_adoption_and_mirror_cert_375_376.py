@@ -1639,7 +1639,8 @@ public final class ProdCertInterop {
                     self.assertTrue(ws_client.connected)
 
                     # Connect OP13 with exact production profile: device="OnePlus CPH2649",
-                    # nickname="op13", subslot_device_id="" (becomes viewer_device_id="OnePlus CPH2649").
+                    # nickname="op13", subslot_device_id="" (#427 BUG-01: hardware model is stored
+                    # separately in hardware_model and device_id stays canonical whitespace-free).
                     r_op13, w_op13, auth_op13 = await _connect_ws_client(
                         port,
                         secret,
@@ -1649,7 +1650,8 @@ public final class ProdCertInterop {
                         device="OnePlus CPH2649",
                     )
                     op13_dev_id = str(auth_op13["device_id"])
-                    self.assertEqual(op13_dev_id, "OnePlus CPH2649")
+                    self.assertEqual(op13_dev_id, "slot:mobile:op13")
+                    self.assertEqual(state.mobile_sessions["op13"].get("hardware_model"), "OnePlus CPH2649")
                     desk_id = str(getattr(ws_client, "_relay_device_id", "") or "slot:desktop:desk-op13")
 
                     # 1. stream.cert_request with distinct Keystore SPKI + spoofed client src_nickname="phone-primary"
@@ -1740,20 +1742,20 @@ public final class ProdCertInterop {
 
                     # Verify handle_mirror_command stored relay-stamped src_nickname="op13" (not spoofed "phone-primary")
                     with daemon._state_lock:
-                        stored_meta = dict(daemon._mirror_viewer_meta.get("OnePlus CPH2649") or {})
+                        stored_meta = dict(daemon._mirror_viewer_meta.get(op13_dev_id) or {})
                     self.assertEqual(stored_meta.get("src_nickname"), "op13")
                     self.assertEqual(stored_meta.get("spki_sha256"), op13_ks_sha)
                     self.assertEqual(stored_meta.get("subslot_device_id"), "")
 
                     # 3. Persisted-binding-only path (empty src_nickname, e.g. non-WS/direct): resolves OP13 key
                     with daemon._state_lock:
-                        daemon._mirror_viewer_meta["OnePlus CPH2649"] = {
+                        daemon._mirror_viewer_meta[op13_dev_id] = {
                             "spki_sha256": op13_ks_sha,
                             "subslot_device_id": "",
                             "src_nickname": "",
                         }
                     self.assertEqual(
-                        ws_client._resolve_viewer_e2ee_keys_sync(["OnePlus CPH2649"]).get("OnePlus CPH2649"),
+                        ws_client._resolve_viewer_e2ee_keys_sync([op13_dev_id]).get(op13_dev_id),
                         op13_key,
                     )
 
@@ -1761,13 +1763,13 @@ public final class ProdCertInterop {
                     bindings_path.write_text("{}", encoding="utf-8")
                     os.chmod(bindings_path, 0o600)
                     with daemon._state_lock:
-                        daemon._mirror_viewer_meta["OnePlus CPH2649"] = {
+                        daemon._mirror_viewer_meta[op13_dev_id] = {
                             "spki_sha256": op13_ks_sha,
                             "subslot_device_id": "",
                             "src_nickname": "op13",
                         }
-                    cached_keys = ws_client._resolve_viewer_e2ee_keys_sync(["OnePlus CPH2649"])
-                    self.assertEqual(cached_keys.get("OnePlus CPH2649"), op13_key)
+                    cached_keys = ws_client._resolve_viewer_e2ee_keys_sync([op13_dev_id])
+                    self.assertEqual(cached_keys.get(op13_dev_id), op13_key)
 
                     # 5. Conflicting SPKI binding vs src_nickname MUST fail closed!
                     # 5a. Primary-bound SPKI with named src_nickname="op13" -> fail closed

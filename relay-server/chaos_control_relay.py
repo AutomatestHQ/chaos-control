@@ -8771,7 +8771,7 @@ async def _handle_ws(
                             safe_hello_dev_id[:128],
                             writer,
                             slot=hello_slot,
-                            nickname=cand_nick.strip().lower() or ws_nickname or str(state.devices[hello_slot].get("nickname") or ""),
+                            nickname=(ws_nickname or str(state.devices[hello_slot].get("nickname") or "")).strip().lower(),
                             ws_pop_verified=ws_pop_ok,
                             ws_spki_sha256=ws_spki_sha256,
                         ):
@@ -10299,8 +10299,18 @@ async def _handle_ws_stream_message(
     if not sess_host_id or not _WS_DEVICE_ID_RE.fullmatch(sess_host_id):
         sess_host_id = host_id
 
-    if mtype == "stream.start" and sess_host_id not in state.stream_sessions:
-        # Confirm live host BEFORE inserting into stream_sessions so offline IDs never exhaust MAX_STREAM_SESSIONS.
+    if sess_host_id not in state.stream_sessions:
+        if mtype == "stream.stop":
+            return {
+                "type": "stream.status",
+                "ok": True,
+                "host_device_id": host_id,
+                "state": "IDLE_LINK_REST",
+                "target_fps": 0,
+                "viewer_count": 0,
+            }
+        # Confirm live host BEFORE inserting into stream_sessions so offline IDs never exhaust MAX_STREAM_SESSIONS
+        # via stream.start, stream.input, stream.frame, or stream.status.
         pre_target_w = state.resolve_writer_for_device(sess_host_id) or state.resolve_writer_for_device(host_id)
         if pre_target_w is None:
             return {
