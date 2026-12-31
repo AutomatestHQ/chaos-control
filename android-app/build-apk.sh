@@ -454,46 +454,239 @@ PY
 )"
 
 MANIFEST_FOR_LINK="$SCRIPT_DIR/src/main/AndroidManifest.xml"
-python3 - "$SCRIPT_DIR/.." "$BUILD_DIR" "$MANIFEST_FOR_LINK" <<'PY' || true
+python3 - "$SCRIPT_DIR/.." "$BUILD_DIR" "$MANIFEST_FOR_LINK" <<'PY'
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
 script_parent = Path(sys.argv[1]).resolve()
 build_dir = Path(sys.argv[2]).resolve()
-src_manifest = Path(sys.argv[3]).resolve()
-candidates: list[Path] = []
-env_root = os.environ.get("CHAOS_CONTROL_REPO_ROOT", "").strip()
-if env_root:
-    candidates.append(Path(env_root).expanduser().resolve())
-candidates.append(script_parent)
+src_manifest = Path(sys.argv[3])
+
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+o_nonblock = getattr(os, "O_NONBLOCK", 0)
+o_cloexec = getattr(os, "O_CLOEXEC", 0)
+
+resolver_py = script_parent / "core" / "version_resolver.py"
+override_ver = os.environ.get("CHAOS_CONTROL_DERIVED_VERSION", "").strip().removeprefix("v")
+
+if not resolver_py.is_file() or resolver_py.is_symlink():
+    if override_ver:
+        print(f"[ERROR] CHAOS_CONTROL_DERIVED_VERSION set but {resolver_py} missing", file=sys.stderr)
+        sys.exit(1)
+    raise SystemExit(0)
+
+# Only load version_resolver from script_parent (never insert untrusted env paths onto sys.path).
+sys.path.insert(0, str(script_parent))
+from core import version_resolver
 
 meta = None
-for repo_root in candidates:
-    resolver = repo_root / "core" / "version_resolver.py"
-    if not resolver.is_file() or resolver.is_symlink():
-        continue
-    sys.path.insert(0, str(repo_root))
+if override_ver:
     try:
-        from core import version_resolver
-        meta = version_resolver.derive_from_git(repo_root)
-        break
-    except Exception:
-        meta = None
-        continue
+        version_resolver.parse_commit_version(override_ver)
+        meta = {
+            "version": override_ver,
+            "android_version_code": version_resolver.version_to_android_code(override_ver),
+        }
+    except Exception as exc:
+        print(f"[ERROR] Invalid CHAOS_CONTROL_DERIVED_VERSION={override_ver!r}: {exc}", file=sys.stderr)
+        sys.exit(1)
+else:
+    git_roots = []
+    env_root = os.environ.get("CHAOS_CONTROL_REPO_ROOT", "").strip()
+    if env_root:
+        cand = Path(env_root).expanduser()
+        if not cand.is_symlink() and cand.is_dir():
+            git_roots.append(cand.resolve())
+    git_roots.append(script_parent)
+    for git_root in git_roots:
+        if not (git_root / ".git").exists():
+            continue
+        try:
+            meta = version_resolver.derive_from_git(git_root)
+            break
+        except Exception as exc:
+            print(f"[ERROR] CalVer git derivation failed in {git_root}: {exc}", file=sys.stderr)
+            sys.exit(1)
+
 if not meta:
     raise SystemExit(0)
-xml = src_manifest.read_text(encoding="utf-8")
-xml = re.sub(r'android:versionCode="[^"]+"', f'android:versionCode="{meta["android_version_code"]}"', xml, count=1)
-xml = re.sub(r'android:versionName="[^"]+"', f'android:versionName="{meta["version"]}"', xml, count=1)
+
+if src_manifest.is_symlink():
+    print(f"[ERROR] Refusing symlink AndroidManifest.xml: {src_manifest}", file=sys.stderr)
+    sys.exit(1)
+fd = os.open(src_manifest, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+        print(f"[ERROR] Invalid or oversized AndroidManifest.xml: {src_manifest}", file=sys.stderr)
+        sys.exit(1)
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(fd, min(65536, 262_145 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > 262_144:
+            print(f"[ERROR] Oversized AndroidManifest.xml: {src_manifest}", file=sys.stderr)
+            sys.exit(1)
+        chunks.append(chunk)
+    xml = b"".join(chunks).decode("utf-8")
+finally:
+    os.close(fd)
+
+xml, n_vc = re.subn(r'android:versionCode="[^"]+"', f'android:versionCode="{meta["android_version_code"]}"', xml, count=1)
+xml, n_vn = re.subn(r'android:versionName="[^"]+"', f'android:versionName="{meta["version"]}"', xml, count=1)
+if n_vc != 1 or n_vn != 1:
+    print(
+        f"[ERROR] Failed to stamp CalVer into AndroidManifest.xml (versionCode_subs={n_vc}, versionName_subs={n_vn})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 out = build_dir / "AndroidManifest.calver.xml"
 out.write_text(xml, encoding="utf-8")
 print(json.dumps({"stamped": True, "version": meta["version"], "android_version_code": meta["android_version_code"]}))
 PY
 if [[ -f "$BUILD_DIR/AndroidManifest.calver.xml" ]]; then
   MANIFEST_FOR_LINK="$BUILD_DIR/AndroidManifest.calver.xml"
+fi
+
+if [[ "$VERIFY_ONLY" -eq 0 ]]; then
+  # Single blessed sealing path guard (#385): fail closed on raw/unsealed APK builds.
+  # Minimal unit-test fixtures lacking both MainActivity.java and SealedConfig.java stay unaffected.
+  PKG_JAVA_DIR="$SCRIPT_DIR/src/main/java/org/automatest/chaoscontrol"
+  if [[ -e "$PKG_JAVA_DIR/SealedConfig.java" || -L "$PKG_JAVA_DIR/SealedConfig.java" || -e "$PKG_JAVA_DIR/MainActivity.java" || -L "$PKG_JAVA_DIR/MainActivity.java" ]]; then
+    if [[ "${CHAOS_SEALED_BY_INIT_AND_SEAL:-0}" != "1" ]]; then
+      echo "[ERROR] Refusing direct unblessed APK signing via build-apk.sh." >&2
+      echo "        Use 'python3 scripts/chaos_control.py init-and-seal' as the single blessed sealing path" >&2
+      echo "        (or pass --verify-only for unsigned compilation checks)." >&2
+      exit 1
+    fi
+    python3 - "$PKG_JAVA_DIR/SealedConfig.java" "$PKG_JAVA_DIR/SealedPairingDefaults.java" <<'PY'
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+defaults_path = Path(sys.argv[2])
+o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+o_nonblock = getattr(os, "O_NONBLOCK", 0)
+o_cloexec = getattr(os, "O_CLOEXEC", 0)
+MAX_JAVA_BYTES = 262_144
+JAVA_TOK_RE = re.compile(
+    r'"""[\s\S]*?"""|"""[\s\S]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|\'(?:\\[^\r\n]|[^\'\\\r\n])*\'|//[^\r\n]*|/\*[\s\S]*?\*/|/\*[\s\S]*'
+)
+
+
+def _read_java_strict(path: Path, label: str) -> str:
+    if path.is_symlink() or not path.is_file():
+        print(f"[ERROR] Missing or non-regular {label}: {path}", file=sys.stderr)
+        sys.exit(1)
+    fd = os.open(path, os.O_RDONLY | o_nofollow | o_nonblock | o_cloexec)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            print(f"[ERROR] {label} is not a regular file: {path}", file=sys.stderr)
+            sys.exit(1)
+        if st.st_size > MAX_JAVA_BYTES:
+            print(f"[ERROR] {label} exceeds {MAX_JAVA_BYTES} bytes: {path}", file=sys.stderr)
+            sys.exit(1)
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, MAX_JAVA_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_JAVA_BYTES:
+                print(f"[ERROR] {label} exceeds {MAX_JAVA_BYTES} bytes: {path}", file=sys.stderr)
+                sys.exit(1)
+            chunks.append(chunk)
+        text = b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+    if '"""' in text:
+        print(f"[ERROR] Refusing Java text block in {label}", file=sys.stderr)
+        sys.exit(1)
+    if "\\u" in text:
+        print(f"[ERROR] Refusing Unicode escape in {label}", file=sys.stderr)
+        sys.exit(1)
+    return text
+
+
+def _strip_comments_strict(text: str, label: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok.startswith("/*") and not tok.endswith("*/"):
+            print(f"[ERROR] Unclosed block comment in {label}", file=sys.stderr)
+            sys.exit(1)
+        if tok.startswith(("//", "/*")):
+            return " "
+        return tok
+    return JAVA_TOK_RE.sub(_repl, text)
+
+
+cfg_clean = _strip_comments_strict(_read_java_strict(cfg_path, "SealedConfig.java"), "SealedConfig.java")
+sealed_true = re.findall(r"\bpublic\s+static\s+final\s+boolean\s+SEALED_MODE\s*=\s*true\s*;", cfg_clean)
+all_sealed_assigns = re.findall(r"\bSEALED_MODE\s*=", cfg_clean)
+if len(sealed_true) != 1 or len(all_sealed_assigns) != 1:
+    print(
+        "[ERROR] Refusing to sign unsealed APK: SealedConfig.java must declare SEALED_MODE = true exactly once. "
+        "Use scripts/chaos_control.py init-and-seal.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+for field_name in (
+    "OWNER_SUB_PBKDF2_SHA256",
+    "OWNER_ECDSA_SPKI_B64",
+    "RELAY_SPKI_PIN_SHA256",
+    "RELAY_NEXT_SPKI_PIN_SHA256",
+    "QUEUE_FOLDER_HASH",
+):
+    if f"REPLACE_WITH_{field_name}" in cfg_clean:
+        print(f"[ERROR] Refusing to sign unsealed APK: placeholder REPLACE_WITH_{field_name} remains in SealedConfig.java.", file=sys.stderr)
+        sys.exit(1)
+    m_field = re.findall(rf'\bpublic\s+static\s+final\s+String\s+{field_name}\s*=\s*"([^"]*)"\s*;', cfg_clean)
+    if len(m_field) != 1 or not m_field[0].strip() or "REPLACE_WITH_" in m_field[0]:
+        print(f"[ERROR] Refusing to sign unsealed APK: invalid sealed field {field_name} in SealedConfig.java.", file=sys.stderr)
+        sys.exit(1)
+
+if defaults_path.exists() or defaults_path.is_symlink():
+    def_clean = _strip_comments_strict(_read_java_strict(defaults_path, "SealedPairingDefaults.java"), "SealedPairingDefaults.java")
+    for req_field in ("DEFAULT_SECRET_HEX", "DEFAULT_E2EE_KEY_HEX"):
+        m_def = re.findall(rf'\bstatic\s+final\s+String\s+{req_field}\s*=\s*"([^"]*)"\s*;', def_clean)
+        if len(m_def) != 1 or not m_def[0].strip() or "REPLACE_WITH_" in m_def[0]:
+            print(
+                f"[ERROR] Refusing to sign unsealed APK: {req_field} missing or empty in SealedPairingDefaults.java.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    transport_values = []
+    for t_field in ("DEFAULT_WS_URL", "DEFAULT_TUNNEL_WS_URL", "DEFAULT_LAN_WS_URL", "DEFAULT_CCB1_BEACON"):
+        m_t = re.findall(rf'\bstatic\s+final\s+String\s+{t_field}\s*=\s*"([^"]*)"\s*;', def_clean)
+        if len(m_t) > 1 or any("REPLACE_WITH_" in val for val in m_t):
+            print(
+                f"[ERROR] Refusing to sign unsealed APK: invalid transport field {t_field} in SealedPairingDefaults.java.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        if m_t and m_t[0].strip():
+            transport_values.append(m_t[0].strip())
+    if not transport_values:
+        print(
+            "[ERROR] Refusing to sign unsealed APK: at least one sealed transport (DEFAULT_WS_URL, DEFAULT_TUNNEL_WS_URL, "
+            "DEFAULT_LAN_WS_URL, or DEFAULT_CCB1_BEACON) must be non-empty in SealedPairingDefaults.java.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+PY
+  fi
 fi
 
 echo "[1/6] Compiling IChaosBgService.aidl..."
@@ -1053,5 +1246,15 @@ try:
     subprocess.run(verify_cmd, env=verify_env, check=True)
 except subprocess.CalledProcessError as exc:
     sys.exit(exc.returncode or 1)
+# Remove stray v4 .idsig sidecar if apksigner emitted one next to out_apk.
+idsig_path = Path(out_apk + ".idsig")
+try:
+    ist = os.lstat(idsig_path)
+    if stat.S_ISREG(ist.st_mode):
+        idsig_path.unlink(missing_ok=True)
+except FileNotFoundError:
+    pass
+except OSError:
+    pass
 PY
 echo "Built & verified: $OUT_APK ($(wc -c < "$OUT_APK") bytes)"

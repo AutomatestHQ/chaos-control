@@ -49,6 +49,7 @@ import secrets
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -57,6 +58,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -1382,6 +1384,320 @@ def _has_full_android_sdk() -> bool:
     return _discover_android_toolchain() is not None
 
 
+REQUIRED_SEALED_DEX_DESCRIPTORS: tuple[str, ...] = (
+    "Lorg/automatest/chaoscontrol/MainActivity;",
+    "Lorg/automatest/chaoscontrol/AboutVersionFormatter;",
+    "Lorg/automatest/chaoscontrol/SealedConfig;",
+    "Lorg/automatest/chaoscontrol/SealedPairingDefaults;",
+    "Lorg/automatest/chaoscontrol/ChaosEnvelopeVerifier;",
+    "Lorg/automatest/chaoscontrol/ChaosRelayService;",
+    "Lorg/automatest/chaoscontrol/ChaosBgUserService;",
+    "Lorg/automatest/chaoscontrol/LiveScreenMirrorActivity;",
+    "Lorg/automatest/chaoscontrol/PackageReplacedReceiver;",
+)
+
+FORBIDDEN_DEX_PLACEHOLDERS: tuple[str, ...] = (
+    "REPLACE_WITH_OWNER_SUB_PBKDF2_SHA256",
+    "REPLACE_WITH_OWNER_ECDSA_SPKI_B64",
+    "REPLACE_WITH_RELAY_SPKI_PIN_SHA256",
+    "REPLACE_WITH_RELAY_NEXT_SPKI_PIN_SHA256",
+    "REPLACE_WITH_QUEUE_FOLDER_HASH",
+    "BEGIN " + "PRIVATE KEY",
+    "BEGIN EC " + "PRIVATE KEY",
+)
+
+
+def _detect_jdk_major() -> int:
+    java_home = os.environ.get("JAVA_HOME", "")
+    java_bin = "java"
+    if java_home:
+        cand = Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java")
+        if cand.is_absolute() and cand.is_file() and os.access(cand, os.X_OK):
+            java_bin = str(cand)
+    try:
+        proc = subprocess.run([java_bin, "-version"], capture_output=True, text=True, check=False, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    raw = (proc.stderr or "") + "\n" + (proc.stdout or "")
+    for raw_ln in raw.splitlines():
+        ln = raw_ln.strip()
+        if not ln or re.match(r"^(?:NOTE:\s+)?Picked up\s+", ln, re.I):
+            continue
+        m = re.match(r'^(?:openjdk|java)(?:\s+version)?\s+"?(\d+)(?:\.(\d+))?', ln, re.I)
+        if m:
+            major = int(m.group(1))
+            if major == 1 and m.group(2):
+                major = int(m.group(2))
+            return major
+    return 0
+
+
+def _read_uleb128(buf: bytes, offset: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    pos = offset
+    limit = min(len(buf), offset + 5)
+    while pos < limit:
+        byte = buf[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return result, pos
+        shift += 7
+    raise ValueError(f"Malformed ULEB128 in DEX string table at offset {offset}")
+
+
+_MAX_DEX_BYTES = 32 * 1024 * 1024
+_MAX_TOTAL_DEX_BYTES = 64 * 1024 * 1024
+_MAX_DEX_STRING_IDS = 500_000
+_PLACEHOLDER_TOKEN_RE = re.compile(r"REPLACE_WITH_[A-Z0-9_]+")
+
+
+def _parse_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex") -> tuple[set[str], list[str]]:
+    """Parse DEX 035-041 header, string pool, type table, and class_defs using pure stdlib."""
+    if len(dex_bytes) < 112:
+        raise ValueError(f"{dex_name}: truncated DEX header ({len(dex_bytes)} bytes)")
+    magic = dex_bytes[:8]
+    if magic[:4] != b"dex\n" or magic[7:8] != b"\x00" or not magic[4:7].isdigit():
+        raise ValueError(f"{dex_name}: invalid DEX magic {magic!r}")
+    file_size, header_size, endian_tag = struct.unpack_from("<III", dex_bytes, 32)
+    if header_size < 112 or file_size < header_size or endian_tag != 0x12345678 or file_size != len(dex_bytes):
+        raise ValueError(
+            f"{dex_name}: invalid DEX header metadata (file_size={file_size}, len={len(dex_bytes)}, header_size={header_size}, endian={hex(endian_tag)})"
+        )
+    string_ids_size, string_ids_off = struct.unpack_from("<II", dex_bytes, 56)
+    type_ids_size, type_ids_off = struct.unpack_from("<II", dex_bytes, 64)
+    class_defs_size, class_defs_off = struct.unpack_from("<II", dex_bytes, 96)
+
+    if string_ids_size > _MAX_DEX_STRING_IDS:
+        raise ValueError(f"{dex_name}: string_ids_size exceeds cap ({string_ids_size} > {_MAX_DEX_STRING_IDS})")
+    if string_ids_off + string_ids_size * 4 > len(dex_bytes):
+        raise ValueError(f"{dex_name}: string_ids table out of bounds")
+    if type_ids_off + type_ids_size * 4 > len(dex_bytes):
+        raise ValueError(f"{dex_name}: type_ids table out of bounds")
+    if class_defs_off + class_defs_size * 32 > len(dex_bytes):
+        raise ValueError(f"{dex_name}: class_defs table out of bounds")
+
+    strings: list[str] = []
+    leaks: list[str] = []
+    for i in range(string_ids_size):
+        (str_data_off,) = struct.unpack_from("<I", dex_bytes, string_ids_off + i * 4)
+        if str_data_off >= len(dex_bytes):
+            raise ValueError(f"{dex_name}: string_data_off out of bounds for string[{i}]")
+        _, start = _read_uleb128(dex_bytes, str_data_off)
+        end = dex_bytes.find(b"\x00", start)
+        if end < 0:
+            raise ValueError(f"{dex_name}: unterminated MUTF-8 string[{i}]")
+        s_val = dex_bytes[start:end].decode("utf-8", errors="replace")
+        strings.append(s_val)
+        for bad in FORBIDDEN_DEX_PLACEHOLDERS:
+            if bad in s_val and bad not in leaks:
+                leaks.append(bad)
+        for m_ph in _PLACEHOLDER_TOKEN_RE.findall(s_val):
+            if m_ph not in leaks:
+                leaks.append(m_ph)
+
+    type_descriptors: list[str] = []
+    for i in range(type_ids_size):
+        (desc_idx,) = struct.unpack_from("<I", dex_bytes, type_ids_off + i * 4)
+        if desc_idx >= len(strings):
+            raise ValueError(f"{dex_name}: type_ids[{i}] descriptor index {desc_idx} out of bounds")
+        type_descriptors.append(strings[desc_idx])
+
+    defined_classes: set[str] = set()
+    for i in range(class_defs_size):
+        (class_idx,) = struct.unpack_from("<I", dex_bytes, class_defs_off + i * 32)
+        if class_idx >= len(type_descriptors):
+            raise ValueError(f"{dex_name}: class_defs[{i}] class_idx {class_idx} out of bounds")
+        defined_classes.add(type_descriptors[class_idx])
+
+    return defined_classes, leaks
+
+
+def inspect_apk_dex(
+    apk_path: Path,
+    *,
+    required_descriptors: tuple[str, ...] = REQUIRED_SEALED_DEX_DESCRIPTORS,
+) -> dict[str, Any]:
+    """Inspect all classes*.dex entries in an APK via a single O_NOFOLLOW fd, asserting descriptors, ZIP_STORED, bounded reads, no duplicates, and zero placeholders."""
+    apk_p = Path(apk_path).expanduser()
+    if apk_p.is_symlink():
+        raise ValueError(f"Refusing symlink APK: {apk_p}")
+    o_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(apk_p, o_flags)
+    except OSError as exc:
+        raise ValueError(f"Refusing unreadable, symlink, or missing APK: {apk_p}") from exc
+    dex_files: list[str] = []
+    seen_dex: set[str] = set()
+    all_classes: set[str] = set()
+    leaks: list[str] = []
+    total_dex_bytes = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular APK: {apk_p}")
+        with os.fdopen(fd, "rb", closefd=False) as apk_fh, zipfile.ZipFile(apk_fh, "r") as zf:
+            names = set(zf.namelist())
+            if "AndroidManifest.xml" not in names:
+                raise ValueError(f"APK missing AndroidManifest.xml: {apk_p}")
+            for info in sorted(zf.infolist(), key=lambda x: x.filename):
+                if re.fullmatch(r"classes\d*\.dex", info.filename):
+                    if info.filename in seen_dex:
+                        raise ValueError(f"Duplicate DEX entry rejected in APK: {info.filename}")
+                    seen_dex.add(info.filename)
+                    if info.compress_type != zipfile.ZIP_STORED:
+                        raise ValueError(
+                            f"APK {info.filename} must be ZIP_STORED (uncompressed), got compress_type={info.compress_type}"
+                        )
+                    if info.file_size > _MAX_DEX_BYTES:
+                        raise ValueError(f"APK {info.filename} exceeds max DEX cap ({info.file_size} > {_MAX_DEX_BYTES})")
+                    chunks: list[bytes] = []
+                    read_len = 0
+                    with zf.open(info, "r") as dfh:
+                        while True:
+                            chunk = dfh.read(65536)
+                            if not chunk:
+                                break
+                            read_len += len(chunk)
+                            total_dex_bytes += len(chunk)
+                            if read_len > _MAX_DEX_BYTES or total_dex_bytes > _MAX_TOTAL_DEX_BYTES:
+                                raise ValueError(f"APK {info.filename} exceeded DEX read size cap")
+                            chunks.append(chunk)
+                    dex_files.append(info.filename)
+                    classes_i, leaks_i = _parse_dex_bytes(b"".join(chunks), dex_name=info.filename)
+                    all_classes.update(classes_i)
+                    for lk in leaks_i:
+                        if lk not in leaks:
+                            leaks.append(lk)
+    finally:
+        os.close(fd)
+    if not dex_files:
+        raise ValueError(f"APK contains zero classes*.dex entries: {apk_p}")
+    missing = [desc for desc in required_descriptors if desc not in all_classes]
+    if missing:
+        raise RuntimeError(f"APK DEX missing required ChaosControl class descriptors: {missing}")
+    if leaks:
+        raise RuntimeError(f"APK DEX contains forbidden unsealed placeholder or secret strings: {leaks}")
+    return {
+        "dex_files": dex_files,
+        "class_count": len(all_classes),
+        "verified_descriptors": list(required_descriptors),
+        "placeholder_leaks": [],
+    }
+
+
+def _resolve_expected_apk_calver() -> tuple[str | None, int | None]:
+    """Resolve expected CalVer (versionName, versionCode) for post-seal APK verification."""
+    from core import version_resolver  # noqa: PLC0415
+
+    override_ver = os.environ.get("CHAOS_CONTROL_DERIVED_VERSION", "").strip().removeprefix("v")
+    if override_ver:
+        version_resolver.parse_commit_version(override_ver)
+        return override_ver, version_resolver.version_to_android_code(override_ver)
+    if (REPO_ROOT / ".git").exists():
+        meta = version_resolver.derive_from_git(REPO_ROOT)
+        return str(meta["version"]), int(meta["android_version_code"])
+    return APP_VERSION, APP_VERSION_CODE
+
+
+def _resolve_android_tool(tool_name: str, explicit_bin: str | None = None) -> str:
+    if explicit_bin:
+        cand = Path(explicit_bin).expanduser()
+        if not cand.is_file() or not os.access(cand, os.X_OK):
+            raise FileNotFoundError(f"Requested {tool_name} binary not executable: {cand}")
+        return str(cand)
+    toolchain = _discover_android_toolchain()
+    if toolchain is not None:
+        bt_cand = Path(toolchain["ANDROID_BUILD_TOOLS_DIR"]) / tool_name
+        if bt_cand.is_file() and os.access(bt_cand, os.X_OK):
+            return str(bt_cand)
+    on_path = shutil.which(tool_name)
+    if on_path:
+        return on_path
+    raise FileNotFoundError(f"Required Android build tool not found: {tool_name}")
+
+
+def verify_sealed_apk(
+    apk_path: Path,
+    *,
+    apksigner_bin: str | None = None,
+    aapt2_bin: str | None = None,
+    expected_version_name: str | None = None,
+    expected_version_code: int | None = None,
+    required_descriptors: tuple[str, ...] = REQUIRED_SEALED_DEX_DESCRIPTORS,
+) -> dict[str, Any]:
+    """Fail-closed sealed APK verifier: apksigner --min-sdk-version 24 + DEX descriptors + CalVer badging."""
+    raw_apk = Path(apk_path).expanduser()
+    if raw_apk.is_symlink() or not raw_apk.is_file():
+        raise ValueError(f"Refusing symlink, non-regular, or missing APK: {raw_apk}")
+    apk_p = raw_apk.resolve()
+
+    signer = _resolve_android_tool("apksigner", apksigner_bin)
+    jvm_args = ["-J-enable-native-access=ALL-UNNAMED"] if _detect_jdk_major() >= 24 else []
+    verify_env = {k: v for k, v in os.environ.items() if k not in ("SIGNING_KS_PASS", "CHAOS_KS_PASS")}
+    proc = subprocess.run(
+        [signer, *jvm_args, "verify", "--verbose", "--min-sdk-version", "24", str(apk_p)],
+        env=verify_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    combined_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    if proc.returncode != 0:
+        raise RuntimeError(f"apksigner verify --min-sdk-version 24 failed (rc={proc.returncode}): {combined_out.strip()}")
+    v2_ok = "Verified using v2 scheme (APK Signature Scheme v2): true" in combined_out
+    v3_ok = "Verified using v3 scheme (APK Signature Scheme v3): true" in combined_out
+    if not (v2_ok and v3_ok):
+        raise RuntimeError(f"apksigner verify did not confirm both v2 and v3 signing schemes: {combined_out.strip()}")
+
+    dex_info = inspect_apk_dex(apk_p, required_descriptors=required_descriptors)
+
+    version_name = ""
+    version_code = 0
+    try:
+        aapt2 = _resolve_android_tool("aapt2", aapt2_bin)
+    except FileNotFoundError:
+        aapt2 = ""
+    if aapt2:
+        bp = subprocess.run(
+            [aapt2, "dump", "badging", str(apk_p)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if bp.returncode != 0:
+            raise RuntimeError(f"aapt2 dump badging failed: {(bp.stderr or bp.stdout).strip()}")
+        m_vn = re.search(r"versionName='([^']+)'", bp.stdout)
+        m_vc = re.search(r"versionCode='(\d+)'", bp.stdout)
+        version_name = m_vn.group(1) if m_vn else ""
+        version_code = int(m_vc.group(1)) if m_vc else 0
+        if expected_version_name and version_name != expected_version_name:
+            raise RuntimeError(f"APK versionName drift: got {version_name!r}, expected {expected_version_name!r}")
+        if expected_version_code is not None and version_code != expected_version_code:
+            raise RuntimeError(f"APK versionCode drift: got {version_code}, expected {expected_version_code}")
+    elif expected_version_name or expected_version_code is not None:
+        raise FileNotFoundError("aapt2 is required to verify expected APK versionName/versionCode")
+
+    return {
+        "ok": True,
+        "apk_path": str(apk_p),
+        "apk_sha256": _sha256_file(apk_p),
+        "apksigner_min_sdk": 24,
+        "signature_schemes": ["v2", "v3"],
+        "version_name": version_name,
+        "version_code": version_code,
+        **dex_info,
+    }
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -1964,11 +2280,24 @@ def _seal_secondary_mobile_device(
                     env.pop("SIGNING_KS_ALIAS", None)
                 env["OUTPUT_APK_PATH"] = str(target_apk)
                 env["CHAOS_CONTROL_REPO_ROOT"] = str(REPO_ROOT)
+                env["CHAOS_SEALED_BY_INIT_AND_SEAL"] = "1"
                 subprocess.run(
                     ["bash", str(scratch_android / "build-apk.sh")],
                     cwd=str(scratch_android),
                     env=env,
                     check=True,
+                )
+                expected_vn, expected_vc = _resolve_expected_apk_calver()
+                verify_sealed_apk(
+                    target_apk,
+                    apksigner_bin=str(Path(toolchain["ANDROID_BUILD_TOOLS_DIR"]) / "apksigner")
+                    if (Path(toolchain["ANDROID_BUILD_TOOLS_DIR"]) / "apksigner").is_file()
+                    else None,
+                    aapt2_bin=str(Path(toolchain["ANDROID_BUILD_TOOLS_DIR"]) / "aapt2")
+                    if (Path(toolchain["ANDROID_BUILD_TOOLS_DIR"]) / "aapt2").is_file()
+                    else None,
+                    expected_version_name=expected_vn,
+                    expected_version_code=expected_vc,
                 )
                 os.chmod(target_apk, 0o600)
                 emitted_artifacts.append(target_apk)
@@ -2127,12 +2456,37 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
             device_spki_b64=vault["device_ecdh_pub_spki_b64"],
         )
 
-    primary_ccb1_beacon = _encode_initial_sealed_ccb1_beacon(
-        e2ee_key_hex=vault["e2ee_master_key_hex"],
-        owner_hash=vault["owner_hash"],
-        device_nickname=device_nick,
-        transports=transports,
-    )
+    mobile_vault_path = secrets_dir / "mobile_pairing_vault_v2.json"
+    primary_ccb1_beacon = ""
+    if mobile_vault_path.is_file() and not mobile_vault_path.is_symlink():
+        try:
+            prev_vault_doc = _read_strict_json_safe(
+                mobile_vault_path, limit=65_536, label="existing mobile pairing vault"
+            )
+            if (
+                isinstance(prev_vault_doc, dict)
+                and isinstance(prev_vault_doc.get("ccb1_beacon"), str)
+                and prev_vault_doc["ccb1_beacon"].startswith("CCB1.")
+                and prev_vault_doc.get("owner_hash") == vault["owner_hash"]
+                and prev_vault_doc.get("device_nickname") == device_nick
+                and prev_vault_doc.get("e2ee_master_key_hex") == vault["e2ee_master_key_hex"]
+                and prev_vault_doc.get("relay_http_url", "") == relay_http_url
+                and prev_vault_doc.get("relay_ws_url", "") == relay_ws_url
+                and prev_vault_doc.get("tunnel_http_url", "") == tunnel_http_url
+                and prev_vault_doc.get("tunnel_ws_url", "") == tunnel_ws_url
+                and prev_vault_doc.get("lan_http_url", "") == lan_http_url
+                and prev_vault_doc.get("lan_ws_url", "") == lan_ws_url
+            ):
+                primary_ccb1_beacon = prev_vault_doc["ccb1_beacon"]
+        except Exception:
+            primary_ccb1_beacon = ""
+    if not primary_ccb1_beacon:
+        primary_ccb1_beacon = _encode_initial_sealed_ccb1_beacon(
+            e2ee_key_hex=vault["e2ee_master_key_hex"],
+            owner_hash=vault["owner_hash"],
+            device_nickname=device_nick,
+            transports=transports,
+        )
 
     # Partitioned mobile pairing config (NO owner_signing_key.pem & NO keystore password!)
     mobile_pairing_vault: dict[str, Any] = {
@@ -2159,7 +2513,6 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
     if primary_ccb1_beacon:
         mobile_pairing_vault["ccb1_beacon"] = primary_ccb1_beacon
         mobile_pairing_vault["ccb1_seq"] = 0
-    mobile_vault_path = secrets_dir / "mobile_pairing_vault_v2.json"
     _write_0600(mobile_vault_path, json.dumps(mobile_pairing_vault, indent=2, sort_keys=True) + "\n")
 
     # Step 2: Automated Pre-Packaging Security Self-Test (aborts build if any check fails!)
@@ -2252,6 +2605,7 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
                 env.pop("SIGNING_KS_ALIAS", None)
             env["OUTPUT_APK_PATH"] = str(output_apk)
             env["CHAOS_CONTROL_REPO_ROOT"] = str(REPO_ROOT)
+            env["CHAOS_SEALED_BY_INIT_AND_SEAL"] = "1"
             _manifest_path = scratch_android / "src" / "main" / "AndroidManifest.xml"
             if _manifest_path.is_file():
                 _m_text = _manifest_path.read_text(encoding="utf-8")
@@ -2267,6 +2621,18 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
                 cwd=str(scratch_android),
                 env=env,
                 check=True,
+            )
+            expected_vn, expected_vc = _resolve_expected_apk_calver()
+            verify_sealed_apk(
+                output_apk,
+                apksigner_bin=str(Path(toolchain["ANDROID_BUILD_TOOLS_DIR"]) / "apksigner")
+                if (Path(toolchain["ANDROID_BUILD_TOOLS_DIR"]) / "apksigner").is_file()
+                else None,
+                aapt2_bin=str(Path(toolchain["ANDROID_BUILD_TOOLS_DIR"]) / "aapt2")
+                if (Path(toolchain["ANDROID_BUILD_TOOLS_DIR"]) / "aapt2").is_file()
+                else None,
+                expected_version_name=expected_vn,
+                expected_version_code=expected_vc,
             )
             os.chmod(output_apk, 0o600)
             emitted_artifacts.append(output_apk)
@@ -5343,7 +5709,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_pub.add_argument("--nickname", default="", help="Optional device nickname override")
     p_pub.add_argument("--dry-run", action="store_true", help="Encode and update local config without HTTP POST")
     p_pub.add_argument("--print-beacon", action="store_true", help="Include encrypted CCB1. token in JSON output")
+
+    p_vapk = sub.add_parser(
+        "verify-apk",
+        help="Verify a sealed APK with apksigner --min-sdk-version 24, DEX descriptors, and CalVer badging.",
+    )
+    p_vapk.add_argument("--apk", required=True, help="Path to sealed release APK")
+    p_vapk.add_argument("--expected-version", default="", help="Optional expected CalVer versionName")
+    p_vapk.add_argument("--expected-version-code", type=int, default=None, help="Optional expected Android versionCode")
+    p_vapk.add_argument("--json", action="store_true", help="Output JSON verification receipt")
     return p
+
+
+def cmd_verify_apk(args: argparse.Namespace) -> int:
+    res = verify_sealed_apk(
+        Path(args.apk),
+        expected_version_name=(args.expected_version or "").strip() or None,
+        expected_version_code=args.expected_version_code,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, sort_keys=True))
+    else:
+        print(
+            f"[PASS] Verified sealed APK: {res['apk_path']} "
+            f"(v2+v3 minSdk=24, {len(res['verified_descriptors'])} DEX descriptors, "
+            f"version={res['version_name']} ({res['version_code']}), sha256={res['apk_sha256'][:16]}...)"
+        )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -5352,6 +5744,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "init-and-seal": cmd_init_and_seal,
         "seal-secondary-mobile": cmd_seal_secondary_mobile,
+        "verify-apk": cmd_verify_apk,
         "seal-task": cmd_seal_task,
         "pair-phone": cmd_pair_phone,
         "enroll-desktop": cmd_enroll_desktop,

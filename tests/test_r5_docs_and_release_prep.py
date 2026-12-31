@@ -177,9 +177,10 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
             sums_b = (dir_b / "SHA256SUMS.txt").read_bytes()
             self.assertEqual(sums_a, sums_b, "SHA256SUMS.txt is not byte-deterministic")
 
+            sbom_name = f"chaos-control-v{APP_VERSION}.cdx.json"
             names_a = sorted(p.name for p in dir_a.iterdir())
             names_b = sorted(p.name for p in dir_b.iterdir())
-            expected_names = sorted((*EXPECTED_ARCHIVES, "RELEASE_META.json", "SHA256SUMS.txt"))
+            expected_names = sorted((*EXPECTED_ARCHIVES, sbom_name, "RELEASE_META.json", "SHA256SUMS.txt"))
             self.assertEqual(names_a, expected_names)
             self.assertEqual(names_b, expected_names)
 
@@ -187,7 +188,14 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
             for line in sums_a.decode("utf-8").splitlines():
                 digest, fname = line.split("  ", 1)
                 parsed_sums[fname] = digest
-            self.assertEqual(sorted(parsed_sums.keys()), sorted((*EXPECTED_ARCHIVES, "RELEASE_META.json")))
+            self.assertEqual(sorted(parsed_sums.keys()), sorted((*EXPECTED_ARCHIVES, sbom_name, "RELEASE_META.json")))
+            sbom_a = (dir_a / sbom_name).read_bytes()
+            sbom_b = (dir_b / sbom_name).read_bytes()
+            self.assertEqual(sbom_a, sbom_b, f"{sbom_name} is not byte-deterministic")
+            self.assertEqual(_sha256_bytes(sbom_a), parsed_sums[sbom_name])
+            sbom_doc = json.loads(sbom_a.decode("utf-8"))
+            self.assertEqual(sbom_doc.get("bomFormat"), "CycloneDX")
+            self.assertEqual(sbom_doc.get("specVersion"), "1.5")
             meta_a = (dir_a / "RELEASE_META.json").read_bytes()
             meta_b = (dir_b / "RELEASE_META.json").read_bytes()
             self.assertEqual(meta_a, meta_b, "RELEASE_META.json is not byte-deterministic")

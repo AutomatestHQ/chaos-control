@@ -14,6 +14,7 @@ plus sorted SHA256SUMS.txt covering all 4 tarballs.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import gzip
 import hashlib
 import io
@@ -25,6 +26,7 @@ import stat
 import sys
 import tarfile
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -554,6 +556,137 @@ def _canonical_json_bytes(obj: Any) -> bytes:
     return (json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
+_CDX_NAMESPACE = uuid.UUID("6f8f8c4e-9c52-5c73-9f25-3c3d8a7e0b41")
+_SHIZUKU_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+([A-Za-z0-9._-]+)$")
+
+
+def generate_cyclonedx_sbom(
+    src_root: Path,
+    *,
+    version: str,
+    epoch: int,
+    release_meta: dict[str, Any],
+    built_archives: list[Path],
+) -> dict[str, Any]:
+    """Generate a byte-deterministic CycloneDX 1.5 JSON SBOM (zero network calls)."""
+    commit_sha = str(release_meta.get("commit_sha") or "unknown").strip().lower()
+    serial = f"urn:uuid:{uuid.uuid5(_CDX_NAMESPACE, f'chaos-control:{version}:{commit_sha}:{epoch}')}"
+    timestamp = datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    components: list[dict[str, Any]] = []
+
+    # 1. Pinned Shizuku 13.1.5 JARs from android-app/shizuku-13.1.5.sha256
+    shizuku_manifest = src_root / "android-app" / "shizuku-13.1.5.sha256"
+    if shizuku_manifest.is_file() and not shizuku_manifest.is_symlink():
+        raw_shizuku, _ = _read_regular_nofollow(shizuku_manifest)
+        for line in raw_shizuku.decode("utf-8").splitlines():
+            m = _SHIZUKU_LINE_RE.fullmatch(line.strip())
+            if not m:
+                continue
+            digest, jar_name = m.group(1).lower(), m.group(2)
+            stem = jar_name.removesuffix(".jar")
+            components.append({
+                "bom-ref": f"pkg:maven/dev.rikka.shizuku/{stem}@13.1.5",
+                "type": "library",
+                "group": "dev.rikka.shizuku",
+                "name": stem,
+                "version": "13.1.5",
+                "purl": f"pkg:maven/dev.rikka.shizuku/{stem}@13.1.5",
+                "hashes": [{"alg": "SHA-256", "content": digest}],
+            })
+
+    # 2. Relay Python requirements (if present)
+    relay_dir = src_root / "relay-server"
+    req_file = relay_dir / "requirements.txt"
+    if not relay_dir.is_symlink() and req_file.is_file() and not req_file.is_symlink():
+        raw_req, _ = _read_regular_nofollow(req_file)
+        for raw_ln in raw_req.decode("utf-8").splitlines():
+            ln = raw_ln.split("#", 1)[0].strip()
+            if not ln or ln.startswith("-"):
+                continue
+            m_pin = re.match(r"^([A-Za-z0-9._-]+)\s*([=<>!~]+)\s*([^\s;]+)", ln)
+            if m_pin:
+                pkg_name, op, pkg_ver = m_pin.group(1).lower(), m_pin.group(2), m_pin.group(3)
+                comp_entry: dict[str, Any] = {
+                    "bom-ref": f"pkg:pypi/{pkg_name}@{pkg_ver}" if op == "==" else f"dep:pypi/{pkg_name}:{op}{pkg_ver}",
+                    "type": "library",
+                    "name": pkg_name,
+                    "version": pkg_ver if op == "==" else f"{op}{pkg_ver}",
+                }
+                if op == "==":
+                    comp_entry["purl"] = f"pkg:pypi/{pkg_name}@{pkg_ver}"
+                components.append(comp_entry)
+
+    # 3. Cloudflare Worker package manifest (if present)
+    worker_dir = src_root / "cloudflare-worker"
+    worker_pkg = worker_dir / "package.json"
+    if not worker_dir.is_symlink() and worker_pkg.is_file() and not worker_pkg.is_symlink():
+        raw_pkg, _ = _read_regular_nofollow(worker_pkg)
+        pkg_doc = json.loads(raw_pkg.decode("utf-8"))
+        for dep_group in ("dependencies", "devDependencies"):
+            deps = pkg_doc.get(dep_group)
+            if isinstance(deps, dict):
+                for dep_name, dep_ver in sorted(deps.items()):
+                    ver_clean = str(dep_ver).lstrip("^~")
+                    components.append({
+                        "bom-ref": f"pkg:npm/{dep_name}@{ver_clean}",
+                        "type": "library",
+                        "name": dep_name,
+                        "version": ver_clean,
+                        "purl": f"pkg:npm/{dep_name}@{ver_clean}",
+                    })
+
+    # 4. Generated deterministic release archives with exact SHA-256 digests
+    for arc_path in sorted(built_archives, key=lambda p: p.name):
+        if arc_path.name.lower().endswith((".apk", ".idsig")):
+            raise ValueError(f"Refusing raw APK/idsig in CycloneDX release SBOM: {arc_path.name}")
+        components.append({
+            "bom-ref": f"artifact:{arc_path.name}",
+            "type": "file",
+            "name": arc_path.name,
+            "version": version,
+            "hashes": [{"alg": "SHA-256", "content": _sha256_file(arc_path)}],
+        })
+
+    # Deduplicate and sort deterministically by bom-ref
+    deduped: dict[str, dict[str, Any]] = {}
+    for comp in components:
+        deduped[str(comp["bom-ref"])] = comp
+    sorted_components = [deduped[k] for k in sorted(deduped.keys())]
+
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "serialNumber": serial,
+        "version": 1,
+        "metadata": {
+            "timestamp": timestamp,
+            "tools": [
+                {
+                    "vendor": "Automatest",
+                    "name": "chaos-control-release-builder",
+                    "version": version,
+                }
+            ],
+            "component": {
+                "bom-ref": f"pkg:github/AutomatestHQ/chaos-control@v{version}",
+                "type": "application",
+                "group": "org.automatest",
+                "name": "chaos-control",
+                "version": version,
+                "purl": f"pkg:github/AutomatestHQ/chaos-control@v{version}",
+                "licenses": [{"license": {"id": "MIT"}}],
+                "properties": [
+                    {"name": "chaos:commit_sha", "value": commit_sha},
+                    {"name": "chaos:release_tag", "value": f"v{version}"},
+                    {"name": "chaos:android_sealing_policy", "value": "scripts/chaos_control.py init-and-seal"},
+                ],
+            },
+        },
+        "components": sorted_components,
+    }
+
+
 def _is_under_repo(path: Path, src_root: Path) -> bool:
     try:
         parent_res = path.parent.resolve()
@@ -609,8 +742,11 @@ def build_release_assets(
     version: str = APP_VERSION,
     epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
     require_unreleased: bool = False,
+    release_meta_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Build all 4 deterministic release tarballs and sorted SHA256SUMS.txt."""
+    """Build all 4 deterministic release tarballs, CycloneDX 1.5 SBOM, and sorted SHA256SUMS.txt."""
+    from core import version_resolver  # noqa: PLC0415
+
     src_root = Path(repo_root).expanduser().resolve()
     out_root = _validate_output_dir(src_root, output_dir)
     if (
@@ -632,6 +768,9 @@ def build_release_assets(
 
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", version):
         raise ValueError(f"Invalid release version string: {version!r}")
+    if version_resolver.COMMIT_VERSION_RE.fullmatch(version):
+        version_resolver.parse_commit_version(version)
+        version_resolver.version_to_android_code(version)
 
     built_files: list[Path] = []
 
@@ -695,29 +834,60 @@ def build_release_assets(
         _write_deterministic_tar_gz(out_root / schemas_name, memory_entries=schema_members, epoch=epoch)
     )
 
-    # Commit-derived RELEASE_META.json (CalVer when git history is complete; SemVer fallback otherwise)
-    from core import version_resolver  # noqa: PLC0415
-
-    try:
-        release_meta = version_resolver.derive_from_git(src_root)
-    except (OSError, RuntimeError, ValueError):
-        release_meta = {
-            "schema_version": 1,
-            "version": version,
-            "release_tag": f"v{version}",
-            "android_version_code": APP_VERSION_CODE,
-            "fallback_version": APP_VERSION,
-            "fallback_version_code": APP_VERSION_CODE,
-            "derived_from": "fallback",
-        }
+    # Commit-derived RELEASE_META.json (preserve pre-verified --release-meta if provided, else derive from git)
+    if release_meta_path is not None:
+        raw_meta_bytes, _ = _read_regular_nofollow(Path(release_meta_path).expanduser())
+        release_meta = json.loads(raw_meta_bytes.decode("utf-8"))
+        if not isinstance(release_meta, dict):
+            raise ValueError(f"Invalid --release-meta JSON object: {release_meta_path}")
+        if str(release_meta.get("version") or "").strip() != version:
+            raise ValueError(
+                f"--release-meta version mismatch: {release_meta.get('version')!r} != {version!r}"
+            )
+    else:
+        try:
+            release_meta = version_resolver.derive_from_git(src_root)
+        except (OSError, RuntimeError, ValueError):
+            fallback_code = (
+                version_resolver.version_to_android_code(version)
+                if version_resolver.COMMIT_VERSION_RE.fullmatch(version)
+                else APP_VERSION_CODE
+            )
+            release_meta = {
+                "schema_version": 1,
+                "version": version,
+                "release_tag": f"v{version}",
+                "android_version_code": fallback_code,
+                "fallback_version": APP_VERSION,
+                "fallback_version_code": APP_VERSION_CODE,
+                "derived_from": "fallback",
+            }
     meta_path = out_root / "RELEASE_META.json"
     _write_output_file(
         meta_path,
         (json.dumps(release_meta, indent=2, sort_keys=True) + "\n").encode("utf-8"),
     )
 
-    # Sorted SHA256SUMS.txt covering tarballs and RELEASE_META.json
-    built_sorted = sorted([*built_files, meta_path], key=lambda p: p.name)
+    # Reproducible CycloneDX 1.5 SBOM covering pinned supply-chain components & release archives
+    sbom_doc = generate_cyclonedx_sbom(
+        src_root,
+        version=version,
+        epoch=epoch,
+        release_meta=release_meta,
+        built_archives=built_files,
+    )
+    sbom_path = out_root / f"chaos-control-v{version}.cdx.json"
+    _write_output_file(sbom_path, _canonical_json_bytes(sbom_doc))
+
+    # Fail closed if any raw/unsealed APK slipped into output_dir
+    for existing in out_root.iterdir():
+        if existing.name.lower().endswith((".apk", ".idsig")):
+            raise ValueError(
+                f"Refusing raw APK/idsig in public release output directory: {existing.name}"
+            )
+
+    # Sorted SHA256SUMS.txt covering tarballs, CycloneDX SBOM, and RELEASE_META.json
+    built_sorted = sorted([*built_files, sbom_path, meta_path], key=lambda p: p.name)
     checksum_lines = [f"{_sha256_file(p)}  {p.name}" for p in built_sorted]
     sums_path = out_root / "SHA256SUMS.txt"
     _write_output_file(sums_path, ("\n".join(checksum_lines) + "\n").encode("utf-8"))
@@ -729,6 +899,7 @@ def build_release_assets(
         "output_dir": str(out_root),
         "archives": [p.name for p in built_files],
         "release_meta": str(meta_path),
+        "sbom": str(sbom_path),
         "sha256sums": str(sums_path),
     }
 
@@ -756,6 +927,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail closed if tag v<version> already exists or RELEASE_HISTORY is not bumped",
     )
+    ap.add_argument(
+        "--release-meta",
+        default=None,
+        help="Optional pre-verified RELEASE_META.json path to preserve without overwriting",
+    )
     args = ap.parse_args(argv)
 
     epoch = _parse_epoch(args.source_date_epoch)
@@ -765,6 +941,7 @@ def main(argv: list[str] | None = None) -> int:
         version=args.version,
         epoch=epoch,
         require_unreleased=bool(args.require_unreleased),
+        release_meta_path=Path(args.release_meta) if args.release_meta else None,
     )
     print(
         f"[PASS] Built {len(result['archives'])} deterministic release tarballs for "

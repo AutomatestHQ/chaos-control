@@ -6,6 +6,9 @@ DEST="${CHAOS_CONTROL_HOME:-$HOME/.local/share/chaos-control}"
 BIN_DIR="${CHAOS_CONTROL_BIN_DIR:-$HOME/.local/bin}"
 SOURCE_DIR="$SCRIPT_DIR"
 VERIFY_ONLY=0
+SELF_CHECK_RELAY_URL=""
+SELF_CHECK_NICKNAME=""
+REQUIRE_CALVER_BUMP=0
 
 usage() {
   cat <<'EOF'
@@ -14,12 +17,15 @@ Usage: upgrade-desktop.sh [OPTIONS]
 Verify SHA256SUMS.txt and idempotently install/upgrade ChaosControl desktop payload.
 
 Options:
-  --dest DIR         Destination install dir (default: $CHAOS_CONTROL_HOME or ~/.local/share/chaos-control)
-  --bin-dir DIR      Symlink bin dir (default: $CHAOS_CONTROL_BIN_DIR or ~/.local/bin)
-  --source-dir DIR   Bundle source directory containing SHA256SUMS.txt (default: script directory)
-  --verify-only      Verify SHA256SUMS.txt and required core files without copying
-                     (stale $DEST/android-app warnings run only during install/upgrade)
-  -h, --help         Show this help message
+  --dest DIR                    Destination install dir (default: $CHAOS_CONTROL_HOME or ~/.local/share/chaos-control)
+  --bin-dir DIR                 Symlink bin dir (default: $CHAOS_CONTROL_BIN_DIR or ~/.local/bin)
+  --source-dir DIR              Bundle source directory containing SHA256SUMS.txt (default: script directory)
+  --verify-only                 Verify SHA256SUMS.txt and required core files without copying
+                                (stale $DEST/android-app warnings run only during install/upgrade)
+  --self-check-relay-url URL    Run atomic pre/post-upgrade CalVer & relay heartbeat self-check with auto-rollback
+  --expected-nickname NICK      Optional desktop nickname for relay heartbeat verification
+  --require-calver-bump         Fail closed before swap unless candidate CalVer strictly exceeds installed version
+  -h, --help                    Show this help message
 EOF
 }
 
@@ -42,6 +48,20 @@ while [[ $# -gt 0 ]]; do
       ;;
     --verify-only)
       VERIFY_ONLY=1
+      shift
+      ;;
+    --self-check-relay-url)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --self-check-relay-url requires a URL argument" >&2; exit 2; }
+      SELF_CHECK_RELAY_URL="$2"
+      shift 2
+      ;;
+    --expected-nickname)
+      [[ $# -ge 2 ]] || { echo "[ERROR] --expected-nickname requires a nickname argument" >&2; exit 2; }
+      SELF_CHECK_NICKNAME="$2"
+      shift 2
+      ;;
+    --require-calver-bump)
+      REQUIRE_CALVER_BUMP=1
       shift
       ;;
     -h|--help)
@@ -294,10 +314,33 @@ if [[ "$VERIFY_ONLY" -eq 1 ]]; then
   exit 0
 fi
 
+if [[ -L "$DEST" ]]; then
+  echo "[ERROR] Refusing symlink --dest directory: $DEST" >&2
+  exit 1
+fi
 mkdir -p "$DEST" "$BIN_DIR"
 DEST="$(cd "$DEST" && pwd -P)"
 BIN_DIR="$(cd "$BIN_DIR" && pwd -P)"
 
+# Optional atomic pre/post-upgrade CalVer & relay heartbeat self-check with auto-rollback (#385).
+if [[ -n "$SELF_CHECK_RELAY_URL" || "$REQUIRE_CALVER_BUMP" -eq 1 ]]; then
+  SUPERVISOR_PY="$SOURCE_DIR/desktop-agent/update_supervisor.py"
+  if [[ ! -f "$SUPERVISOR_PY" ]]; then
+    echo "[ERROR] Missing desktop-agent/update_supervisor.py for self-check upgrade" >&2
+    exit 1
+  fi
+  SUP_ARGS=(--self-check-upgrade --active-dir "$DEST" --staged-dir "$SOURCE_DIR")
+  if [[ -n "$SELF_CHECK_RELAY_URL" ]]; then
+    SUP_ARGS+=(--relay-url "$SELF_CHECK_RELAY_URL")
+  fi
+  if [[ -n "$SELF_CHECK_NICKNAME" ]]; then
+    SUP_ARGS+=(--expected-nickname "$SELF_CHECK_NICKNAME")
+  fi
+  if [[ "$REQUIRE_CALVER_BUMP" -eq 0 ]]; then
+    SUP_ARGS+=(--allow-same-version)
+  fi
+  PYTHONDONTWRITEBYTECODE=1 python3 -B "$SUPERVISOR_PY" "${SUP_ARGS[@]}"
+else
 # Idempotently copy ONLY verified payload files + SHA256SUMS.txt without --delete,
 # excluding __pycache__, *.pyc, .secrets, secrets.
 # Preserves ~/.chaos-control/secrets, ~/.config/chaos-control/.secrets/, chaos-terminal.service, and tmux unconditionally.
@@ -517,6 +560,7 @@ if manifest_path.is_file():
 
 print(f"[OK] Synced {copied} verified payload file(s) into {dest_dir}")
 PY
+fi
 
 chmod +x "$DEST/chaos-control" "$DEST/upgrade-desktop.sh"
 ln -sfn "$DEST/chaos-control" "$BIN_DIR/chaos-control"

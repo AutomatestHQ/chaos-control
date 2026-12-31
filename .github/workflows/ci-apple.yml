@@ -1,0 +1,214 @@
+name: Apple Advisory CI (macOS / iOS)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "15 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  hud-proof-macos:
+    name: macOS 14+ ScreenCaptureKit HUD-Exclusion Proof (#163)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Compile and run real ScreenCaptureKit HUD-exclusion proof (no mock!)
+        run: |
+          sw_vers
+          swiftc -O -parse-as-library desktop-agent/macos_sck_capture.swift -o desktop-agent/macos_sck_capture
+          python3 - <<'PY'
+          import json, subprocess, sys, time
+          sys.path.insert(0, "desktop-agent")
+          import capture_driver
+          p_list = subprocess.run(["desktop-agent/macos_sck_capture", "--list-hud"], capture_output=True, text=True)
+          print("list_hud rc=", p_list.returncode, "stdout=", p_list.stdout.strip(), "stderr=", p_list.stderr.strip())
+          if p_list.returncode != 0:
+              raise SystemExit(p_list.returncode)
+          win_code = (
+              "import tkinter as tk;"
+              "r=tk.Tk(); r.title('ChaosControl HUD'); r.geometry('160x160+120+120');"
+              "r.configure(bg='#ff00ff'); r.lift(); r.attributes('-topmost', True); r.mainloop()"
+          )
+          proc = subprocess.Popen([sys.executable, "-c", win_code])
+          try:
+              hud_ids = []
+              for _ in range(25):
+                  p = subprocess.run(["desktop-agent/macos_sck_capture", "--list-hud"], capture_output=True, text=True)
+                  if p.returncode == 0:
+                      wins = json.loads(p.stdout).get("windows") or []
+                      hud_ids = [str(w["id"]) for w in wins if w.get("id")]
+                      if hud_ids:
+                          break
+                  time.sleep(0.2)
+              print("discovered_hud_ids:", hud_ids)
+              frame = capture_driver.capture_screencapturekit(hud_window_ids=hud_ids, matched_hud_ids=hud_ids)
+              hits = sum(1 for i in range(0, len(frame) - 3, 4) if frame[i:i+3] == b"\xff\x00\xff")
+              print(json.dumps({"ok": True, "bytes": len(frame), "excluded_ids": hud_ids, "magenta_hits": hits}))
+              assert len(frame) > 0
+              if hud_ids:
+                  assert hits == 0, f"HUD pixels leaked: {hits}"
+              try:
+                  capture_driver.capture_screencapturekit(hud_window_ids=["999999999"], matched_hud_ids=["999999999"])
+                  raise AssertionError("unmatched ID should have failed closed")
+              except RuntimeError as exc:
+                  assert "HUD_EXCLUSION_INCOMPLETE" in str(exc), exc
+                  print("unmatched_id_fail_closed:", str(exc))
+          finally:
+              proc.terminate()
+              proc.wait(timeout=5)
+          PY
+
+  ios-simulator-contract:
+    name: iOS macOS-15 Simulator SwiftUI Contract Proof (#293)
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Typecheck iOS Companion & SwiftPM Caliber v2.1 / Extension Contracts against iOS Simulator SDK
+        run: |
+          set -euo pipefail
+          SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
+          MOD_DIR="$RUNNER_TEMP/ios-sim-core-mod"
+          mkdir -p "$MOD_DIR"
+          xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6 \
+            -sdk "$SDK_PATH" \
+            -target arm64-apple-ios17.0-simulator \
+            ios-companion-app/ChaosControlIOS/UI/Caliber/CaliberControlKit.swift \
+            ios-companion-app/ChaosControlIOS/Transport/ChaosTransportPersistenceContract.swift \
+            ios-companion-app/ChaosControlIOS/Bridge/ChaosCompanionBridgeContract.swift
+          xcrun --sdk iphonesimulator swiftc -swift-version 6 -parse-as-library \
+            -emit-module -emit-module-path "$MOD_DIR/ChaosControlCore.swiftmodule" \
+            -module-name ChaosControlCore \
+            -sdk "$SDK_PATH" \
+            -target arm64-apple-ios17.0-simulator \
+            ios-app/Sources/ChaosControlCore/CaliberDesignTokens.swift \
+            ios-app/Sources/ChaosControlCore/ChaosControlContracts.swift \
+            ios-app/Sources/ChaosControlCore/ChaosAppleExtensionContracts.swift
+          xcrun --sdk iphonesimulator swiftc -typecheck -swift-version 6 -parse-as-library \
+            -I "$MOD_DIR" \
+            -sdk "$SDK_PATH" \
+            -target arm64-apple-ios17.0-simulator \
+            ios-app/Sources/ChaosControlApp/ChaosControlApp.swift
+          echo "[PASS] iOS Simulator SDK Swift 6 SwiftUI & extension contract typecheck passed."
+
+      - name: Run unsigned SwiftPM/XCTest contract suite (CaliberControlKit, ChaosBroadcastUploadExt, ChaosLiveActivityExt)
+        run: |
+          set -euo pipefail
+          (
+            cd ios-app
+            swift test --filter ChaosControlCoreTests
+          )
+          echo "[PASS] Unsigned SwiftPM/XCTest contracts verified for CaliberControlKit, ChaosBroadcastUploadExt, and ChaosLiveActivityExt."
+
+  ios-xtool-ipa:
+    name: iOS macOS-15 Zero-Secret xtool .ipa Build & Verify (#372)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository (full history for CalVer)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install SHA-256-pinned xtool v1.27.0 (zero Apple secrets)
+        run: |
+          set -euo pipefail
+          XTOOL_VER="1.27.0"
+          XTOOL_SHA256="cdb817bb7cb68dc625c077373ade66ba9e8b19bf42c511d82494a67de12091b3"
+          XTOOL_DIR="$RUNNER_TEMP/xtool-bin"
+          mkdir -p "$XTOOL_DIR"
+          curl -fsSL -o "$XTOOL_DIR/xtool.app.zip" \
+            "https://github.com/xtool-org/xtool/releases/download/${XTOOL_VER}/xtool.app.zip"
+          echo "${XTOOL_SHA256}  $XTOOL_DIR/xtool.app.zip" | shasum -a 256 -c -
+          ditto -xk "$XTOOL_DIR/xtool.app.zip" "$XTOOL_DIR"
+          XTOOL_BIN="$XTOOL_DIR/xtool.app/Contents/Resources/bin/xtool"
+          chmod +x "$XTOOL_BIN"
+          echo "$XTOOL_DIR/xtool.app/Contents/Resources/bin" >> "$GITHUB_PATH"
+          "$XTOOL_BIN" --help | head -n 5
+          "$XTOOL_BIN" devices --help | head -n 15
+
+      - name: Stamp CalVer into Info.xtool.plist, run swift test & build release .ipa
+        id: build_ipa
+        run: |
+          set -euo pipefail
+          META_JSON="$(python3 scripts/release/cc_version.py --stamp-ios-plist ios-app/Support/Info.xtool.plist)"
+          echo "$META_JSON"
+          CALVER="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["version"])' "$META_JSON")"
+          CF_VER="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["cf_bundle_version"])' "$META_JSON")"
+          echo "calver=${CALVER}" >> "$GITHUB_OUTPUT"
+          echo "cf_ver=${CF_VER}" >> "$GITHUB_OUTPUT"
+          (
+            cd ios-app
+            swift test
+            xtool dev build -c release --ipa
+          )
+          IPA_SRC="ios-app/xtool/ChaosControlApp.ipa"
+          test -f "$IPA_SRC"
+          OUT_DIR="$RUNNER_TEMP/ios-ipa-out"
+          mkdir -p "$OUT_DIR"
+          IPA_OUT="$OUT_DIR/chaos-control-v${CALVER}-ios-unsigned.ipa"
+          cp "$IPA_SRC" "$IPA_OUT"
+          echo "ipa_path=${IPA_OUT}" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=chaos-control-v${CALVER}-ios-unsigned.ipa" >> "$GITHUB_OUTPUT"
+          unzip -l "$IPA_OUT"
+          python3 - "$IPA_OUT" "$CALVER" "$CF_VER" <<'PY'
+          import plistlib, re, sys, zipfile
+
+          ipa_path, expected_ver, expected_cf_ver = sys.argv[1], sys.argv[2], sys.argv[3]
+          with zipfile.ZipFile(ipa_path, "r") as zf:
+              names = set(zf.namelist())
+              assert "Payload/ChaosControlApp.app/Info.plist" in names, f"Missing Info.plist in {sorted(names)[:20]}"
+              assert "Payload/ChaosControlApp.app/ChaosControlApp" in names, f"Missing Mach-O binary in {sorted(names)[:20]}"
+              binary_magic = zf.read("Payload/ChaosControlApp.app/ChaosControlApp")[:4]
+              assert binary_magic in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"), f"Unexpected Mach-O magic: {binary_magic!r}"
+              info = plistlib.loads(zf.read("Payload/ChaosControlApp.app/Info.plist"))
+              assert info.get("DTPlatformName") == "iphoneos", info.get("DTPlatformName")
+              assert info.get("CFBundleIdentifier") == "org.automatest.chaoscontrol", info.get("CFBundleIdentifier")
+              assert info.get("CFBundleShortVersionString") == expected_ver, info.get("CFBundleShortVersionString")
+              assert str(info.get("CFBundleVersion")) == expected_cf_ver, info.get("CFBundleVersion")
+              assert info.get("CFBundleExecutable") == "ChaosControlApp", info.get("CFBundleExecutable")
+              assert info.get("CADisableMinimumFrameDurationOnPhone") is True
+              raw_str = str(info)
+              assert not re.search(r"\$\([^)]+\)", raw_str), f"Unexpanded macro in Info.plist: {raw_str}"
+              print("[PASS] Verified authentic arm64-apple-ios .ipa:", info.get("CFBundleIdentifier"), expected_ver, expected_cf_ver)
+          PY
+
+      - name: Upload verified unsigned CalVer .ipa artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chaos-control-ios-unsigned-ipa
+          path: ${{ steps.build_ipa.outputs.ipa_path }}
+          retention-days: 14

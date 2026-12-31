@@ -1327,10 +1327,13 @@ document.title = JSON.stringify({
 
     def test_05_issue_293_ci_concurrency_and_module_registration(self) -> None:
         ci_yml = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        ci_apple_yml = (REPO_ROOT / ".github/workflows/ci-apple.yml").read_text(encoding="utf-8")
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", ci_yml)
-        self.assertIn("ios-simulator-contract:", ci_yml)
-        self.assertIn("runs-on: macos-15", ci_yml)
-        self.assertIn("CaliberControlKit.swift", ci_yml)
+        self.assertNotIn("runs-on: macos-", ci_yml)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", ci_apple_yml)
+        self.assertIn("ios-simulator-contract:", ci_apple_yml)
+        self.assertIn("runs-on: macos-15", ci_apple_yml)
+        self.assertIn("CaliberControlKit.swift", ci_apple_yml)
 
         runtime_files = _SINGLE_LAW.RUNTIME_PYTHON_FILES
         bundle_files = _BUNDLE_MOD.REQUIRED_CORE_FILES
