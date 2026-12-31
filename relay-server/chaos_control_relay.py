@@ -11691,8 +11691,18 @@ async def _handle_devices_disconnect(
             state.mobile_sessions[peer_nick]["disconnected_by_user"] = False
             if peer_nick == state.primary_mobile_nickname() and state.devices["mobile"].get("device_id") in ("", req_dev_id):
                 state.devices["mobile"]["disconnected_by_user"] = False
+        elif peer_slot == "desktop" and state.devices["desktop"].get("device_id") in ("", req_dev_id):
+            state.devices["desktop"]["disconnected_by_user"] = False
         await state.save_devices_state_async()
         now_ms = state.now_ms()
+        if peer_slot == "mobile":
+            resp_disconnect_epoch = int(
+                state._mobile_disconnect_epoch.get(peer_nick, state._disconnect_epoch.get("mobile", 0))
+                if peer_nick
+                else state._disconnect_epoch.get("mobile", 0)
+            )
+        else:
+            resp_disconnect_epoch = int(state._disconnect_epoch.get(peer_slot, 0))
         await _send_http_json(writer, 200, "OK", {
             "ok": True,
             "device_id": req_dev_id,
@@ -11700,6 +11710,7 @@ async def _handle_devices_disconnect(
             "nickname": peer_nick,
             "action": action,
             "disconnected_by_user": bool(peer["disconnected_by_user"]),
+            "disconnect_epoch": resp_disconnect_epoch,
             "relay_version": RELAY_VERSION,
             "server_time_ms": now_ms,
             "devices": state.snapshot_devices(now_ms=now_ms),
