@@ -78,6 +78,7 @@ _READONLY_CMDS: frozenset[str] = frozenset({
     "ui.wait_idle",
     "ui.wait_ms",
     "ui.wait_tree_settle",
+    "vr.copilot.status",
     "window_list",
 })
 

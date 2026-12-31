@@ -435,6 +435,69 @@ final class OwnerPolicy {
     }
 
     /**
+     * Parses a stream {@code display_id} value (integer {@code 0}, {@code 1}, ... or canonical
+     * string {@code "display-0"}, {@code "display-1"}, {@code "0"}) into a non-negative integer
+     * display ID, or {@code -1} when absent or invalid (#396).
+     */
+    static int parseStreamDisplayId(Object raw) {
+        if (raw == null) {
+            return -1;
+        }
+        if (raw instanceof Number) {
+            if (raw instanceof Float || raw instanceof Double) {
+                double d = ((Number) raw).doubleValue();
+                if (!Double.isFinite(d) || d < 0.0 || d > 65535.0 || d != Math.rint(d)) {
+                    return -1;
+                }
+                return Math.toIntExact(Math.round(d));
+            }
+            long v = ((Number) raw).longValue();
+            if (v < 0L || v > 65535L) {
+                return -1;
+            }
+            return Math.toIntExact(v);
+        }
+        if (raw instanceof String) {
+            String s = ((String) raw).trim().toLowerCase(Locale.ROOT);
+            if (s.startsWith("display-")) {
+                s = s.substring("display-".length()).trim();
+            }
+            if (s.isEmpty() || s.length() > 5) {
+                return -1;
+            }
+            for (int i = 0; i < s.length(); i++) {
+                char ch = s.charAt(i);
+                if (ch < '0' || ch > '9') {
+                    return -1;
+                }
+            }
+            int v = Integer.parseInt(s);
+            return (v >= 0 && v <= 65535) ? v : -1;
+        }
+        return -1;
+    }
+
+    /**
+     * Resolves an incoming stream {@code display_id} for an Android host (#396):
+     * default viewer string {@code "display-0"} under {@code screen="background"} maps to
+     * {@code -1} so {@code ChaosBgUserService} captures/injects on the isolated background
+     * VirtualDisplay instead of hitting Display-0 {@code MAIN_DISPLAY_LOCKED} / screenshot restrictions.
+     * Explicit {@code screen="main"} or {@code execution_surface="foreground"} preserves {@code 0}.
+     */
+    static int parseStreamDisplayIdForAndroidHost(Object raw, String screen, String executionSurface) {
+        int parsed = parseStreamDisplayId(raw);
+        if (parsed != 0) {
+            return parsed;
+        }
+        String normScreen = screen == null ? "background" : screen.trim().toLowerCase(Locale.ROOT);
+        String normSurface = executionSurface == null ? "" : executionSurface.trim().toLowerCase(Locale.ROOT);
+        if ("main".equals(normScreen) || "foreground".equals(normSurface)) {
+            return 0;
+        }
+        return -1;
+    }
+
+    /**
      * Exact-match targeting check for incoming stream host control commands (#311).
      * Never uses substring `.contains(...)` matching against SPKI prefixes.
      */
@@ -456,7 +519,10 @@ final class OwnerPolicy {
             return true;
         }
         String nick = localNick == null ? "" : localNick.trim().toLowerCase(Locale.ROOT);
-        if (!nick.isEmpty() && (target.equalsIgnoreCase(nick) || target.equalsIgnoreCase("slot:mobile:" + nick))) {
+        if (!nick.isEmpty()
+                && (target.equalsIgnoreCase(nick)
+                        || target.equalsIgnoreCase("slot:mobile:" + nick)
+                        || target.equalsIgnoreCase("mobile:" + nick))) {
             return true;
         }
         String spki = localSpkiSha256 == null ? "" : localSpkiSha256.trim().toLowerCase(Locale.ROOT);

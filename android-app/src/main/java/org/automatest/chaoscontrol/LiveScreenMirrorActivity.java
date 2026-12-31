@@ -154,6 +154,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private final Runnable certProvisionTimeoutRunnable = () -> {
         if (!isFinishing() && !isDestroyed() && certProvisioningInFlight) {
             certProvisioningInFlight = false;
+            logStreamAudit(
+                    AuditLogBuffer.Category.RPC,
+                    AuditLogBuffer.Level.ERROR,
+                    "Stream cert provisioning timed out for " + targetNickname + " [SocketTimeoutException].");
             settleRetryError("SocketTimeoutException");
             showCanvasOverlay(
                     "Stream certificate timed out",
@@ -167,6 +171,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     };
     private final Runnable streamStartTimeoutRunnable = () -> {
         if (!isFinishing() && !isDestroyed() && retryAction.isInFlight()) {
+            logStreamAudit(
+                    AuditLogBuffer.Category.RPC,
+                    AuditLogBuffer.Level.ERROR,
+                    "Stream start timed out for " + targetNickname + " [StreamStartTimeout].");
             settleRetryError("SocketTimeoutException");
             if (lastRenderedBitmap == null) {
                 showCanvasOverlay(
@@ -189,10 +197,13 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (getIntent() != null) {
-            targetDeviceId = nonEmpty(getIntent().getStringExtra(EXTRA_TARGET_DEVICE_ID), "desktop");
-            targetNickname = nonEmpty(getIntent().getStringExtra(EXTRA_TARGET_NICKNAME), targetDeviceId);
+            String rawTargetDeviceId = nonEmpty(getIntent().getStringExtra(EXTRA_TARGET_DEVICE_ID), "desktop");
+            targetNickname = nonEmpty(getIntent().getStringExtra(EXTRA_TARGET_NICKNAME), rawTargetDeviceId);
+            targetDeviceId = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(rawTargetDeviceId, targetNickname);
             targetPlatform = nonEmpty(getIntent().getStringExtra(EXTRA_TARGET_PLATFORM), "desktop");
             transportLabel = nonEmpty(getIntent().getStringExtra(EXTRA_TRANSPORT), "WSS");
+        } else {
+            targetDeviceId = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(targetDeviceId, targetNickname);
         }
         scaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
@@ -637,6 +648,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                             sendRichInput(body);
                         } catch (Exception e) {
                             Log.w(LOG_TAG, "Failed composing text input: " + e.getClass().getSimpleName());
+                            logStreamAudit(
+                                    AuditLogBuffer.Category.ERRORS,
+                                    AuditLogBuffer.Level.ERROR,
+                                    "Stream input text error (" + targetNickname + "): "
+                                            + AuditLogBuffer.formatRedactedThrowable(e));
                         }
                     }
                 })
@@ -1122,8 +1138,13 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private void ensureCertAndStartStream() {
         uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
+        final String canonicalTargetHost = canonicalTargetHost();
         if (!ChaosRelayService.isRelayConnected()) {
             certProvisioningInFlight = false;
+            logStreamAudit(
+                    AuditLogBuffer.Category.NETWORK,
+                    AuditLogBuffer.Level.WARN,
+                    "Stream start blocked [RelayOffline] for " + targetNickname + ".");
             settleRetryError("RelayOffline");
             showCanvasOverlay(
                     "Relay offline",
@@ -1134,7 +1155,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
             return;
         }
-        if (!ChaosRelayService.hasValidPeerStreamCert(this, targetDeviceId)) {
+        if (!ChaosRelayService.hasValidPeerStreamCert(this, canonicalTargetHost)) {
             certProvisioningInFlight = true;
             showCanvasOverlay(
                     "Provisioning stream certificate...",
@@ -1143,9 +1164,13 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             if (statusBannerView != null) {
                 statusBannerView.setText("Provisioning stream certificate...");
             }
-            boolean sent = ChaosRelayService.requestPeerStreamCertIfNeeded(this, targetDeviceId);
+            boolean sent = ChaosRelayService.requestPeerStreamCertIfNeeded(this, canonicalTargetHost);
             if (!sent) {
                 certProvisioningInFlight = false;
+                logStreamAudit(
+                        AuditLogBuffer.Category.RPC,
+                        AuditLogBuffer.Level.ERROR,
+                        "Stream certificate unavailable [StreamCertUnavailable] for " + targetNickname + ".");
                 settleRetryError("StreamCertUnavailable");
                 showCanvasOverlay(
                         "Stream certificate unavailable",
@@ -1172,6 +1197,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private void sendStreamStart() {
         streamingActive = true;
         pendingStreamStart = false;
+        final String canonicalTargetHost = canonicalTargetHost();
         try {
             String viewerId = ChaosRelayService.activeRelayDeviceIdOrNick(this);
             JSONObject body = new JSONObject()
@@ -1182,10 +1208,14 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     .put("viewer_visible", true)
                     .put("display_id", "display-" + activeDisplayIndex);
             JSONObject msg = ChaosRelayService.buildAuthenticatedStreamPayload(
-                    this, "stream.start", targetDeviceId, generationEpoch, body);
+                    this, "stream.start", canonicalTargetHost, generationEpoch, body);
             boolean sent = ChaosRelayService.sendStreamMessageAsync(msg);
             if (!sent) {
                 streamingActive = false;
+                logStreamAudit(
+                        AuditLogBuffer.Category.NETWORK,
+                        AuditLogBuffer.Level.WARN,
+                        "stream.start failed [RelayOffline] for " + targetNickname + ".");
                 uiHandler.post(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         settleRetryError("RelayOffline");
@@ -1198,13 +1228,24 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         }
                     }
                 });
-            } else if (retryAction.isInFlight()) {
-                uiHandler.removeCallbacks(streamStartTimeoutRunnable);
-                uiHandler.postDelayed(streamStartTimeoutRunnable, STREAM_START_TIMEOUT_MS);
+            } else {
+                logStreamAudit(
+                        AuditLogBuffer.Category.RPC,
+                        AuditLogBuffer.Level.INFO,
+                        "stream.start initiated -> " + targetNickname
+                                + " (target=" + canonicalTargetHost + ", display-" + activeDisplayIndex + ").");
+                if (retryAction.isInFlight()) {
+                    uiHandler.removeCallbacks(streamStartTimeoutRunnable);
+                    uiHandler.postDelayed(streamStartTimeoutRunnable, STREAM_START_TIMEOUT_MS);
+                }
             }
         } catch (Throwable t) {
             streamingActive = false;
             Log.w(LOG_TAG, "Failed sending authenticated stream.start: " + t.getClass().getSimpleName());
+            logStreamAudit(
+                    AuditLogBuffer.Category.ERRORS,
+                    AuditLogBuffer.Level.ERROR,
+                    "stream.start error (" + targetNickname + "): " + AuditLogBuffer.formatRedactedThrowable(t));
             uiHandler.post(() -> {
                 if (!isFinishing() && !isDestroyed()) {
                     settleRetryError(t.getClass().getSimpleName());
@@ -1222,6 +1263,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private void sendStreamStop(boolean releaseTakeover) {
         streamingActive = false;
+        final String canonicalTargetHost = canonicalTargetHost();
         try {
             String viewerId = ChaosRelayService.activeRelayDeviceIdOrNick(this);
             JSONObject body = new JSONObject()
@@ -1230,10 +1272,14 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     .put("takeover", releaseTakeover)
                     .put("display_id", "display-" + activeDisplayIndex);
             JSONObject msg = ChaosRelayService.buildAuthenticatedStreamPayload(
-                    this, "stream.stop", targetDeviceId, generationEpoch, body);
+                    this, "stream.stop", canonicalTargetHost, generationEpoch, body);
             ChaosRelayService.sendStreamMessageAsync(msg);
         } catch (Throwable t) {
             Log.w(LOG_TAG, "Failed sending authenticated stream.stop: " + t.getClass().getSimpleName());
+            logStreamAudit(
+                    AuditLogBuffer.Category.ERRORS,
+                    AuditLogBuffer.Level.ERROR,
+                    "stream.stop error (" + targetNickname + "): " + AuditLogBuffer.formatRedactedThrowable(t));
         }
     }
 
@@ -1250,6 +1296,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             sendRichInput(body);
         } catch (Throwable t) {
             Log.w(LOG_TAG, "Failed sending normalized input: " + t.getClass().getSimpleName());
+            logStreamAudit(
+                    AuditLogBuffer.Category.ERRORS,
+                    AuditLogBuffer.Level.ERROR,
+                    "stream.input error (" + targetNickname + "): " + AuditLogBuffer.formatRedactedThrowable(t));
         }
     }
 
@@ -1269,6 +1319,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             sendRichInput(body);
         } catch (Throwable t) {
             Log.w(LOG_TAG, "Failed sending drag input: " + t.getClass().getSimpleName());
+            logStreamAudit(
+                    AuditLogBuffer.Category.ERRORS,
+                    AuditLogBuffer.Level.ERROR,
+                    "stream.input drag error (" + targetNickname + "): " + AuditLogBuffer.formatRedactedThrowable(t));
         }
     }
 
@@ -1287,6 +1341,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             sendRichInput(body);
         } catch (Throwable t) {
             Log.w(LOG_TAG, "Failed sending scroll input: " + t.getClass().getSimpleName());
+            logStreamAudit(
+                    AuditLogBuffer.Category.ERRORS,
+                    AuditLogBuffer.Level.ERROR,
+                    "stream.input scroll error (" + targetNickname + "): " + AuditLogBuffer.formatRedactedThrowable(t));
         }
     }
 
@@ -1305,16 +1363,25 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             sendRichInput(body);
         } catch (Throwable t) {
             Log.w(LOG_TAG, "Failed sending key input: " + t.getClass().getSimpleName());
+            logStreamAudit(
+                    AuditLogBuffer.Category.ERRORS,
+                    AuditLogBuffer.Level.ERROR,
+                    "stream.input key error (" + targetNickname + "): " + AuditLogBuffer.formatRedactedThrowable(t));
         }
     }
 
     private void sendRichInput(JSONObject body) {
+        final String canonicalTargetHost = canonicalTargetHost();
         try {
             JSONObject msg = ChaosRelayService.buildAuthenticatedStreamPayload(
-                    this, "stream.input", targetDeviceId, generationEpoch, body);
+                    this, "stream.input", canonicalTargetHost, generationEpoch, body);
             ChaosRelayService.sendStreamMessageAsync(msg);
         } catch (Throwable t) {
             Log.w(LOG_TAG, "Failed sending authenticated stream.input: " + t.getClass().getSimpleName());
+            logStreamAudit(
+                    AuditLogBuffer.Category.ERRORS,
+                    AuditLogBuffer.Level.ERROR,
+                    "stream.input error (" + targetNickname + "): " + AuditLogBuffer.formatRedactedThrowable(t));
             uiHandler.post(() -> {
                 if (!isFinishing() && !isDestroyed() && statusBannerView != null) {
                     statusBannerView.setText("Stream input error: " + t.getClass().getSimpleName());
@@ -1352,6 +1419,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                             ? certErrCode
                             : (!certErr.isEmpty() ? certErr : "STREAM_CERT_REJECTED");
                     String safeReason = CaliberAsyncAction.redactErrorCode(reason);
+                    logStreamAudit(
+                            AuditLogBuffer.Category.SECURITY,
+                            AuditLogBuffer.Level.ERROR,
+                            "Stream certificate rejected for " + targetNickname + " " + safeReason + ".");
                     settleRetryError(reason);
                     showCanvasOverlay(
                             "Stream certificate rejected",
@@ -1497,6 +1568,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
             if ("USER_TAKEOVER_EPOCH_REVOKED".equals(errCode)) {
                 e2eeErrorActive = false;
+                logStreamAudit(
+                        AuditLogBuffer.Category.SECURITY,
+                        AuditLogBuffer.Level.WARN,
+                        "Stream control revoked [USER_TAKEOVER_EPOCH_REVOKED] on " + targetNickname
+                                + " (epoch " + generationEpoch + ").");
                 settleRetryError(errCode);
                 statusBannerView.setText("Control revoked by local user takeover (epoch " + generationEpoch + ").");
                 showCanvasOverlay(
@@ -1505,6 +1581,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         true);
             } else if ("SECURE_SURFACE_PROTECTED".equals(state)) {
                 e2eeErrorActive = false;
+                logStreamAudit(
+                        AuditLogBuffer.Category.SECURITY,
+                        AuditLogBuffer.Level.WARN,
+                        "Stream surface protected [SECURE_SURFACE_PROTECTED] on " + targetNickname + ".");
                 resetRetryActionQuietly();
                 hideMirrorToastBanner();
                 if (frameView != null) {
@@ -1531,15 +1611,20 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                             true);
                 }
                 currentFps = 0;
-            } else if (!errCode.isEmpty()) {
-                if ("STREAM_CERT_EPOCH_REVOKED".equals(errCode)
-                        || "STREAM_CERT_EXPIRED".equals(errCode)
-                        || "STREAM_CERT_REVOKED".equals(errCode)
-                        || "STREAM_CERT_HOST_MISMATCH".equals(errCode)) {
+            } else if (!errCode.isEmpty() || (isVerifiedControlMsg && src.has("ok") && !src.optBoolean("ok", true))) {
+                String effErrCode = !errCode.isEmpty() ? errCode : src.optString("error", "STREAM_STATUS_FAILED");
+                if ("STREAM_CERT_EPOCH_REVOKED".equals(effErrCode)
+                        || "STREAM_CERT_EXPIRED".equals(effErrCode)
+                        || "STREAM_CERT_REVOKED".equals(effErrCode)
+                        || "STREAM_CERT_HOST_MISMATCH".equals(effErrCode)) {
                     ChaosRelayService.clearStoredPeerStreamCert(this);
                 }
-                String safeErr = CaliberAsyncAction.redactErrorCode(errCode);
-                settleRetryError(errCode);
+                String safeErr = CaliberAsyncAction.redactErrorCode(effErrCode);
+                logStreamAudit(
+                        AuditLogBuffer.Category.ERRORS,
+                        AuditLogBuffer.Level.ERROR,
+                        "Remote stream.status error (" + targetNickname + ") " + safeErr + ".");
+                settleRetryError(effErrCode);
                 statusBannerView.setText("Stream error " + safeErr);
                 if (lastRenderedBitmap == null) {
                     showCanvasOverlay(
@@ -1682,9 +1767,25 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 .start();
     }
 
+    private String canonicalTargetHost() {
+        return ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(targetDeviceId, targetNickname);
+    }
+
+    private void logStreamAudit(AuditLogBuffer.Category category, AuditLogBuffer.Level level, String message) {
+        try {
+            String safe = MultiTransportFailover.redactSensitive(message);
+            ShizukuBridgeManager.get(this).appendLog(category, level, safe);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void showE2eeError(String message) {
         e2eeErrorActive = true;
         Log.w(LOG_TAG, message);
+        logStreamAudit(
+                AuditLogBuffer.Category.SECURITY,
+                AuditLogBuffer.Level.ERROR,
+                "Stream E2EE error (" + targetNickname + "): " + MultiTransportFailover.redactSensitive(message));
         uiHandler.post(() -> {
             if (!isFinishing() && !isDestroyed()) {
                 settleRetryError("E2EEDecryptError");

@@ -181,6 +181,8 @@ RUNTIME_PYTHON_FILES = (
     "core/trace_workshop_sandbox_and_alias_guard.py",
     "core/eval_sandbox_and_trajectory_guard.py",
     "core/agent_done_receipt_and_lease_tamper_guard.py",
+    "core/vr_dad_copilot_bridge.py",
+    "desktop-agent/vr_copilot_relay_bridge.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

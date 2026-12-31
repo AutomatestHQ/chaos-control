@@ -126,7 +126,7 @@ jobs:
         run: |
           python3 scripts/release/bump_version.py --check
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
-            python3 -c 'import os; from core.version import APP_VERSION; from core import version_resolver; ref = os.environ["GITHUB_REF_NAME"]; raw = ref[1:]; is_calver = bool(version_resolver.COMMIT_VERSION_RE.fullmatch(raw) and version_resolver.is_valid_version(raw)); assert is_calver or ref == f"v{APP_VERSION}", f"Tag {ref} != v{APP_VERSION}"'
+            python3 -c 'import os; from pathlib import Path; from core.version import APP_VERSION; from core import version_resolver; ref = os.environ["GITHUB_REF_NAME"]; raw = ref[1:]; derived = version_resolver.derive_from_git(Path("."))["version"]; is_calver = bool(version_resolver.COMMIT_VERSION_RE.fullmatch(raw) and version_resolver.is_valid_version(raw) and raw == derived); assert is_calver or ref == f"v{APP_VERSION}", f"Tag {ref} != v{derived} (or fallback v{APP_VERSION})"'
           fi
           python3 scripts/ci/check_zero_pii.py
           python3 scripts/ci/check_provider_device_neutrality.py
@@ -158,10 +158,11 @@ jobs:
           python3 scripts/ci/check_relay_parity.py --relay relay-server/chaos_control_relay.py
           node cloudflare-worker/verify_worker_smoke.mjs
 
-      - name: Smoke-test deterministic v4.0.0 release assets (temp dir)
+      - name: Smoke-test deterministic release assets, CycloneDX SBOM & SHA256SUMS (temp dir)
         run: |
           python3 scripts/release/build_v4_release_assets.py --output-dir "$RUNNER_TEMP/v4-check"
           (cd "$RUNNER_TEMP/v4-check" && sha256sum -c SHA256SUMS.txt)
+          python3 -c 'import glob, json, os; sboms = glob.glob(os.path.join(os.environ["RUNNER_TEMP"], "v4-check", "*.cdx.json")); assert len(sboms) == 1; d = json.load(open(sboms[0], encoding="utf-8")); assert d["bomFormat"] == "CycloneDX" and d["specVersion"] == "1.5"'
 
       - name: Benchmark Xvfb 1920x1080 capture p50 (< 6 ms)
         run: |
@@ -435,4 +436,4 @@ jobs:
     steps:
       - name: Confirm Linux and Windows gates passed independently of hosted macos-15 queue
         run: |
-          echo "[PASS] Linux unittest/verify/wayland + Windows win32 HUD gates passed (macOS jobs isolated)."
+          echo "[PASS] Linux unittest/verify/wayland + Windows win32 HUD gates passed (Apple jobs isolated in ci-apple.yml)."

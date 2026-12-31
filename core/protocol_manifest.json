@@ -13,16 +13,16 @@
     "window_list"
   ],
   "totals": {
-    "tool_specs": 106,
-    "shared_v3_commands": 45,
+    "tool_specs": 109,
+    "shared_v3_commands": 48,
     "desktop_only_v3_commands": 54,
     "campaign_tools": 7,
-    "desktop_allowed_v3_commands": 99,
-    "mobile_phase0_readonly_ops": 26,
+    "desktop_allowed_v3_commands": 102,
+    "mobile_phase0_readonly_ops": 27,
     "desktop_readonly_extra_ops": 23,
-    "phase0_readonly_ops": 49,
-    "mutating_ops": 54,
-    "risk_readonly_cmds": 42,
+    "phase0_readonly_ops": 50,
+    "mutating_ops": 56,
+    "risk_readonly_cmds": 43,
     "legacy_denied_mutating_ops": 4
   },
   "sets": {
@@ -71,6 +71,9 @@
       "ui.wait_idle",
       "ui.wait_ms",
       "ui.wait_tree_settle",
+      "vr.copilot.pause",
+      "vr.copilot.rest_sanctuary",
+      "vr.copilot.status",
       "wait_ms"
     ],
     "DESKTOP_ONLY_V3_COMMANDS": [
@@ -227,6 +230,9 @@
       "ui.wait_tree_settle",
       "vault.enter_pin",
       "vault.fill",
+      "vr.copilot.pause",
+      "vr.copilot.rest_sanctuary",
+      "vr.copilot.status",
       "wait_ms",
       "workspace.shadow_restore"
     ],
@@ -256,6 +262,7 @@
       "ui.wait_idle",
       "ui.wait_ms",
       "ui.wait_tree_settle",
+      "vr.copilot.status",
       "wait_ms"
     ],
     "DESKTOP_READONLY_EXTRA_OPS": [
@@ -332,6 +339,7 @@
       "ui.wait_idle",
       "ui.wait_ms",
       "ui.wait_tree_settle",
+      "vr.copilot.status",
       "wait_ms"
     ],
     "MUTATING_OPS": [
@@ -388,6 +396,8 @@
       "ui.type",
       "vault.enter_pin",
       "vault.fill",
+      "vr.copilot.pause",
+      "vr.copilot.rest_sanctuary",
       "workspace.shadow_restore"
     ],
     "RISK_READONLY_CMDS": [
@@ -432,6 +442,7 @@
       "ui.wait_idle",
       "ui.wait_ms",
       "ui.wait_tree_settle",
+      "vr.copilot.status",
       "window_list"
     ],
     "LEGACY_DENIED_MUTATING_OPS": [
@@ -1845,6 +1856,45 @@
       "delegates_to_shaft_mcp": false,
       "risk_readonly": false,
       "risk_tier": "high"
+    },
+    {
+      "name": "vr.copilot.pause",
+      "slot_scope": "shared",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": false,
+      "conditional_readonly_gateway": false,
+      "mutating": true,
+      "idempotent_default": true,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": false,
+      "risk_tier": "low"
+    },
+    {
+      "name": "vr.copilot.rest_sanctuary",
+      "slot_scope": "shared",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": false,
+      "conditional_readonly_gateway": false,
+      "mutating": true,
+      "idempotent_default": true,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": false,
+      "risk_tier": "low"
+    },
+    {
+      "name": "vr.copilot.status",
+      "slot_scope": "shared",
+      "in_v3_allowlist": true,
+      "in_tool_registry": true,
+      "phase0_readonly": true,
+      "conditional_readonly_gateway": false,
+      "mutating": false,
+      "idempotent_default": true,
+      "delegates_to_shaft_mcp": false,
+      "risk_readonly": true,
+      "risk_tier": "none"
     },
     {
       "name": "wait_ms",

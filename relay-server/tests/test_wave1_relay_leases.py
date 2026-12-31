@@ -181,7 +181,10 @@ class Wave1RelayLeaseTests(unittest.IsolatedAsyncioTestCase):
         all_shaft = (*ro_shaft, "shaft.call_tool")
 
         self.assertEqual(len(relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS), 23)
-        self.assertEqual(len(relay._FALLBACK_MUTATING_OPS), 54)
+        self.assertEqual(len(relay._FALLBACK_MUTATING_OPS), 56)
+        self.assertIn("vr.copilot.status", relay._FALLBACK_MOBILE_READONLY_OPS)
+        self.assertIn("vr.copilot.pause", relay._FALLBACK_MUTATING_OPS)
+        self.assertIn("vr.copilot.rest_sanctuary", relay._FALLBACK_MUTATING_OPS)
         self.assertTrue({"browser.tabs", "browser.screenshot", "browser.wait_for"}.issubset(relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS))
         self.assertTrue(set(ro_shaft).issubset(relay._FALLBACK_DESKTOP_EXTRA_READONLY_OPS))
         self.assertIn("shaft.call_tool", relay._FALLBACK_MUTATING_OPS)
