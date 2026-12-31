@@ -124,38 +124,53 @@ public final class ChaosEnvelopeVerifier {
         if (cert == null || requiredOp == null || requiredOp.isEmpty()) {
             return false;
         }
-        String schema = cert.optString("schema", "");
-        Set<String> schemaPermitted = allowedOpsForPeerCertSchema(schema);
-        if (schemaPermitted == null || !schemaPermitted.contains(requiredOp)) {
-            return false;
-        }
-        JSONArray ops = cert.optJSONArray("allowed_ops");
-        if (ops == null || ops.length() == 0) {
-            return false;
-        }
-        boolean found = false;
-        for (int i = 0; i < ops.length(); i++) {
-            String op = ops.optString(i, "");
-            if (!schemaPermitted.contains(op)) {
+        try {
+            Map<String, Object> certMap = parseJsonObjectMap(cert);
+            Object schemaRaw = certMap.get("schema");
+            String schema = (schemaRaw instanceof String) ? (String) schemaRaw : "";
+            Set<String> schemaPermitted = allowedOpsForPeerCertSchema(schema);
+            if (schemaPermitted == null || !schemaPermitted.contains(requiredOp)) {
                 return false;
             }
-            if (requiredOp.equals(op)) {
-                found = true;
+            List<String> allowedOps = safeStringList(certMap, "allowed_ops");
+            if (allowedOps == null || allowedOps.isEmpty()) {
+                return false;
             }
+            boolean found = false;
+            for (int i = 0; i < allowedOps.size(); i++) {
+                String op = allowedOps.get(i);
+                if (!schemaPermitted.contains(op)) {
+                    return false;
+                }
+                if (requiredOp.equals(op)) {
+                    found = true;
+                }
+            }
+            return found;
+        } catch (Throwable ignored) {
+            return false;
         }
-        return found;
     }
 
     static boolean certGrantsAllFileTransferOps(JSONObject cert) {
-        if (cert == null || !PEER_STREAM_CERT_SCHEMA_V2.equals(cert.optString("schema", ""))) {
+        if (cert == null) {
             return false;
         }
-        for (String required : FILE_CAPABILITY_ALLOWED_OPS) {
-            if (!certGrantsOp(cert, required)) {
+        try {
+            Map<String, Object> certMap = parseJsonObjectMap(cert);
+            Object schemaRaw = certMap.get("schema");
+            if (!PEER_STREAM_CERT_SCHEMA_V2.equals(schemaRaw)) {
                 return false;
             }
+            for (String required : FILE_CAPABILITY_ALLOWED_OPS) {
+                if (!certGrantsOp(cert, required)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (Throwable ignored) {
+            return false;
         }
-        return true;
     }
     private static final Object STREAM_POP_REPLAY_LOCK = new Object();
     private static final LinkedHashMap<String, Long> STREAM_POP_NONCE_CACHE =
