@@ -896,6 +896,10 @@ def verify_drive_file_single_owner(
                     raise DriveSingleOwnerError(
                         "DRIVE_FIREWALL_REJECTED: invalid CHAOS_OWNER_PBKDF2_SALT_B64"
                     ) from exc
+                if len(raw_salt) < 16:
+                    raise DriveSingleOwnerError(
+                        "DRIVE_FIREWALL_REJECTED: CHAOS_OWNER_PBKDF2_SALT_B64 must decode to >= 16 bytes"
+                    )
                 candidate_hash = hashlib.pbkdf2_hmac(
                     "sha256",
                     owner_email.encode("utf-8"),
@@ -6735,7 +6739,14 @@ def _drive_credentials() -> tuple[str, str, str] | None:
     cid = os.environ.get("GDRIVE_CLIENT_ID", "").strip()
     csec = os.environ.get("GDRIVE_CLIENT_SECRET", "").strip()
     rtok = os.environ.get("GDRIVE_REFRESH_TOKEN", "").strip()
-    if cid and csec and rtok:
+    if (
+        cid
+        and csec
+        and rtok
+        and not cid.startswith("REPLACE_WITH_")
+        and not csec.startswith("REPLACE_WITH_")
+        and not rtok.startswith("REPLACE_WITH_")
+    ):
         return cid, csec, rtok
     return None
 

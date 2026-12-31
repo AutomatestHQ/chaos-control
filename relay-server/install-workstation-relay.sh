@@ -18,18 +18,28 @@ if [ -f "$SCRIPT_DIR/../chaos-control-pairing-vault.json" ] && [ ! -f "$CONF/pai
 fi
 
 GDRIVE_ENV="$CONF/gdrive-queue.env"
+if [ -L "$GDRIVE_ENV" ]; then
+  echo "Refusing symlink $GDRIVE_ENV" >&2
+  exit 1
+fi
 if [ ! -f "$GDRIVE_ENV" ]; then
-  cat << 'EOF' > "$GDRIVE_ENV"
+  (umask 077 && cat << 'EOF' > "$GDRIVE_ENV"
 GDRIVE_CLIENT_ID=REPLACE_WITH_CLIENT_ID
 GDRIVE_CLIENT_SECRET=REPLACE_WITH_CLIENT_SECRET
 GDRIVE_REFRESH_TOKEN=REPLACE_WITH_REFRESH_TOKEN
 GDRIVE_QUEUE_FOLDER_ID=REPLACE_WITH_QUEUE_FOLDER_ID
 GDRIVE_RESULTS_FOLDER_ID=REPLACE_WITH_RESULTS_FOLDER_ID
 EOF
+  )
 fi
 chmod 600 "$GDRIVE_ENV"
 
-cat << 'EOF' > "$UNIT_DIR/chaos-control-relay.service"
+RELAY_UNIT="$UNIT_DIR/chaos-control-relay.service"
+if [ -L "$RELAY_UNIT" ]; then
+  echo "Refusing symlink $RELAY_UNIT" >&2
+  exit 1
+fi
+cat << 'EOF' > "$RELAY_UNIT"
 # X-ChaosControl-Managed: v4
 [Unit]
 Description=ChaosControl Phone Relay Daemon (by Automatest)

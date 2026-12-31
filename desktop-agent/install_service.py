@@ -318,7 +318,12 @@ def _python_has_compiled_cryptography(python_exe: str) -> bool:
 def _python_has_gi(python_exe: str) -> bool:
     try:
         proc = subprocess.run(
-            [python_exe, "-c", "import gi; print('ok')"],
+            [
+                python_exe,
+                "-I",
+                "-c",
+                "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi; print('ok')",
+            ],
             capture_output=True,
             text=True,
             timeout=10,
@@ -352,14 +357,7 @@ def provision_daemon_venv(
     use_system_site = False
     if chosen_py is None:
         sys_py = "/usr/bin/python3"
-        if (
-            Path(sys_py).is_file()
-            and _python_has_compiled_cryptography(sys_py)
-            and (not sys.platform.startswith("linux") or _python_has_gi(sys_py))
-        ):
-            chosen_py = sys_py
-            use_system_site = True
-        elif Path(sys_py).is_file() and _python_has_compiled_cryptography(sys_py):
+        if Path(sys_py).is_file() and _python_has_compiled_cryptography(sys_py):
             chosen_py = sys_py
             use_system_site = True
         else:

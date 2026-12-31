@@ -188,16 +188,45 @@ class CloudQueueCompatTests(unittest.TestCase):
             self.assertTrue(relay_mod._is_drive_owner_hash_salt_missing())
         with mock.patch.dict(os.environ, {"CHAOS_EXPECTED_OWNER_HASH": "a" * 64, "CHAOS_OWNER_PBKDF2_SALT_B64": valid_salt}):
             self.assertFalse(relay_mod._is_drive_owner_hash_salt_missing())
+        # Placeholders written by install-workstation-relay.sh must not mark drive worker configured.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GDRIVE_CLIENT_ID": "REPLACE_WITH_CLIENT_ID",
+                "GDRIVE_CLIENT_SECRET": "REPLACE_WITH_CLIENT_SECRET",
+                "GDRIVE_REFRESH_TOKEN": "REPLACE_WITH_REFRESH_TOKEN",
+            },
+        ):
+            self.assertIsNone(relay_mod._drive_credentials())
+        # Firewall rejects <16-byte PBKDF2 salt fail-closed.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CHAOS_EXPECTED_OWNER_HASH": "a" * 64,
+                "CHAOS_OWNER_PBKDF2_SALT_B64": short_salt,
+            },
+        ):
+            with self.assertRaises(relay_mod.DriveSingleOwnerError):
+                relay_mod.verify_drive_file_single_owner(
+                    {"ownedByMe": True, "owners": [{"emailAddress": "owner@example.com"}]},
+                    expected_owner_hash="a" * 64,
+                )
 
     def test_linux_atspi_adapter_honors_env_python_and_rejects_untrusted_override(self) -> None:
         smb = _load_mod("cc_424_smb", "desktop-agent/shaft_mcp_bridge.py")
         with tempfile.TemporaryDirectory(prefix="cc_atspi_") as td:
+            os.chmod(td, 0o700)
             py_bin = Path(td) / "python3"
             py_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             os.chmod(py_bin, stat.S_IRWXU)
             bad_bin = Path(td) / "sh"
             bad_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             os.chmod(bad_bin, stat.S_IRWXU)
+            sym_to_sh = Path(td) / "python3.12"
+            os.symlink(bad_bin, sym_to_sh)
+            world_writable_py = Path(td) / "python3.11"
+            world_writable_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(world_writable_py, 0o777)
 
             adapter = smb.LinuxAtSpiAdapter(runner=lambda *a, **k: {"returncode": 0, "stdout": "{}"})
             with mock.patch.dict(os.environ, {"CHAOS_CONTROL_ATSPI_PYTHON": str(py_bin)}):
@@ -206,11 +235,42 @@ class CloudQueueCompatTests(unittest.TestCase):
                 self.assertEqual(argv[0], str(py_bin))
                 self.assertEqual(argv[1], "-I")
 
-            for bad_val in (str(bad_bin), "relative/python3", str(py_bin) + "\n--bad", ""):
+            for bad_val in (
+                str(bad_bin),
+                str(sym_to_sh),
+                str(world_writable_py),
+                "relative/python3",
+                str(py_bin) + "\n--bad",
+                "",
+            ):
                 with mock.patch.dict(os.environ, {"CHAOS_CONTROL_ATSPI_PYTHON": bad_val}):
                     argv = adapter._build_op_argv("window_list")
                     self.assertIsNotNone(argv)
                     self.assertEqual(argv[0], "python3")
+
+    def test_infra03_named_tunnel_scoping_and_pid_identity_guard(self) -> None:
+        tun = _load_mod("cc_424_tunnel_named", "scripts/chaos_control_tunnel.py")
+        with tempfile.TemporaryDirectory(prefix="cc_tun_named_") as td:
+            tf_a = Path(td) / "token_a.txt"
+            tf_b = Path(td) / "token_b.txt"
+            tf_a.write_text("a", encoding="utf-8")
+            tf_b.write_text("b", encoding="utf-8")
+            cmd_a = ["cloudflared", "tunnel", "--no-autoupdate", "run", "--token-file", str(tf_a)]
+            cmd_b = ["cloudflared", "tunnel", "--no-autoupdate", "run", "--token-file", str(tf_b)]
+            self.assertTrue(tun._is_valid_cloudflared_cmdline(cmd_a, mode="named", local_port=10000, token_file=tf_a))
+            self.assertFalse(tun._is_valid_cloudflared_cmdline(cmd_b, mode="named", local_port=10000, token_file=tf_a))
+
+            # Verify identity guard aborts kill on PID reuse mismatch before SIGTERM.
+            kills: list[tuple[int, int]] = []
+            reaped = tun._reap_cloudflared_pid(
+                99999,
+                pid_alive_fn=lambda _p: True,
+                terminate_pid_fn=lambda p, s: kills.append((p, s)),
+                verify_identity_fn=lambda _p: False,
+                timeout_s=0.1,
+            )
+            self.assertFalse(reaped)
+            self.assertEqual(kills, [])
 
     def test_infra03_tunnel_reaps_unadopted_and_duplicate_orphans_and_terminates_on_no_preserve(self) -> None:
         tun = _load_mod("cc_424_tunnel", "scripts/chaos_control_tunnel.py")

@@ -33,14 +33,14 @@ REQUIRED_CLOUD_SEALER_VAULT_FILES = (
 RELAY_MANAGED_MARKER = "# X-ChaosControl-Managed: v4"
 
 
-def parse_env_file(path: str | Path) -> dict[str, str]:
+def parse_env_text(text: str) -> dict[str, str]:
     out: dict[str, str] = {}
-    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+    for raw in str(text or "").splitlines():
         s = raw.strip()
         if not s or s.startswith("#"):
             continue
         if s.startswith("export "):
-            s = s[7:].strip()
+            continue
         if "=" not in s:
             continue
         k, v = s.split("=", 1)
@@ -50,6 +50,10 @@ def parse_env_file(path: str | Path) -> dict[str, str]:
         if k.strip():
             out[k.strip()] = val
     return out
+
+
+def parse_env_file(path: str | Path) -> dict[str, str]:
+    return parse_env_text(Path(path).read_text(encoding="utf-8"))
 
 
 def validate_drive_queue_env(env_map: dict[str, str]) -> dict[str, Any]:
@@ -136,7 +140,11 @@ def sync_cloud_queue_vault_registry_in_place(
     if not isinstance(vault_bundle, dict) or not isinstance(vault_bundle.get("files"), dict):
         raise ValueError("CLOUD_VAULT_SECRET_STRIP_FORBIDDEN: invalid vault bundle")
     files = dict(vault_bundle["files"])
-    missing = [k for k in REQUIRED_CLOUD_SEALER_VAULT_FILES if k != "registry.json" and not files.get(k)]
+    missing = [
+        k
+        for k in REQUIRED_CLOUD_SEALER_VAULT_FILES
+        if k != "registry.json" and not (isinstance(files.get(k), str) and files[k].strip())
+    ]
     if missing:
         raise ValueError(f"CLOUD_VAULT_SECRET_STRIP_FORBIDDEN: missing {','.join(missing)}")
     reg = json.loads(registry_payload) if isinstance(registry_payload, str) else registry_payload
@@ -149,10 +157,19 @@ def sync_cloud_queue_vault_registry_in_place(
         tdir = Path(tempfile.mkdtemp(prefix="cc_vrt_"))
         try:
             os.chmod(tdir, 0o700)
+            wflags = os.O_CREAT | os.O_WRONLY | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             for fn, txt in files.items():
                 if isinstance(fn, str) and "/" not in fn and "\\" not in fn and fn not in (".", ".."):
-                    (tdir / fn).write_text(str(txt), encoding="utf-8")
-                    os.chmod(tdir / fn, 0o600)
+                    fd = os.open(tdir / fn, wflags, 0o600)
+                    try:
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.write(str(txt))
+                    except Exception:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        raise
             vault, cache = cc.generate_owner_vault(tdir), cc.BoundedReplayCache()
             for seq, slot in enumerate(("desktop", "mobile"), 1):
                 ent = (reg.get("slots") or {}).get(slot)
@@ -185,6 +202,8 @@ def sync_cloud_queue_vault_registry_in_place(
                     expected_device_spki_sha256=spki,
                 )
                 verified.append(f"{slot}:{nick}")
+            if not verified:
+                raise ValueError("CLOUD_VAULT_NO_ACTIVE_SLOTS_VERIFIED")
         finally:
             shutil.rmtree(tdir, ignore_errors=True)
     updated["roundtrip_verified_devices"] = verified
@@ -211,7 +230,7 @@ def verify_sealed_transport_cloud_queue_parity(
         errors.append("DRIVE_WORKER_NOT_CONFIGURED")
     if bool((relay_health or {}).get("drive_owner_hash_salt_missing")):
         errors.append("DRIVE_OWNER_HASH_SALT_MISSING")
-    if not any(ln.strip() == RELAY_MANAGED_MARKER for ln in (relay_unit_text or "").splitlines()):
+    if not any(ln == RELAY_MANAGED_MARKER for ln in (relay_unit_text or "").splitlines()):
         errors.append("RELAY_UNIT_UNMANAGED")
     return {"ok": not errors, "errors": errors}
 

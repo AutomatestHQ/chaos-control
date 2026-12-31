@@ -2354,13 +2354,28 @@ class LinuxAtSpiAdapter(BaseDesktopUiAdapter):
         raw = str(os.environ.get("CHAOS_CONTROL_ATSPI_PYTHON") or "").strip()
         if raw and "\x00" not in raw and "\n" not in raw and "\r" not in raw:
             cand = Path(raw).expanduser()
-            if (
-                cand.is_absolute()
-                and cand.name.lower().startswith("python")
-                and cand.is_file()
-                and os.access(str(cand), os.X_OK)
-            ):
-                return str(cand)
+            if cand.is_absolute():
+                try:
+                    real = cand.resolve(strict=True)
+                    st = os.stat(real)
+                    parent_st = os.stat(cand.parent)
+                except OSError:
+                    return "python3"
+                if (
+                    re.fullmatch(r"python3(?:\.\d+)?", real.name.lower())
+                    and stat.S_ISREG(st.st_mode)
+                    and os.access(str(real), os.X_OK)
+                    and (
+                        os.name != "posix"
+                        or (
+                            st.st_uid in (0, os.getuid())
+                            and (st.st_mode & 0o022) == 0
+                            and parent_st.st_uid in (0, os.getuid())
+                            and (parent_st.st_mode & 0o022) == 0
+                        )
+                    )
+                ):
+                    return str(cand)
         return "python3"
 
     def _probe_live_runtime_ready(self) -> bool:

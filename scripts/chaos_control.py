@@ -5766,9 +5766,9 @@ def build_parser() -> argparse.ArgumentParser:
 def cmd_sync_cloud_queue_vault(args: argparse.Namespace) -> int:
     from core.cloud_queue_compat import sync_cloud_queue_vault_registry_in_place
 
-    vault_p = Path(args.vault_json).expanduser().resolve()
-    reg_p = Path(args.registry_json).expanduser().resolve()
-    out_p = Path(args.out).expanduser().resolve() if args.out else vault_p
+    vault_p = Path(args.vault_json).expanduser()
+    reg_p = Path(args.registry_json).expanduser()
+    out_p = Path(args.out).expanduser() if args.out else vault_p
     updated = sync_cloud_queue_vault_registry_in_place(
         _read_strict_json_safe(vault_p, limit=1_048_576, label="vault_json"),
         _read_strict_json_safe(reg_p, limit=524_288, label="registry_json"),
@@ -5782,22 +5782,23 @@ def cmd_verify_cloud_queue_compat(args: argparse.Namespace) -> int:
     from core.cloud_queue_compat import (
         RELAY_MANAGED_MARKER,
         REQUIRED_CLOUD_SEALER_VAULT_FILES,
-        parse_env_file,
+        parse_env_text,
         validate_drive_queue_env,
     )
 
     errors: list[str] = []
     if args.unit_file:
-        txt = _read_text_safe(Path(args.unit_file).expanduser().resolve(), label="unit_file")
-        if not any(line.strip() == RELAY_MANAGED_MARKER for line in txt.splitlines()):
+        txt = _read_text_safe(Path(args.unit_file).expanduser(), label="unit_file")
+        if not any(line == RELAY_MANAGED_MARKER for line in txt.splitlines()):
             errors.append("RELAY_UNIT_UNMANAGED")
     if args.env_file:
-        env_res = validate_drive_queue_env(parse_env_file(Path(args.env_file).expanduser().resolve()))
+        env_txt = _read_text_safe(Path(args.env_file).expanduser(), label="env_file")
+        env_res = validate_drive_queue_env(parse_env_text(env_txt))
         errors.extend(env_res["errors"])
     if args.vault_json:
-        vdoc = _read_strict_json_safe(Path(args.vault_json).expanduser().resolve(), limit=1_048_576, label="vault_json")
+        vdoc = _read_strict_json_safe(Path(args.vault_json).expanduser(), limit=1_048_576, label="vault_json")
         files = vdoc.get("files") if isinstance(vdoc.get("files"), dict) else {}
-        if any(not files.get(k) for k in REQUIRED_CLOUD_SEALER_VAULT_FILES):
+        if any(not (isinstance(files.get(k), str) and files[k].strip()) for k in REQUIRED_CLOUD_SEALER_VAULT_FILES):
             errors.append("CLOUD_VAULT_SECRET_STRIP_FORBIDDEN")
     print(json.dumps({"ok": not errors, "errors": errors}))
     return 0 if not errors else 1
