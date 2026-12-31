@@ -8,8 +8,12 @@ suitable for upload through native host Drive tools in sandboxed cloud runtimes.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import os
 import re
 import secrets
+import stat
 import sys
 import time
 from pathlib import Path
@@ -245,3 +249,97 @@ def seal_drive_queue_task(
     if campaign_lease is None:
         env.pop("campaign_lease", None)
     return {"file_name": f"task-{tid}.json", "envelope": env}
+
+
+_SHA256SUM_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})[ *]+(.+)$")
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+def verify_sealed_bundle_checksums(
+    artifact_dir: str | Path,
+    checksums_path: str | Path | None = None,
+    *,
+    allow_apk: bool = True,
+) -> dict[str, Any]:
+    """Pure-offline SHA256SUMS.txt verifier for sealed Drive / release artifacts (zero network imports)."""
+    root = Path(artifact_dir).expanduser()
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"Refusing missing or symlink artifact directory: {root}")
+    root_resolved = root.resolve()
+    sums_p = Path(checksums_path).expanduser() if checksums_path is not None else (root_resolved / "SHA256SUMS.txt")
+    if sums_p.is_symlink() or not sums_p.is_file():
+        raise ValueError(f"Missing or symlink SHA256SUMS.txt: {sums_p}")
+
+    fd = os.open(sums_p, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1_048_576:
+            raise ValueError(f"Invalid or oversized SHA256SUMS.txt: {sums_p}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, 1_048_577 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 1_048_576:
+                raise ValueError(f"Oversized SHA256SUMS.txt: {sums_p}")
+            chunks.append(chunk)
+        raw_text = b"".join(chunks).decode("utf-8")
+    finally:
+        os.close(fd)
+
+    verified: dict[str, str] = {}
+    for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _SHA256SUM_LINE_RE.fullmatch(line)
+        if not m:
+            raise ValueError(f"Malformed SHA256SUMS.txt line {lineno}: {raw_line!r}")
+        expected_hex = m.group(1).lower()
+        rel = m.group(2)
+        if rel.startswith(("/", "\\")) or "\\" in rel:
+            raise ValueError(f"Unsafe path in SHA256SUMS.txt line {lineno}: {rel!r}")
+        parts = Path(rel).parts
+        if not parts or any(p in ("", ".", "..") for p in parts):
+            raise ValueError(f"Path traversal rejected in SHA256SUMS.txt line {lineno}: {rel!r}")
+        rel_norm = "/".join(parts)
+        if rel_norm in verified:
+            raise ValueError(f"Duplicate entry in SHA256SUMS.txt: {rel_norm}")
+        if not allow_apk and rel_norm.lower().endswith((".apk", ".idsig")):
+            raise ValueError(f"Refusing unblessed raw APK/idsig entry in public checksum manifest: {rel_norm}")
+
+        cur = root_resolved
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"Refusing symlink component in SHA256SUMS.txt: {rel_norm}")
+        target_resolved = cur.resolve(strict=True)
+        if target_resolved == root_resolved or root_resolved not in target_resolved.parents:
+            raise ValueError(f"Path escapes artifact directory: {rel_norm}")
+
+        afd = os.open(target_resolved, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC)
+        try:
+            ast = os.fstat(afd)
+            if not stat.S_ISREG(ast.st_mode):
+                raise ValueError(f"Refusing non-regular artifact: {rel_norm}")
+            h = hashlib.sha256()
+            while True:
+                chunk = os.read(afd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+            actual_hex = h.hexdigest().lower()
+        finally:
+            os.close(afd)
+
+        if not hmac.compare_digest(actual_hex.encode("ascii"), expected_hex.encode("ascii")):
+            raise ValueError(f"SHA-256 mismatch for {rel_norm}: expected {expected_hex}, got {actual_hex}")
+        verified[rel_norm] = actual_hex
+
+    if not verified:
+        raise ValueError(f"SHA256SUMS.txt contains zero checksum entries: {sums_p}")
+    return {"ok": True, "verified_count": len(verified), "digests": verified}

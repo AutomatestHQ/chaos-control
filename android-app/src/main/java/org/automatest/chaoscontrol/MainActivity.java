@@ -238,6 +238,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private Button batterySettingsBtn;
     private TextView a11yHintView;
     private TextView traceView;
+    private TextView aboutVersionView;
+    private TextView aboutBuildMetaView;
 
     private boolean activityResumed = false;
 
@@ -1101,6 +1103,41 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         trLp.topMargin = dp(4);
         traceView.setLayoutParams(trLp);
         cardPolicy.addView(traceView);
+
+        // Settings / About: commit-derived CalVer versionName (versionCode) under Caliber v2.1 (14/12.5/11sp)
+        TextView aboutHeading = makeText("About & Build Version", 14f, true, true);
+        aboutHeading.setPadding(0, dp(12), 0, dp(2));
+        cardPolicy.addView(aboutHeading);
+
+        String installedVerName = "unknown";
+        long installedVerCode = 0L;
+        try {
+            android.content.pm.PackageInfo pkgInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pkgInfo != null) {
+                if (pkgInfo.versionName != null) {
+                    installedVerName = pkgInfo.versionName;
+                }
+                installedVerCode = pkgInfo.getLongVersionCode();
+            }
+        } catch (Throwable ignored) {
+        }
+        aboutVersionView = makeText(
+                AboutVersionFormatter.formatVersionBadge(installedVerName, installedVerCode),
+                12.5f,
+                true,
+                true);
+        aboutVersionView.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
+        aboutVersionView.setTextIsSelectable(true);
+        cardPolicy.addView(aboutVersionView);
+
+        aboutBuildMetaView = makeText(
+                AboutVersionFormatter.formatSealingSummary(SealedConfig.SEALED_MODE, SealedConfig.DEVICE_NICKNAME),
+                11f,
+                false,
+                false);
+        aboutBuildMetaView.setPadding(0, dp(2), 0, 0);
+        cardPolicy.addView(aboutBuildMetaView);
+
         page.addView(cardPolicy);
 
         rootScroll.addView(page);
