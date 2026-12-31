@@ -3412,6 +3412,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             connectToggleBtn.setText(connSnap.card2PrimaryActionLabel());
         }
         connectToggleBtn.setEnabled(connSnap.isPrimaryActionEnabled());
+        reconcileCard3CtaHierarchy(p, !connSnap.remotePeers().isEmpty());
         if (activeConnectToken > 0L) {
             if (connSnap.state == ConnectionSnapshot.State.CONNECTED) {
                 CaliberAsyncAction.TransitionResult settled = connectAction.completeSuccess(
@@ -3924,7 +3925,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (pairDeviceBtn == null || p == null) {
             return;
         }
-        boolean shizukuPrimaryActive = grantShizukuBtn != null && grantShizukuBtn.getVisibility() == View.VISIBLE;
+        String shizukuLabel = grantShizukuBtn == null ? "" : String.valueOf(grantShizukuBtn.getText());
+        boolean shizukuPrimaryActive = grantShizukuBtn != null
+                && grantShizukuBtn.getVisibility() == View.VISIBLE
+                && ("Grant Shizuku".equals(shizukuLabel) || "Bind UID 2000".equals(shizukuLabel));
         boolean connectPrimaryActive = connectToggleBtn != null
                 && connectToggleBtn.getVisibility() == View.VISIBLE
                 && "Start Agent Relay".equals(String.valueOf(connectToggleBtn.getText()));

@@ -11,6 +11,7 @@ package org.automatest.chaoscontrol;
  */
 public final class OemFreezeGapDetector {
     public static final long EXPECTED_INTERVAL_MS = 20_000L;
+    public static final long MIN_HEALTHY_INTERVAL_MS = 10_000L;
     public static final long FREEZE_GAP_THRESHOLD_MS = 45_000L;
     public static final String ERROR_CODE = "OEM_FREEZE_DETECTED";
 
@@ -61,7 +62,7 @@ public final class OemFreezeGapDetector {
             lastFreezeAtMs = nowWallMs;
             return new GapResult(true, gap, ERROR_CODE);
         }
-        if (gap >= 0L) {
+        if (gap >= MIN_HEALTHY_INTERVAL_MS) {
             consecutiveHealthyTicks++;
         }
         return new GapResult(false, Math.max(0L, gap), "");

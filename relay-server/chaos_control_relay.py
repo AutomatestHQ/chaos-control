@@ -7935,6 +7935,8 @@ async def _handle_ws(
                                 needs_resave = True
                             authed = True
                             auth_committed = True
+                            last_mobile_rx_mono = time.monotonic()
+                            mobile_ping_sent = False
                             writer_lock = state._writer_locks.get(writer)
                             if writer_lock is None:
                                 writer_lock = asyncio.Lock()
@@ -9454,37 +9456,39 @@ async def _handle_ws_stream_message(
     if mtype == "stream.stop":
         viewer_id = src_id
         is_takeover = bool(msg.get("takeover", False))
-        if is_takeover:
-            if not (
-                host_id in allowed_src_ids
-                or src_id in (host_id, sess["active_writer_device_id"])
-                or sess["active_writer_device_id"] in allowed_src_ids
-            ):
-                return {"type": "stream.status", "ok": False, "error_code": "ERR_TAKEOVER_UNAUTHORIZED"}
-            sess["generation_epoch"] = int(sess["generation_epoch"]) + 1
-            sess["active_writer_device_id"] = None
-        was_viewer = False
-        for alias_id in list(sess["viewers"]):
-            if alias_id == viewer_id or alias_id in allowed_src_ids:
-                sess["viewers"].remove(alias_id)
-                was_viewer = True
-                state.fleet_connections.pop(f"conn:{alias_id}->{host_id}:mirror", None)
-        if sess["active_writer_device_id"] == viewer_id or sess["active_writer_device_id"] in allowed_src_ids:
-            sess["active_writer_device_id"] = None
-        if not sess["viewers"]:
-            sess["state"] = "IDLE_LINK_REST"
-            sess["target_fps"] = 0
-        sess["updated_at_ms"] = now_ms
-        state.fleet_connections.pop(f"conn:{viewer_id}->{host_id}:mirror", None)
-        await state.save_devices_state_async()
-        target_w = state.resolve_writer_for_device(host_id)
-        if (was_viewer or is_takeover) and target_w is not None and target_w is not sender_writer:
-            fwd_stop = {**msg, "src_device_id": viewer_id, "viewer_device_id": viewer_id, "dst_device_id": host_id}
-            fwd_stop.pop("src_nickname", None)
-            fwd_stop.pop("src_subslot_device_id", None)
-            fwd_stop.pop("subslot_device_id", None)
-            await _safe_send_ws_json(state, target_w, fwd_stop)
-        return {"type": "stream.status", "ok": True, **dict(sess)}
+        host_lock = state._stream_host_locks.setdefault(host_id, asyncio.Lock())
+        async with host_lock:
+            if is_takeover:
+                if not (
+                    host_id in allowed_src_ids
+                    or src_id in (host_id, sess["active_writer_device_id"])
+                    or sess["active_writer_device_id"] in allowed_src_ids
+                ):
+                    return {"type": "stream.status", "ok": False, "error_code": "ERR_TAKEOVER_UNAUTHORIZED"}
+                sess["generation_epoch"] = int(sess["generation_epoch"]) + 1
+                sess["active_writer_device_id"] = None
+            was_viewer = False
+            for alias_id in list(sess["viewers"]):
+                if alias_id == viewer_id or alias_id in allowed_src_ids:
+                    sess["viewers"].remove(alias_id)
+                    was_viewer = True
+                    state.fleet_connections.pop(f"conn:{alias_id}->{host_id}:mirror", None)
+            if sess["active_writer_device_id"] == viewer_id or sess["active_writer_device_id"] in allowed_src_ids:
+                sess["active_writer_device_id"] = None
+            if not sess["viewers"]:
+                sess["state"] = "IDLE_LINK_REST"
+                sess["target_fps"] = 0
+            sess["updated_at_ms"] = now_ms
+            state.fleet_connections.pop(f"conn:{viewer_id}->{host_id}:mirror", None)
+            await state.save_devices_state_async()
+            target_w = state.resolve_writer_for_device(host_id)
+            if (was_viewer or is_takeover) and target_w is not None and target_w is not sender_writer:
+                fwd_stop = {**msg, "src_device_id": viewer_id, "viewer_device_id": viewer_id, "dst_device_id": host_id}
+                fwd_stop.pop("src_nickname", None)
+                fwd_stop.pop("src_subslot_device_id", None)
+                fwd_stop.pop("subslot_device_id", None)
+                await _safe_send_ws_json(state, target_w, fwd_stop)
+            return {"type": "stream.status", "ok": True, **dict(sess)}
 
     if mtype == "stream.input":
         sender_id = src_id
@@ -9612,117 +9616,122 @@ async def _handle_ws_stream_message(
     # stream.status (supports takeover epoch bump notification, host epoch sync, and host->viewer status forwarding)
     is_host_sender = src_id == host_id or host_id in allowed_src_ids
     payload_obj = msg.get("payload") if isinstance(msg.get("payload"), dict) else None
-    if bool(msg.get("takeover", False)):
-        if not (
-            host_id in allowed_src_ids
-            or src_id in (host_id, sess["active_writer_device_id"])
-            or sess["active_writer_device_id"] in allowed_src_ids
-        ):
-            return {"type": "stream.status", "ok": False, "error_code": "ERR_TAKEOVER_UNAUTHORIZED"}
-        sess["generation_epoch"] = int(sess["generation_epoch"]) + 1
-        sess["active_writer_device_id"] = None
-        sess["updated_at_ms"] = now_ms
+    host_lock = state._stream_host_locks.setdefault(host_id, asyncio.Lock())
+    async with host_lock:
+        if bool(msg.get("takeover", False)):
+            if not (
+                host_id in allowed_src_ids
+                or src_id in (host_id, sess["active_writer_device_id"])
+                or sess["active_writer_device_id"] in allowed_src_ids
+            ):
+                return {"type": "stream.status", "ok": False, "error_code": "ERR_TAKEOVER_UNAUTHORIZED"}
+            sess["generation_epoch"] = int(sess["generation_epoch"]) + 1
+            sess["active_writer_device_id"] = None
+            sess["updated_at_ms"] = now_ms
 
-    if is_host_sender:
-        raw_host_epoch = msg.get("generation_epoch")
-        if raw_host_epoch is None and payload_obj is not None:
-            raw_host_epoch = payload_obj.get("generation_epoch")
-        if isinstance(raw_host_epoch, int) and not isinstance(raw_host_epoch, bool) and raw_host_epoch > 0:
-            sess["generation_epoch"] = max(int(sess["generation_epoch"]), int(raw_host_epoch))
+        if is_host_sender:
+            raw_host_epoch = msg.get("generation_epoch")
+            if raw_host_epoch is None and payload_obj is not None:
+                raw_host_epoch = payload_obj.get("generation_epoch")
+            if isinstance(raw_host_epoch, int) and not isinstance(raw_host_epoch, bool) and raw_host_epoch > 0:
+                sess["generation_epoch"] = max(int(sess["generation_epoch"]), int(raw_host_epoch))
 
-        host_ok: bool | None = None
-        if isinstance(msg.get("ok"), bool):
-            host_ok = msg["ok"]
-        elif payload_obj is not None and isinstance(payload_obj.get("ok"), bool):
-            host_ok = payload_obj["ok"]
+            host_ok: bool | None = None
+            if isinstance(msg.get("ok"), bool):
+                host_ok = msg["ok"]
+            elif payload_obj is not None and isinstance(payload_obj.get("ok"), bool):
+                host_ok = payload_obj["ok"]
 
-        pre_viewers = list(sess["viewers"])
-        pre_writer = sess["active_writer_device_id"]
-        targeted_non_viewer = bool(
-            dst_id and dst_id != host_id and dst_id not in pre_viewers and dst_id != pre_writer
-        )
-        status_cmd = str(
-            msg.get("cmd") or (payload_obj.get("cmd") if payload_obj is not None else "") or ""
-        ).strip().lower()
-        status_state = str(
-            msg.get("state") or (payload_obj.get("state") if payload_obj is not None else "") or ""
-        ).strip()
-        is_input_cmd_status = status_cmd == "stream.input"
-        is_stop_or_idle_status = status_cmd == "stream.stop" or status_state == "IDLE_LINK_REST"
+            pre_viewers = list(sess["viewers"])
+            pre_writer = sess["active_writer_device_id"]
+            targeted_non_viewer = bool(
+                dst_id and dst_id != host_id and dst_id not in pre_viewers and dst_id != pre_writer
+            )
+            status_cmd = str(
+                msg.get("cmd") or (payload_obj.get("cmd") if payload_obj is not None else "") or ""
+            ).strip().lower()
+            status_state = str(
+                msg.get("state") or (payload_obj.get("state") if payload_obj is not None else "") or ""
+            ).strip()
+            is_input_cmd_status = status_cmd == "stream.input"
+            is_stop_or_idle_status = status_cmd == "stream.stop" or status_state == "IDLE_LINK_REST"
 
-        if host_ok is False and not targeted_non_viewer and not is_input_cmd_status:
-            if dst_id and dst_id != host_id:
-                if dst_id in sess["viewers"]:
-                    sess["viewers"].remove(dst_id)
-                if sess["active_writer_device_id"] == dst_id:
-                    sess["active_writer_device_id"] = None
-                state.fleet_connections.pop(f"conn:{dst_id}->{host_id}:mirror", None)
-                if not sess["viewers"]:
+            if host_ok is False and not targeted_non_viewer and not is_input_cmd_status:
+                if dst_id and dst_id != host_id:
+                    if dst_id in sess["viewers"]:
+                        sess["viewers"].remove(dst_id)
+                    if sess["active_writer_device_id"] == dst_id:
+                        sess["active_writer_device_id"] = None
+                    state.fleet_connections.pop(f"conn:{dst_id}->{host_id}:mirror", None)
+                    if not sess["viewers"]:
+                        sess["state"] = "ERROR"
+                        sess["target_fps"] = 0
+                else:
                     sess["state"] = "ERROR"
                     sess["target_fps"] = 0
-            else:
-                sess["state"] = "ERROR"
-                sess["target_fps"] = 0
-                sess["active_writer_device_id"] = None
-                for vid in list(sess["viewers"]):
-                    state.fleet_connections.pop(f"conn:{vid}->{host_id}:mirror", None)
-                sess["viewers"].clear()
-            sess["updated_at_ms"] = now_ms
-            await state.save_devices_state_async()
-        elif host_ok is True and not targeted_non_viewer and not is_input_cmd_status and not bool(msg.get("takeover", False)):
-            if bool(msg.get("flag_secure", False)) or (payload_obj is not None and bool(payload_obj.get("flag_secure", False))):
-                sess["state"] = "SECURE_SURFACE_PROTECTED"
-                sess["target_fps"] = 0
-            elif is_stop_or_idle_status:
-                if not sess["viewers"]:
-                    sess["state"] = "IDLE_LINK_REST"
+                    sess["active_writer_device_id"] = None
+                    for vid in list(sess["viewers"]):
+                        state.fleet_connections.pop(f"conn:{vid}->{host_id}:mirror", None)
+                    sess["viewers"].clear()
+                sess["updated_at_ms"] = now_ms
+                await state.save_devices_state_async()
+            elif host_ok is True and not targeted_non_viewer and not is_input_cmd_status and not bool(msg.get("takeover", False)):
+                if bool(msg.get("flag_secure", False)) or (payload_obj is not None and bool(payload_obj.get("flag_secure", False))):
+                    sess["state"] = "SECURE_SURFACE_PROTECTED"
                     sess["target_fps"] = 0
-            elif sess["viewers"]:
-                req_fps_val = int(sess.get("requested_fps") or 30)
-                raw_tfps = msg.get("target_fps")
-                if raw_tfps is None and payload_obj is not None:
-                    raw_tfps = payload_obj.get("target_fps")
-                if isinstance(raw_tfps, int) and not isinstance(raw_tfps, bool) and raw_tfps > 0:
-                    eff_fps = min(raw_tfps, req_fps_val) if req_fps_val > 0 else raw_tfps
-                else:
-                    eff_fps = req_fps_val
-                sess["state"] = "STREAMING_ZERO_BFRAME" if eff_fps > 0 else "IDLE_LINK_REST"
-                sess["target_fps"] = eff_fps
-                for vid in sess["viewers"]:
-                    conn = state.fleet_connections.get(f"conn:{vid}->{host_id}:mirror")
-                    if isinstance(conn, dict):
-                        conn["state"] = sess["state"]
-                        conn["fps"] = sess["target_fps"]
-                        conn["generation_epoch"] = sess["generation_epoch"]
-                        conn["updated_at_ms"] = now_ms
-            sess["updated_at_ms"] = now_ms
+                elif is_stop_or_idle_status:
+                    if not sess["viewers"]:
+                        sess["state"] = "IDLE_LINK_REST"
+                        sess["target_fps"] = 0
+                elif sess["viewers"]:
+                    raw_req_fps = sess.get("requested_fps")
+                    req_fps_val = 30 if raw_req_fps is None else int(raw_req_fps)
+                    raw_tfps = msg.get("target_fps")
+                    if raw_tfps is None and payload_obj is not None:
+                        raw_tfps = payload_obj.get("target_fps")
+                    if req_fps_val == 0:
+                        eff_fps = 0
+                    elif isinstance(raw_tfps, int) and not isinstance(raw_tfps, bool) and raw_tfps > 0:
+                        eff_fps = min(raw_tfps, req_fps_val)
+                    else:
+                        eff_fps = req_fps_val
+                    sess["state"] = "STREAMING_ZERO_BFRAME" if eff_fps > 0 else "IDLE_LINK_REST"
+                    sess["target_fps"] = eff_fps
+                    for vid in sess["viewers"]:
+                        conn = state.fleet_connections.get(f"conn:{vid}->{host_id}:mirror")
+                        if isinstance(conn, dict):
+                            conn["state"] = sess["state"]
+                            conn["fps"] = sess["target_fps"]
+                            conn["generation_epoch"] = sess["generation_epoch"]
+                            conn["updated_at_ms"] = now_ms
+                sess["updated_at_ms"] = now_ms
 
-        recipients: list[str] = []
-        if not targeted_non_viewer:
-            if dst_id and dst_id != host_id and (dst_id in pre_viewers or dst_id == pre_writer):
-                recipients = [dst_id]
-            elif host_ok is False and not dst_id and not is_input_cmd_status and pre_viewers:
-                recipients = pre_viewers
-        for rid in recipients:
-            tw = state.resolve_writer_for_device(rid)
-            if tw is not None and tw is not sender_writer:
-                fwd_status = {
-                    **msg,
-                    "type": "stream.status",
-                    "src_device_id": host_id,
-                    "host_device_id": host_id,
-                    "dst_device_id": rid,
-                    "generation_epoch": sess["generation_epoch"],
-                }
-                if host_ok is False and not is_input_cmd_status:
-                    fwd_status["ok"] = False
-                    fwd_status["state"] = "ERROR"
-                    fwd_status["target_fps"] = 0
-                fwd_status.pop("src_nickname", None)
-                fwd_status.pop("src_subslot_device_id", None)
-                fwd_status.pop("subslot_device_id", None)
-                await _safe_send_ws_json(state, tw, fwd_status)
-    return {"type": "stream.status", "ok": True, **dict(sess)}
+            recipients: list[str] = []
+            if not targeted_non_viewer:
+                if dst_id and dst_id != host_id and (dst_id in pre_viewers or dst_id == pre_writer):
+                    recipients = [dst_id]
+                elif host_ok is False and not dst_id and not is_input_cmd_status and pre_viewers:
+                    recipients = pre_viewers
+            for rid in recipients:
+                tw = state.resolve_writer_for_device(rid)
+                if tw is not None and tw is not sender_writer:
+                    fwd_status = {
+                        **msg,
+                        "type": "stream.status",
+                        "src_device_id": host_id,
+                        "host_device_id": host_id,
+                        "dst_device_id": rid,
+                        "generation_epoch": sess["generation_epoch"],
+                    }
+                    if host_ok is False and not is_input_cmd_status:
+                        fwd_status["ok"] = False
+                        fwd_status["state"] = "ERROR"
+                        fwd_status["target_fps"] = 0
+                    fwd_status.pop("src_nickname", None)
+                    fwd_status.pop("src_subslot_device_id", None)
+                    fwd_status.pop("subslot_device_id", None)
+                    await _safe_send_ws_json(state, tw, fwd_status)
+        return {"type": "stream.status", "ok": True, **dict(sess)}
 
 
 async def _handle_devices_pair(
@@ -9892,6 +9901,7 @@ async def _handle_devices_unpair(
         for cid in [k for k, c in list(state.fleet_connections.items()) if target_id in (c.get("src_device_id"), c.get("dst_device_id"))]:
             state.fleet_connections.pop(cid, None)
         state.stream_sessions.pop(target_id, None)
+        state._stream_host_locks.pop(target_id, None)
         if removed.get("slot") == "desktop" and state.devices["desktop"].get("device_id") == target_id:
             state.devices["desktop"]["enrolled"] = False
             state.devices["desktop"]["device_id"] = ""

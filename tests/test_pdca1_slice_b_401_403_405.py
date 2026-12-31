@@ -255,10 +255,16 @@ public class SliceBHarness {
         ok("OEM_FREEZE_DETECTED".equals(frozen.errorCode), "OEM_FREEZE_DETECTED code");
         ok(det.freezeCount() == 1 && det.hasDetectedFreeze(), "freezeCount == 1");
         ok(!det.shouldClearFreezeWarning(), "freeze warning active right after freeze");
-        det.recordTick(1_141_000L);
-        det.recordTick(1_161_000L);
-        det.recordTick(1_181_000L);
-        ok(det.shouldClearFreezeWarning(), "freeze warning clears after 3 healthy ticks");
+        // R2 regression: 0ms catch-up burst right after OFreezer wake MUST NOT clear warning!
+        det.recordTick(1_121_000L);
+        det.recordTick(1_121_001L);
+        det.recordTick(1_121_002L);
+        ok(!det.shouldClearFreezeWarning(), "0ms catch-up burst must NOT clear freeze warning");
+        // 3 genuinely spaced >=10s ticks DO clear warning
+        det.recordTick(1_141_002L);
+        det.recordTick(1_161_002L);
+        det.recordTick(1_181_002L);
+        ok(det.shouldClearFreezeWarning(), "freeze warning clears after 3 healthy >=10s ticks");
         // Backward NTP adjustment must NOT trigger false freeze
         ok(!det.recordTick(1_000_000L).freezeDetected, "backward clock jump ignored");
 
@@ -319,6 +325,8 @@ class TestSliceB405ManifestAndServiceDurability(unittest.TestCase):
         self.assertIn("FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING", service)
         self.assertIn("NotificationManager.IMPORTANCE_DEFAULT", service)
         self.assertIn("ch.setSound(null, null)", service)
+        self.assertIn("scheduleWithFixedDelay", service)
+        self.assertIn("elapsedRealtime()", service)
         self.assertIn("oemFreezeGapDetector.recordTick", service)
         self.assertIn("recordOemFreezeDetected", service)
 

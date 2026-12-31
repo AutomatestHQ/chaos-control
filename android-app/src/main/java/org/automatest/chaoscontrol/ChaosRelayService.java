@@ -1396,10 +1396,11 @@ public final class ChaosRelayService extends Service {
                     final AtomicBoolean staleClosed = new AtomicBoolean(false);
                     final AtomicBoolean sessionAuthed = new AtomicBoolean(false);
                     final AtomicReference<String> closedReasonRef = new AtomicReference<>("");
-                    oemFreezeGapDetector.reset(System.currentTimeMillis());
-                    pinger = heartbeatExec.scheduleAtFixedRate(() -> {
+                    oemFreezeGapDetector.reset(android.os.SystemClock.elapsedRealtime());
+                    pinger = heartbeatExec.scheduleWithFixedDelay(() -> {
                         if (reconnectState.isActiveSocket(self, ws)) {
-                            OemFreezeGapDetector.GapResult gap = oemFreezeGapDetector.recordTick(System.currentTimeMillis());
+                            OemFreezeGapDetector.GapResult gap = oemFreezeGapDetector.recordTick(
+                                    android.os.SystemClock.elapsedRealtime());
                             if (gap.freezeDetected) {
                                 mgr.recordOemFreezeDetected(gap.gapMs);
                                 mgr.appendLog(
