@@ -649,6 +649,75 @@ public final class FileTransferClientDriver {
                         path=str(drop / "other.bin"),
                     )
                 )
+                # Length-prefixed MAC prevents pipe-delimiter field-shifting collisions
+                mac_pipe_a = ftc.compute_file_request_mac(
+                    e2ee_key,
+                    verb="file.upload.init",
+                    target_host="slot:desktop:workstation",
+                    viewer_spki_sha256="spki-alice",
+                    request_id="r1",
+                    path="a|b",
+                    filename="",
+                )
+                mac_pipe_b = ftc.compute_file_request_mac(
+                    e2ee_key,
+                    verb="file.upload.init",
+                    target_host="slot:desktop:workstation",
+                    viewer_spki_sha256="spki-alice",
+                    request_id="r1",
+                    path="a",
+                    filename="b",
+                )
+                self.assertNotEqual(mac_pipe_a, mac_pipe_b)
+
+                # envelope_v3:owner and empty-owner tenant isolation (no wildcard hijack)
+                self.assertFalse(ftb.DesktopFileTransferBackend._owner_matches("", "spki-alice"))
+                self.assertFalse(ftb.DesktopFileTransferBackend._owner_matches("envelope_v3:owner", "spki-alice"))
+                self.assertFalse(ftb.DesktopFileTransferBackend._owner_matches("spki-alice", ""))
+                self.assertTrue(ftb.DesktopFileTransferBackend._owner_matches("envelope_v3:owner", "envelope_v3:owner"))
+                self.assertTrue(ftb.DesktopFileTransferBackend._owner_matches("", ""))
+
+                # Daemon verify_file_transfer_request_mac + handle_file_transfer_command direct checks
+                import chaos_desktop_daemon as daemon_mod  # noqa: E402
+
+                stub_daemon = daemon_mod.StandaloneDesktopDaemon.__new__(daemon_mod.StandaloneDesktopDaemon)
+                stub_daemon.vault = {"e2ee_master_key": e2ee_key}
+                stub_daemon.file_transfer_backend = backend
+                self.assertTrue(
+                    stub_daemon.verify_file_transfer_request_mac(
+                        "file.download.init",
+                        {"request_id": "req-99", "path": str(drop / "bound.bin"), "file_req_mac": good_mac},
+                        viewer_spki_sha256="spki-alice",
+                        target_host="slot:desktop:workstation",
+                    )
+                )
+                self.assertFalse(
+                    stub_daemon.verify_file_transfer_request_mac(
+                        "file.download.init",
+                        {"request_id": "req-99", "path": str(drop / "bound.bin"), "file_req_mac": "0" * 64},
+                        viewer_spki_sha256="spki-alice",
+                        target_host="slot:desktop:workstation",
+                    )
+                )
+                env_init = stub_daemon.handle_file_transfer_command(
+                    "file.upload.init",
+                    {"filename": "env_only.bin", "size": len(payload), "sha256": sha},
+                    owner_spki="envelope_v3:owner",
+                )
+                self.assertTrue(env_init["ok"])
+                env_hijack = stub_daemon.handle_file_transfer_command(
+                    "file.cancel",
+                    {"transfer_id": env_init["transfer_id"]},
+                    owner_spki="spki-alice",
+                )
+                self.assertFalse(env_hijack["ok"])
+                self.assertEqual(env_hijack["error_code"], ftc.ERR_TRANSFER_NOT_FOUND)
+                env_clean = stub_daemon.handle_file_transfer_command(
+                    "file.cancel",
+                    {"transfer_id": env_init["transfer_id"]},
+                    owner_spki="envelope_v3:owner",
+                )
+                self.assertTrue(env_clean["ok"])
             finally:
                 backend.close_all()
 
@@ -664,7 +733,7 @@ public final class FileTransferClientDriver {
             cli_err = json.loads(cli_fail.stdout)
             self.assertEqual(cli_err["error_code"], "LOCAL_ROOT_REQUIRED")
 
-        # 7. Relay anti-spoofing, plaintext-leak denial, self-route denial, and unsolicited file.response drop
+        # 7. Relay anti-spoofing, plaintext-leak denial, self-route denial, target mismatch, duplicate req_id isolation, and unsolicited file.response drop
         async def _relay_checks() -> None:
             secret_hex = secrets.token_hex(32)
             with tempfile.TemporaryDirectory() as rtmp:
@@ -678,13 +747,16 @@ public final class FileTransferClientDriver {
                     0,
                 )
                 port = server.sockets[0].getsockname()[1]
-                desk_r = desk_w = mob_r = mob_w = None
+                desk_r = desk_w = mob_r = mob_w = mob2_r = mob2_w = None
                 try:
                     desk_r, desk_w = await _ws_connect_and_auth(
                         port, secret_hex, "desktop", "workstation", "slot:desktop:workstation"
                     )
                     mob_r, mob_w = await _ws_connect_and_auth(
                         port, secret_hex, "mobile", "phone1", "slot:mobile:phone1"
+                    )
+                    mob2_r, mob2_w = await _ws_connect_and_auth(
+                        port, secret_hex, "mobile", "phone2", "slot:mobile:phone2"
                     )
 
                     # Self-route rejected
@@ -698,6 +770,19 @@ public final class FileTransferClientDriver {
                     )
                     self_resp = await asyncio.wait_for(_ws_recv_json(mob_r), timeout=5.0)
                     self.assertEqual(self_resp["payload"]["error_code"], "ERR_SELF_ROUTE_FORBIDDEN")
+
+                    # Conflicting host_device_id vs dst_device_id rejected
+                    await _ws_send_masked_json(
+                        mob_w,
+                        {
+                            "type": "file.list",
+                            "dst_device_id": "slot:desktop:workstation",
+                            "host_device_id": "slot:desktop:other_box",
+                            "request_id": "req-mismatch",
+                        },
+                    )
+                    mm_resp = await asyncio.wait_for(_ws_recv_json(mob_r), timeout=5.0)
+                    self.assertEqual(mm_resp["payload"]["error_code"], "ERR_TARGET_MISMATCH")
 
                     # Plaintext chunk rejected (`E2EE_REQUIRED`)
                     await _ws_send_masked_json(
@@ -727,6 +812,31 @@ public final class FileTransferClientDriver {
                     spoof_resp = await asyncio.wait_for(_ws_recv_json(mob_r), timeout=5.0)
                     self.assertEqual(spoof_resp["payload"]["error_code"], "ERR_SENDER_IDENTITY_SPOOFED")
 
+                    # Duplicate req_id from two different mobile peers does NOT overwrite each other
+                    await _ws_send_masked_json(
+                        mob_w,
+                        {"type": "file.list", "dst_device_id": "slot:desktop:workstation", "request_id": "shared-req-1"},
+                    )
+                    await _ws_send_masked_json(
+                        mob2_w,
+                        {"type": "file.list", "dst_device_id": "slot:desktop:workstation", "request_id": "shared-req-1"},
+                    )
+                    d_in1 = await asyncio.wait_for(_ws_recv_json(desk_r), timeout=5.0)
+                    d_in2 = await asyncio.wait_for(_ws_recv_json(desk_r), timeout=5.0)
+                    self.assertEqual({d_in1["src_device_id"], d_in2["src_device_id"]}, {"slot:mobile:phone1", "slot:mobile:phone2"})
+                    await _ws_send_masked_json(
+                        desk_w,
+                        {"type": "file.response", "dst_device_id": "slot:mobile:phone1", "request_id": "shared-req-1", "payload": {"ok": True, "for": "phone1"}},
+                    )
+                    await _ws_send_masked_json(
+                        desk_w,
+                        {"type": "file.response", "dst_device_id": "slot:mobile:phone2", "request_id": "shared-req-1", "payload": {"ok": True, "for": "phone2"}},
+                    )
+                    p1_r = await asyncio.wait_for(_ws_recv_json(mob_r), timeout=5.0)
+                    p2_r = await asyncio.wait_for(_ws_recv_json(mob2_r), timeout=5.0)
+                    self.assertEqual(p1_r["payload"]["for"], "phone1")
+                    self.assertEqual(p2_r["payload"]["for"], "phone2")
+
                     # Unsolicited `file.response` from desktop with unknown request_id is dropped by relay
                     await _ws_send_masked_json(
                         desk_w,
@@ -749,7 +859,7 @@ public final class FileTransferClientDriver {
                     flush_resp = await asyncio.wait_for(_ws_recv_json(mob_r), timeout=5.0)
                     self.assertEqual(flush_resp.get("request_id"), "req-flush")
                 finally:
-                    for w in (mob_w, desk_w):
+                    for w in (mob2_w, mob_w, desk_w):
                         if w is not None:
                             w.close()
                     server.close()

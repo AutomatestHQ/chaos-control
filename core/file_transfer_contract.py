@@ -395,23 +395,24 @@ def compute_file_request_mac(
     if not isinstance(e2ee_key, (bytes, bytearray)) or len(e2ee_key) != 32:
         raise FileTransferPolicyError(ERR_E2EE_REQUIRED, "32-byte E2EE key required for request MAC")
     mac_key = hmac.new(bytes(e2ee_key), b"chaos-file-req-mac/v1", hashlib.sha256).digest()
-    canonical = "|".join(
-        (
-            "file.req",
-            str(verb or "").strip().lower(),
-            str(target_host or "").strip(),
-            str(viewer_spki_sha256 or "").strip().lower(),
-            str(request_id or "").strip(),
-            str(transfer_id or "").strip(),
-            "" if seq is None else str(seq),
-            str(path or "").strip(),
-            str(filename or "").strip(),
-            "" if size is None else str(size),
-            str(sha256 or "").strip().lower(),
-            str(chunk_sha256 or "").strip().lower(),
-        )
+    fields = (
+        str(verb or "").strip().lower(),
+        str(target_host or "").strip(),
+        str(viewer_spki_sha256 or "").strip().lower(),
+        str(request_id or "").strip(),
+        str(transfer_id or "").strip(),
+        "" if seq is None else str(seq).strip(),
+        str(path or "").strip(),
+        str(filename or "").strip(),
+        "" if size is None else str(size).strip(),
+        str(sha256 or "").strip().lower(),
+        str(chunk_sha256 or "").strip().lower(),
     )
-    return hmac.new(mac_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+    parts = [b"file.req/v1\n"]
+    for fval in fields:
+        fb = fval.encode("utf-8")
+        parts.append(f"{len(fb)}:".encode("ascii") + fb + b"\n")
+    return hmac.new(mac_key, b"".join(parts), hashlib.sha256).hexdigest()
 
 
 def verify_file_request_mac(

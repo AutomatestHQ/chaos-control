@@ -1042,22 +1042,33 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         if (transferId == null || transferId.trim().isEmpty()) {
             return;
         }
-        try {
-            String reqId = "ft-cancel-" + fileReqSeq.incrementAndGet() + "-" + SystemClock.elapsedRealtime();
-            JSONObject msg = ChaosRelayService.buildAuthenticatedFilePayload(
-                    this,
-                    "file.cancel",
-                    canonicalTargetHost(),
-                    generationEpoch,
-                    reqId,
-                    new JSONObject().put("transfer_id", transferId.trim()));
-            ChaosRelayService.sendStreamMessageAsync(msg);
-        } catch (Throwable ignored) {
-        }
+        final String cleanTid = transferId.trim();
+        Thread cancelThread = new Thread(() -> {
+            try {
+                String reqId = "ft-cancel-" + fileReqSeq.incrementAndGet() + "-" + SystemClock.elapsedRealtime();
+                JSONObject msg = ChaosRelayService.buildAuthenticatedFilePayload(
+                        LiveScreenMirrorActivity.this,
+                        "file.cancel",
+                        canonicalTargetHost(),
+                        generationEpoch,
+                        reqId,
+                        new JSONObject().put("transfer_id", cleanTid));
+                ChaosRelayService.sendStreamMessageAsync(msg);
+            } catch (Throwable ignored) {
+            }
+        }, "chaos-file-cancel");
+        cancelThread.setDaemon(true);
+        cancelThread.start();
     }
 
     private void requestRemoteFileList(final String remotePath) {
-        updateFilesUi("Loading remote directory...", 0, false, false, false);
+        requestRemoteFileList(remotePath, false);
+    }
+
+    private void requestRemoteFileList(final String remotePath, final boolean preserveStatusBanner) {
+        if (!preserveStatusBanner) {
+            updateFilesUi("Loading remote directory...", 0, false, false, false);
+        }
         fileExec.execute(() -> {
             try {
                 JSONObject body = new JSONObject();
@@ -1067,23 +1078,23 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 JSONObject res = sendFileRpcSync("file.list", body);
                 if (!res.optBoolean("ok", false)) {
                     String errCode = CaliberAsyncAction.redactErrorCode(res.optString("error_code", "FILE_LIST_FAILED"));
-                    lastFileTransferRetry = () -> requestRemoteFileList(remotePath);
+                    lastFileTransferRetry = () -> requestRemoteFileList(remotePath, false);
                     updateFilesUi("Browse failed " + errCode, 0, false, false, true);
                     return;
                 }
                 final String listedPath = res.optString("path", "~/Downloads");
                 currentRemoteFileDir = listedPath;
                 final JSONArray entries = res.optJSONArray("entries");
-                uiHandler.post(() -> renderRemoteFileEntries(listedPath, entries));
+                uiHandler.post(() -> renderRemoteFileEntries(listedPath, entries, preserveStatusBanner));
             } catch (Throwable t) {
                 String err = CaliberAsyncAction.redactErrorCode(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
-                lastFileTransferRetry = () -> requestRemoteFileList(remotePath);
+                lastFileTransferRetry = () -> requestRemoteFileList(remotePath, false);
                 updateFilesUi("Browse failed " + err, 0, false, false, true);
             }
         });
     }
 
-    private void renderRemoteFileEntries(String listedPath, JSONArray entries) {
+    private void renderRemoteFileEntries(String listedPath, JSONArray entries, boolean preserveStatusBanner) {
         if (filesListContainer == null || isFinishing() || isDestroyed()) {
             return;
         }
@@ -1102,7 +1113,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             empty.setTextColor(p.textSecondary);
             empty.setPadding(dp(8), dp(12), dp(8), dp(12));
             filesListContainer.addView(empty);
-            updateFilesUi("Ready • 0 items", 0, false, false, false);
+            if (!preserveStatusBanner) {
+                updateFilesUi("Ready • 0 items", 0, false, false, false);
+            }
             return;
         }
         for (int i = 0; i < entries.length(); i++) {
@@ -1134,7 +1147,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             rowBtn.setLayoutParams(rlp);
             filesListContainer.addView(rowBtn);
         }
-        updateFilesUi("Ready • " + entries.length() + " items (tap file to download)", 0, false, false, false);
+        if (!preserveStatusBanner) {
+            updateFilesUi("Ready • " + entries.length() + " items (tap file to download)", 0, false, false, false);
+        }
     }
 
     private void startSafUpload(final android.net.Uri uri) {
@@ -1282,7 +1297,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     return;
                 }
                 updateFilesUi("Uploaded " + safeName + " • SHA-256 verified", 100, true, false, false);
-                requestRemoteFileList(currentRemoteFileDir);
+                requestRemoteFileList(currentRemoteFileDir, true);
             } catch (Throwable t) {
                 if (!committed && transferId != null && !transferId.isEmpty()) {
                     sendFileCancelBestEffort(transferId);
@@ -1448,7 +1463,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         .put("sha256", actualSha));
                 verified = true;
                 activeFileTransferId = "";
-                if (!vres.optBoolean("ok", false) || !actualSha.equalsIgnoreCase(expectedSha)) {
+                boolean shaMatch = java.security.MessageDigest.isEqual(
+                        actualSha.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII),
+                        expectedSha.trim().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII));
+                if (!vres.optBoolean("ok", false) || !shaMatch) {
                     tmpFile.delete();
                     updateFilesUi("Download failed [HASH_MISMATCH]", 0, false, false, true);
                     return;

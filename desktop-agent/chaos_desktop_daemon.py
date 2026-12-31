@@ -2129,6 +2129,7 @@ class DesktopRelayWsClient:
                     "verified": verified,
                     "auth_kind": "envelope_v3",
                     "dispatch_msg": dispatch_msg,
+                    "signed_task_dict": dict(task_dict) if isinstance(task_dict, dict) else {},
                 }
             except Exception as exc:
                 return {
@@ -2733,7 +2734,6 @@ class DesktopRelayWsClient:
                         dispatch_msg = dict(auth_check.get("dispatch_msg") or msg)
                         verified_ft = bool(auth_check.get("verified"))
                         auth_kind = str(auth_check.get("auth_kind") or "")
-                        owner_spki = str(dispatch_msg.get("_verified_viewer_spki_sha256") or "").strip().lower()
                         if not verified_ft:
                             file_res = {
                                 "ok": False,
@@ -2741,31 +2741,56 @@ class DesktopRelayWsClient:
                                 "error_code": "UNLEASED_MUTATION_FORBIDDEN",
                                 "error": "Signed ChaosEnvelope v3 or PeerStreamCapabilityCert required for file transfer",
                             }
-                        elif auth_kind == "envelope_v3" and str(dispatch_msg.get("cmd") or "").strip().lower() != mtype:
-                            file_res = {
-                                "ok": False,
-                                "cmd": mtype,
-                                "error_code": "ENVELOPE_CMD_MISMATCH",
-                                "error": "Signed envelope cmd does not match outer file transfer verb",
-                            }
-                        elif auth_kind == "peer_stream_cert" and not self.daemon.verify_file_transfer_request_mac(
-                            mtype,
-                            dispatch_msg,
-                            viewer_spki_sha256=owner_spki,
-                            target_host=str(dispatch_msg.get("_verified_target_host") or relay_src_id),
-                        ):
-                            file_res = {
-                                "ok": False,
-                                "cmd": mtype,
-                                "error_code": "FILE_REQ_MAC_INVALID",
-                                "error": "File transfer request MAC missing or invalid for authenticated peer",
-                            }
-                        else:
-                            file_res = await self.daemon._run_on_exec_thread(
-                                lambda: self.daemon.handle_file_transfer_command(
-                                    mtype, dispatch_msg, owner_spki=owner_spki
+                        elif auth_kind == "envelope_v3":
+                            signed_task = auth_check.get("signed_task_dict")
+                            signed_params = dict(signed_task) if isinstance(signed_task, dict) else {}
+                            if str(signed_params.get("cmd") or "").strip().lower() != mtype:
+                                file_res = {
+                                    "ok": False,
+                                    "cmd": mtype,
+                                    "error_code": "ENVELOPE_CMD_MISMATCH",
+                                    "error": "Signed envelope cmd does not match outer file transfer verb",
+                                }
+                            else:
+                                file_res = await self.daemon._run_on_exec_thread(
+                                    lambda: self.daemon.handle_file_transfer_command(
+                                        mtype, signed_params, owner_spki="envelope_v3:owner"
+                                    )
                                 )
-                            )
+                        elif auth_kind == "peer_stream_cert":
+                            owner_spki = str(dispatch_msg.get("_verified_viewer_spki_sha256") or "").strip().lower()
+                            if not owner_spki:
+                                file_res = {
+                                    "ok": False,
+                                    "cmd": mtype,
+                                    "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                                    "error": "Verified viewer SPKI required for peer_stream_cert file transfer",
+                                }
+                            elif not self.daemon.verify_file_transfer_request_mac(
+                                mtype,
+                                dispatch_msg,
+                                viewer_spki_sha256=owner_spki,
+                                target_host=str(dispatch_msg.get("_verified_target_host") or relay_src_id),
+                            ):
+                                file_res = {
+                                    "ok": False,
+                                    "cmd": mtype,
+                                    "error_code": "FILE_REQ_MAC_INVALID",
+                                    "error": "File transfer request MAC missing or invalid for authenticated peer",
+                                }
+                            else:
+                                file_res = await self.daemon._run_on_exec_thread(
+                                    lambda: self.daemon.handle_file_transfer_command(
+                                        mtype, dispatch_msg, owner_spki=owner_spki
+                                    )
+                                )
+                        else:
+                            file_res = {
+                                "ok": False,
+                                "cmd": mtype,
+                                "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                                "error": "Unsupported authentication kind for file transfer",
+                            }
                     await self._send_json(
                         writer,
                         {

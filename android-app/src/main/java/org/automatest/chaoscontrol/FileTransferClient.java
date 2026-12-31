@@ -164,21 +164,29 @@ final class FileTransferClient {
         javax.crypto.Mac kdf = javax.crypto.Mac.getInstance("HmacSHA256");
         kdf.init(new SecretKeySpec(e2eeKey, "HmacSHA256"));
         byte[] macKey = kdf.doFinal("chaos-file-req-mac/v1".getBytes(StandardCharsets.UTF_8));
-        String canonical = "file.req"
-                + "|" + safeTrim(verb).toLowerCase(Locale.ROOT)
-                + "|" + safeTrim(targetHost)
-                + "|" + safeTrim(viewerSpkiSha256).toLowerCase(Locale.ROOT)
-                + "|" + safeTrim(requestId)
-                + "|" + safeTrim(transferId)
-                + "|" + safeTrim(seq)
-                + "|" + safeTrim(path)
-                + "|" + safeTrim(filename)
-                + "|" + safeTrim(size)
-                + "|" + safeTrim(sha256).toLowerCase(Locale.ROOT)
-                + "|" + safeTrim(chunkSha256).toLowerCase(Locale.ROOT);
+        String[] fields = new String[]{
+                safeTrim(verb).toLowerCase(Locale.ROOT),
+                safeTrim(targetHost),
+                safeTrim(viewerSpkiSha256).toLowerCase(Locale.ROOT),
+                safeTrim(requestId),
+                safeTrim(transferId),
+                safeTrim(seq),
+                safeTrim(path),
+                safeTrim(filename),
+                safeTrim(size),
+                safeTrim(sha256).toLowerCase(Locale.ROOT),
+                safeTrim(chunkSha256).toLowerCase(Locale.ROOT),
+        };
         javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(macKey, "HmacSHA256"));
-        byte[] dig = mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8));
+        mac.update("file.req/v1\n".getBytes(StandardCharsets.US_ASCII));
+        for (String fval : fields) {
+            byte[] fb = fval.getBytes(StandardCharsets.UTF_8);
+            mac.update((fb.length + ":").getBytes(StandardCharsets.US_ASCII));
+            mac.update(fb);
+            mac.update((byte) '\n');
+        }
+        byte[] dig = mac.doFinal();
         StringBuilder sb = new StringBuilder(64);
         for (byte b : dig) {
             sb.append(String.format(Locale.US, "%02x", b & 0xFF));

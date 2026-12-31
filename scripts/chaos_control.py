@@ -5799,43 +5799,68 @@ def cmd_file(args: argparse.Namespace) -> int:
 
         if action == "upload":
             src = Path(args.src)
-            if src.is_symlink() or not src.is_file():
-                err = {"ok": False, "error_code": "SYMLINK_REFUSED" if src.is_symlink() else "PATH_FORBIDDEN", "error": f"Regular source file required: {src}"}
-                print(json.dumps(err, indent=2, sort_keys=True))
+            try:
+                src_fd, src_st = ftc.open_regular_nofollow_read(src, [src.parent.resolve()])
+            except ftc.FileTransferPolicyError as exc:
+                print(json.dumps({"ok": False, "error_code": exc.code, "error": str(exc)}, indent=2, sort_keys=True))
                 return 1
-            src_st = src.stat()
-            if src_st.st_size > ftc.DEFAULT_MAX_FILE_SIZE_BYTES:
-                err = {"ok": False, "error_code": ftc.ERR_SIZE_LIMIT_EXCEEDED, "error": "Source file exceeds maximum transfer size"}
-                print(json.dumps(err, indent=2, sort_keys=True))
-                return 1
-            raw_bytes = src.read_bytes()
-            sha_hex = hashlib.sha256(raw_bytes).hexdigest()
-            init_params: dict[str, Any] = {"size": len(raw_bytes), "sha256": sha_hex, "filename": src.name}
-            if str(getattr(args, "dst", "") or "").strip():
-                init_params["path"] = str(args.dst).strip()
-            init_res = backend.handle_command("file.upload.init", init_params)
-            if not init_res.get("ok"):
-                print(json.dumps(init_res, indent=2, sort_keys=True))
-                return 1
-            tid = str(init_res["transfer_id"])
-            chunk_size = int(init_res.get("chunk_size") or ftc.MAX_CHUNK_RAW_BYTES)
-            seq = 0
-            for off in range(0, len(raw_bytes), chunk_size):
-                piece = raw_bytes[off : off + chunk_size]
-                enc = ftc.encrypt_file_chunk(e2ee_key, tid, seq, piece)
-                cres = backend.handle_command(
-                    "file.upload.chunk",
-                    {"transfer_id": tid, "seq": seq, **enc},
-                    e2ee_key=e2ee_key,
-                )
-                if not cres.get("ok"):
-                    backend.handle_command("file.cancel", {"transfer_id": tid})
-                    print(json.dumps(cres, indent=2, sort_keys=True))
+            try:
+                if src_st.st_size > ftc.DEFAULT_MAX_FILE_SIZE_BYTES:
+                    err = {"ok": False, "error_code": ftc.ERR_SIZE_LIMIT_EXCEEDED, "error": "Source file exceeds maximum transfer size"}
+                    print(json.dumps(err, indent=2, sort_keys=True))
                     return 1
-                seq += 1
-            commit_res = backend.handle_command("file.upload.commit", {"transfer_id": tid, "sha256": sha_hex})
-            print(json.dumps(commit_res, indent=2, sort_keys=True))
-            return 0 if commit_res.get("ok") else 1
+                hasher = hashlib.sha256()
+                total_read = 0
+                while True:
+                    block = os.read(src_fd, ftc.MAX_CHUNK_RAW_BYTES)
+                    if not block:
+                        break
+                    total_read += len(block)
+                    if total_read > ftc.DEFAULT_MAX_FILE_SIZE_BYTES:
+                        err = {"ok": False, "error_code": ftc.ERR_SIZE_LIMIT_EXCEEDED, "error": "Source file exceeds maximum transfer size"}
+                        print(json.dumps(err, indent=2, sort_keys=True))
+                        return 1
+                    hasher.update(block)
+                sha_hex = hasher.hexdigest()
+                init_params: dict[str, Any] = {"size": total_read, "sha256": sha_hex, "filename": src.name}
+                if str(getattr(args, "dst", "") or "").strip():
+                    init_params["path"] = str(args.dst).strip()
+                init_res = backend.handle_command("file.upload.init", init_params)
+                if not init_res.get("ok"):
+                    print(json.dumps(init_res, indent=2, sort_keys=True))
+                    return 1
+                tid = str(init_res["transfer_id"])
+                chunk_size = int(init_res.get("chunk_size") or ftc.MAX_CHUNK_RAW_BYTES)
+                os.lseek(src_fd, 0, os.SEEK_SET)
+                seq = 0
+                sent_bytes = 0
+                while sent_bytes < total_read:
+                    buf = bytearray()
+                    want = min(chunk_size, total_read - sent_bytes)
+                    while len(buf) < want:
+                        part = os.read(src_fd, want - len(buf))
+                        if not part:
+                            break
+                        buf.extend(part)
+                    if not buf:
+                        break
+                    enc = ftc.encrypt_file_chunk(e2ee_key, tid, seq, bytes(buf))
+                    cres = backend.handle_command(
+                        "file.upload.chunk",
+                        {"transfer_id": tid, "seq": seq, **enc},
+                        e2ee_key=e2ee_key,
+                    )
+                    if not cres.get("ok"):
+                        backend.handle_command("file.cancel", {"transfer_id": tid})
+                        print(json.dumps(cres, indent=2, sort_keys=True))
+                        return 1
+                    sent_bytes += len(buf)
+                    seq += 1
+                commit_res = backend.handle_command("file.upload.commit", {"transfer_id": tid, "sha256": sha_hex})
+                print(json.dumps(commit_res, indent=2, sort_keys=True))
+                return 0 if commit_res.get("ok") else 1
+            finally:
+                os.close(src_fd)
 
         if action == "download":
             dst = Path(args.dst)

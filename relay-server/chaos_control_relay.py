@@ -9380,6 +9380,24 @@ async def _handle_ws_file_transfer_message(
                 "error": "Non-empty dst_device_id required for file transfer forwarding",
             },
         }
+    if mtype != "file.response":
+        host_id_raw = str(msg.get("host_device_id") or "").strip()
+        if host_id_raw:
+            dst_low = dst_id.lower()
+            host_low = host_id_raw.lower()
+            dst_nick = dst_low.rsplit(":", 1)[-1]
+            host_nick = host_low.rsplit(":", 1)[-1]
+            if host_low != dst_low and host_low != dst_nick and host_nick != dst_low:
+                return {
+                    "type": "file.response",
+                    "request_id": req_id,
+                    "payload": {
+                        "ok": False,
+                        "cmd": mtype,
+                        "error_code": "ERR_TARGET_MISMATCH",
+                        "error": "host_device_id does not match dst_device_id",
+                    },
+                }
 
     target_w = state.resolve_writer_for_device(dst_id)
     if target_w is None or target_w is sender_writer:
@@ -9409,23 +9427,36 @@ async def _handle_ws_file_transfer_message(
                 },
             }
 
-    # Track pending requests so only the targeted responder can reply with matching file.response
-    pending_reqs: dict[tuple[int, str], tuple[int, float]] = getattr(state, "_pending_file_requests", None)
+    # Track pending requests keyed by (requester_writer, responder_writer, req_id) so peers cannot
+    # overwrite each other's pending entries or spoof unsolicited responses; enforce per-peer quota.
+    pending_reqs: dict[tuple[int, int, str], float] = getattr(state, "_pending_file_requests", None)
     if pending_reqs is None:
         pending_reqs = {}
         state._pending_file_requests = pending_reqs  # type: ignore[attr-defined]
-    for pk in [k for k, v in list(pending_reqs.items()) if v[1] <= now_mono]:
+    for pk in [k for k, exp in list(pending_reqs.items()) if exp <= now_mono]:
         pending_reqs.pop(pk, None)
 
     if mtype == "file.response":
         if not req_id:
             return None
-        match = pending_reqs.pop((id(sender_writer), req_id), None)
-        if match is None or match[0] != id(target_w):
+        match_exp = pending_reqs.pop((id(target_w), id(sender_writer), req_id), None)
+        if match_exp is None:
             return None
     else:
-        if req_id and len(pending_reqs) < _FILE_TRANSFER_MAX_PENDING_REQS:
-            pending_reqs[(id(target_w), req_id)] = (id(sender_writer), now_mono + _FILE_TRANSFER_PENDING_TTL_S)
+        if req_id:
+            peer_pending = sum(1 for k in pending_reqs if k[0] == id(sender_writer))
+            if peer_pending >= 32 or len(pending_reqs) >= _FILE_TRANSFER_MAX_PENDING_REQS:
+                return {
+                    "type": "file.response",
+                    "request_id": req_id,
+                    "payload": {
+                        "ok": False,
+                        "cmd": mtype,
+                        "error_code": "RATE_LIMITED",
+                        "error": "Too many in-flight file transfer requests; wait for responses",
+                    },
+                }
+            pending_reqs[(id(sender_writer), id(target_w), req_id)] = now_mono + _FILE_TRANSFER_PENDING_TTL_S
 
     # Strip underscore-prefixed internal fields and overwrite authoritative sender identity
     fwd = {k: v for k, v in msg.items() if isinstance(k, str) and not k.startswith("_")}
@@ -9441,7 +9472,7 @@ async def _handle_ws_file_transfer_message(
     routed = await _safe_send_ws_json(state, target_w, fwd)
     if not routed:
         if req_id and mtype != "file.response":
-            pending_reqs.pop((id(target_w), req_id), None)
+            pending_reqs.pop((id(sender_writer), id(target_w), req_id), None)
         return {
             "type": "file.response",
             "request_id": req_id,

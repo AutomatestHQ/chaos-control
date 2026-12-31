@@ -137,9 +137,11 @@ class DesktopFileTransferBackend:
 
     @staticmethod
     def _owner_matches(session_owner: str, caller_owner: str) -> bool:
-        if not session_owner:
+        if not session_owner and not caller_owner:
             return True
-        return bool(caller_owner) and hmac.compare_digest(session_owner, caller_owner)
+        if not session_owner or not caller_owner:
+            return False
+        return hmac.compare_digest(session_owner, caller_owner)
 
     def close_all(self) -> None:
         with self._lock:
@@ -557,7 +559,14 @@ class DesktopFileTransferBackend:
                     )
                 offset = seq * sess.chunk_size
                 os.lseek(sess.fd, offset, os.SEEK_SET)
-                raw = os.read(sess.fd, sess.chunk_size)
+                buf = bytearray()
+                want = min(sess.chunk_size, max(0, sess.total_size - offset))
+                while len(buf) < want:
+                    part = os.read(sess.fd, want - len(buf))
+                    if not part:
+                        break
+                    buf.extend(part)
+                raw = bytes(buf)
             sess.last_activity_mono = time.monotonic()
             total_chunks = sess.total_chunks
         enc = ftc.encrypt_file_chunk(e2ee_key, tid, seq, raw)
