@@ -336,6 +336,17 @@ public final class ChaosRelayService extends Service {
         return ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(did, nick);
     }
 
+    static String deriveCanonicalMobileDeviceId(String spkiSha256) {
+        if (spkiSha256 == null) {
+            return "";
+        }
+        String norm = spkiSha256.trim().toLowerCase(Locale.ROOT);
+        if (norm.length() == 64 && norm.matches("^[0-9a-f]{64}$")) {
+            return "dev-android-" + norm.substring(0, 12);
+        }
+        return "";
+    }
+
     static boolean hasValidPeerStreamCert(Context ctx) {
         return hasValidPeerStreamCert(ctx, "");
     }
@@ -1753,12 +1764,14 @@ public final class ChaosRelayService extends Service {
             if ("challenge".equals(type)) {
                 String nonce = msg.getString("nonce");
                 String hmac = Rfc6455TlsWebSocket.computeHmacHex(secret, nonce);
+                String hardwareModel = (Build.MANUFACTURER + " " + Build.MODEL).trim();
                 JSONObject auth = new JSONObject()
                         .put("type", "auth")
                         .put("hmac", hmac)
                         .put("slot", "mobile")
                         .put("platform", "android")
-                        .put("device", Build.MANUFACTURER + " " + Build.MODEL)
+                        .put("device", hardwareModel)
+                        .put("hardware_model", hardwareModel)
                         .put("nickname", cfg.deviceNickname())
                         .put("sdk", Build.VERSION.SDK_INT)
                         .put("protocol", SealedConfig.SEALED_MODE ? 3 : 1)
@@ -1780,15 +1793,21 @@ public final class ChaosRelayService extends Service {
                 if (!serverNick.isEmpty() && !serverNick.equals(cfg.deviceNickname())) {
                     cfg.setDeviceNickname(serverNick);
                 }
+                String hardwareModel = (Build.MANUFACTURER + " " + Build.MODEL).trim();
+                String canonicalDeviceId = deriveCanonicalMobileDeviceId(cfg.deviceSpkiSha256());
                 android.content.pm.PackageInfo helloPkg = resolveAppPackageInfo();
                 JSONObject hello = new JSONObject()
                         .put("type", "device_hello")
                         .put("slot", "mobile")
                         .put("nickname", cfg.deviceNickname())
                         .put("platform", "android")
-                        .put("device", Build.MANUFACTURER + " " + Build.MODEL)
+                        .put("device", hardwareModel)
+                        .put("hardware_model", hardwareModel)
                         .put("app_version", extractAppVersionName(helloPkg))
                         .put("app_version_code", extractAppVersionCode(helloPkg));
+                if (!canonicalDeviceId.isEmpty()) {
+                    hello.put("device_id", canonicalDeviceId);
+                }
                 String helloSubslot = cfg.subslotDeviceId();
                 if (!helloSubslot.isEmpty()) {
                     hello.put("subslot_device_id", helloSubslot);

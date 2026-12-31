@@ -54,6 +54,7 @@ const MAX_SEQ_SESSIONS = 1024;
 const MAX_MOBILE_SESSIONS = 64;
 const MAX_ACTIVE_LEASES = 256;
 const MAX_CAMPAIGN_ID_LEN = 128;
+const DEFAULT_HEARTBEAT_TTL_MS = 90_000;
 const P256_SPKI_PREFIX = new Uint8Array([
   0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
   0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
@@ -603,6 +604,7 @@ export class ChaosEdgeParityState {
   constructor() {
     this.mobileSessions = new Map();
     this.primaryMobileNickname = "phone";
+    this.heartbeatTtlMs = DEFAULT_HEARTBEAT_TTL_MS;
     this.desktop = {
       slot: "desktop",
       nickname: "",
@@ -737,10 +739,24 @@ export class ChaosEdgeParityState {
     }
   }
 
-  _activeMobileSessions() {
+  _isLiveSession(sess, nowMs = Date.now()) {
+    if (!sess || !sess.online || sess.disconnected_by_user) {
+      return false;
+    }
+    const lastSeen = Number(sess.last_seen_ms || 0);
+    if (!(lastSeen > 0)) {
+      return false;
+    }
+    const ttl = Number.isFinite(this.heartbeatTtlMs) && this.heartbeatTtlMs > 0
+      ? this.heartbeatTtlMs
+      : DEFAULT_HEARTBEAT_TTL_MS;
+    return (nowMs - lastSeen) <= ttl;
+  }
+
+  _activeMobileSessions(nowMs = Date.now()) {
     const out = [];
     for (const sess of this.mobileSessions.values()) {
-      if (sess.online && !sess.disconnected_by_user) {
+      if (this._isLiveSession(sess, nowMs)) {
         out.push(sess);
       }
     }
@@ -748,29 +764,134 @@ export class ChaosEdgeParityState {
     return out;
   }
 
-  snapshotNamedMobileDevices() {
-    return Array.from(this.mobileSessions.values())
-      .sort((a, b) => a.nickname.localeCompare(b.nickname))
-      .map((s) => ({
-        nickname: s.nickname,
-        device_id: s.device_id,
-        subslot_device_id: s.subslot_device_id,
-        device_spki_sha256: s.device_spki_sha256,
-        platform: s.platform,
-        device_profile: s.device_profile,
-        online: Boolean(s.online && !s.disconnected_by_user),
-        ws_connected: Boolean(s.online && !s.disconnected_by_user),
-        disconnected_by_user: Boolean(s.disconnected_by_user),
-        bg_display_active: Boolean(s.bg_display_active),
-        disconnect_epoch: s.disconnect_epoch,
-        takeover_epoch: s.takeover_epoch,
-        last_seen_ms: s.last_seen_ms,
-      }));
+  resolveDeviceTarget(body, { useNicknameFallback = false } = {}) {
+    const reqDevId = String(body?.device_id || "").trim();
+    const reqTargetNick = String(
+      body?.target_nickname || (useNicknameFallback ? body?.nickname : "") || ""
+    ).trim().toLowerCase();
+    const rawSlot = body?.slot !== undefined && body?.slot !== null
+      ? String(body.slot).trim().toLowerCase()
+      : "";
+    if (rawSlot && rawSlot !== "mobile" && rawSlot !== "desktop") {
+      return { error: "INVALID_SLOT", status: 400 };
+    }
+
+    if (reqDevId) {
+      const devLower = reqDevId.toLowerCase();
+      let parsedSlot = "";
+      let parsedNick = "";
+      for (const [prefix, sname] of [
+        ["slot:mobile:", "mobile"],
+        ["mobile:", "mobile"],
+        ["slot:desktop:", "desktop"],
+        ["desktop:", "desktop"],
+      ]) {
+        if (devLower.startsWith(prefix)) {
+          parsedSlot = sname;
+          parsedNick = devLower.slice(prefix.length).trim();
+          break;
+        }
+      }
+      if (parsedSlot && rawSlot && parsedSlot !== rawSlot) {
+        return null;
+      }
+      if (!rawSlot || rawSlot === "mobile") {
+        for (const [nick, sess] of this.mobileSessions.entries()) {
+          const spki = String(sess.device_spki_sha256 || "").trim().toLowerCase();
+          const plat = String(sess.platform || "android").trim().toLowerCase();
+          const spkiMatch = Boolean(
+            HEX64_RE.test(spki) &&
+            (reqDevId === `dev-${plat}-${spki.slice(0, 12)}` || reqDevId === `dev-android-${spki.slice(0, 12)}`)
+          );
+          if (
+            (parsedSlot === "mobile" && parsedNick && nick === parsedNick) ||
+            (sess.device_id && sess.device_id === reqDevId) ||
+            (sess.subslot_device_id && sess.subslot_device_id === reqDevId) ||
+            spkiMatch ||
+            nick === devLower
+          ) {
+            return { slot: "mobile", nickname: nick, session: sess };
+          }
+        }
+      }
+      if ((!rawSlot || rawSlot === "desktop") && this.desktop.enrolled) {
+        const dNick = String(this.desktop.nickname || "").trim().toLowerCase();
+        const dSpki = String(this.desktop.device_spki_sha256 || "").trim().toLowerCase();
+        const dPlat = String(this.desktop.platform || "linux").trim().toLowerCase();
+        const dSpkiMatch = Boolean(
+          HEX64_RE.test(dSpki) && reqDevId === `dev-${dPlat}-${dSpki.slice(0, 12)}`
+        );
+        if (
+          (parsedSlot === "desktop" && parsedNick && dNick === parsedNick) ||
+          (this.desktop.device_id && this.desktop.device_id === reqDevId) ||
+          dSpkiMatch ||
+          (dNick && dNick === devLower)
+        ) {
+          return { slot: "desktop", nickname: dNick, session: this.desktop };
+        }
+      }
+      return null;
+    }
+
+    if (reqTargetNick) {
+      if (!rawSlot || rawSlot === "mobile") {
+        const mob = this.mobileSessions.get(reqTargetNick);
+        if (mob) {
+          return { slot: "mobile", nickname: reqTargetNick, session: mob };
+        }
+      }
+      if ((!rawSlot || rawSlot === "desktop") && this.desktop.enrolled) {
+        const dNick = String(this.desktop.nickname || "").trim().toLowerCase();
+        if (dNick === reqTargetNick) {
+          return { slot: "desktop", nickname: dNick, session: this.desktop };
+        }
+      }
+      return null;
+    }
+
+    if (rawSlot === "mobile") {
+      const mob = this.mobileSessions.get(this.primaryMobileNickname);
+      if (mob) {
+        return { slot: "mobile", nickname: this.primaryMobileNickname, session: mob };
+      }
+      return null;
+    }
+    if (rawSlot === "desktop" && this.desktop.enrolled) {
+      return {
+        slot: "desktop",
+        nickname: String(this.desktop.nickname || "desktop").trim().toLowerCase(),
+        session: this.desktop,
+      };
+    }
+    return null;
   }
 
-  snapshotDevices() {
+  snapshotNamedMobileDevices(nowMs = Date.now()) {
+    return Array.from(this.mobileSessions.values())
+      .sort((a, b) => a.nickname.localeCompare(b.nickname))
+      .map((s) => {
+        const live = this._isLiveSession(s, nowMs);
+        return {
+          nickname: s.nickname,
+          device_id: s.device_id,
+          subslot_device_id: s.subslot_device_id,
+          device_spki_sha256: s.device_spki_sha256,
+          platform: s.platform,
+          device_profile: s.device_profile,
+          online: live,
+          ws_connected: live,
+          disconnected_by_user: Boolean(s.disconnected_by_user),
+          bg_display_active: Boolean(live && s.bg_display_active),
+          disconnect_epoch: s.disconnect_epoch,
+          takeover_epoch: s.takeover_epoch,
+          last_seen_ms: s.last_seen_ms,
+        };
+      });
+  }
+
+  snapshotDevices(nowMs = Date.now()) {
     const prim = this.mobileSessions.get(this.primaryMobileNickname);
-    const mobOnline = Boolean(prim && prim.online && !prim.disconnected_by_user);
+    const mobOnline = this._isLiveSession(prim, nowMs);
     const mobDisc = Boolean(prim?.disconnected_by_user);
     const mobPlat = prim?.platform || "android";
     const mobEntry = {
@@ -795,6 +916,7 @@ export class ChaosEdgeParityState {
     }
 
     const desk = this.desktop;
+    const deskOnline = desk.enrolled ? this._isLiveSession(desk, nowMs) : false;
     const deskEntry = !desk.enrolled
       ? {
           slot: "desktop",
@@ -815,23 +937,23 @@ export class ChaosEdgeParityState {
           nickname: desk.nickname || "desktop",
           platform: desk.platform || "linux",
           paired: true,
-          status: desk.online ? "online" : (desk.disconnected_by_user ? "disconnected" : "offline"),
-          online: Boolean(desk.online && !desk.disconnected_by_user),
-          ws_connected: Boolean(desk.online && !desk.disconnected_by_user),
+          status: deskOnline ? "online" : (desk.disconnected_by_user ? "disconnected" : "offline"),
+          online: deskOnline,
+          ws_connected: deskOnline,
           last_seen_ms: desk.last_seen_ms || 0,
           disconnected_by_user: Boolean(desk.disconnected_by_user),
           device_id: desk.device_id || "",
           capabilities: [...DEFAULT_DESKTOP_CAPABILITIES],
-          readiness: { platform: desk.platform || "linux", background_ready: Boolean(desk.online) },
+          readiness: { platform: desk.platform || "linux", background_ready: deskOnline },
           ...(desk.device_spki_sha256 ? { device_spki_sha256: desk.device_spki_sha256 } : {}),
         };
 
     return [mobEntry, deskEntry];
   }
 
-  snapshotFleet() {
+  snapshotFleet(nowMs = Date.now()) {
     const peers = [];
-    for (const s of this.snapshotNamedMobileDevices()) {
+    for (const s of this.snapshotNamedMobileDevices(nowMs)) {
       peers.push({
         device_id: s.device_id || `slot:mobile:${s.nickname}`,
         slot: "mobile",
@@ -852,7 +974,7 @@ export class ChaosEdgeParityState {
       });
     }
     if (this.desktop.enrolled) {
-      const deskUp = Boolean(this.desktop.online && !this.desktop.disconnected_by_user);
+      const deskUp = this._isLiveSession(this.desktop, nowMs);
       peers.push({
         device_id: this.desktop.device_id || `slot:desktop:${this.desktop.nickname}`,
         slot: "desktop",
@@ -970,9 +1092,15 @@ export async function handleEdgeParityRequest(request, env, state) {
   }
 
   const nowMs = Date.now();
+  const envTtl = Number(env?.CHAOS_HEARTBEAT_TTL_MS);
+  if (Number.isFinite(envTtl) && envTtl > 0) {
+    state.heartbeatTtlMs = Math.min(Math.max(envTtl, 1000), 300_000);
+  } else {
+    state.heartbeatTtlMs = DEFAULT_HEARTBEAT_TTL_MS;
+  }
 
   if (path === "/health" && method === "GET") {
-    const active = state._activeMobileSessions();
+    const active = state._activeMobileSessions(nowMs);
     return jsonResponse(200, {
       ok: true,
       version: PROTOCOL_VERSION,
@@ -986,17 +1114,17 @@ export async function handleEdgeParityRequest(request, env, state) {
       phone_connected: active.length > 0,
       mobile_count: active.length,
       mobile_nicknames: active.map((s) => s.nickname),
-      desktop_online: Boolean(state.desktop.online && !state.desktop.disconnected_by_user),
-      devices: state.snapshotDevices(),
-      named_devices: state.snapshotNamedMobileDevices(),
-      fleet: state.snapshotFleet(),
+      desktop_online: Boolean(state.desktop.enrolled && state._isLiveSession(state.desktop, nowMs)),
+      devices: state.snapshotDevices(nowMs),
+      named_devices: state.snapshotNamedMobileDevices(nowMs),
+      fleet: state.snapshotFleet(nowMs),
       legacy_goal_enabled: false,
       agent_configured: false,
     });
   }
 
   if (path === "/devices" && method === "GET") {
-    const active = state._activeMobileSessions();
+    const active = state._activeMobileSessions(nowMs);
     return jsonResponse(200, {
       ok: true,
       relay_version: versionMeta.relayVersion,
@@ -1005,9 +1133,9 @@ export async function handleEdgeParityRequest(request, env, state) {
       server_time_ms: nowMs,
       mobile_count: active.length,
       mobile_nicknames: active.map((s) => s.nickname),
-      devices: state.snapshotDevices(),
-      named_devices: state.snapshotNamedMobileDevices(),
-      fleet: state.snapshotFleet(),
+      devices: state.snapshotDevices(nowMs),
+      named_devices: state.snapshotNamedMobileDevices(nowMs),
+      fleet: state.snapshotFleet(nowMs),
     });
   }
 
@@ -1152,78 +1280,119 @@ export async function handleEdgeParityRequest(request, env, state) {
       relay_version: versionMeta.relayVersion,
       relay_commit_sha: versionMeta.relayCommitSha,
       server_time_ms: nowMs,
-      devices: state.snapshotDevices(),
-      named_devices: state.snapshotNamedMobileDevices(),
-      fleet: state.snapshotFleet(),
+      devices: state.snapshotDevices(nowMs),
+      named_devices: state.snapshotNamedMobileDevices(nowMs),
+      fleet: state.snapshotFleet(nowMs),
     });
   }
 
   if (path === "/devices/rename" && method === "POST") {
-    const targetNick = String(body.target_nickname || "").trim().toLowerCase();
     const newNick = String(body.new_nickname ?? body.nickname ?? "").trim().toLowerCase();
     if (!NICKNAME_RE.test(newNick) || RESERVED_NICKNAMES.has(newNick)) {
       return jsonResponse(400, { ok: false, error_code: "NICKNAME_INVALID", error: "Invalid or reserved new_nickname" });
     }
-    const sess = state.mobileSessions.get(targetNick);
-    if (!sess) {
+    const target = state.resolveDeviceTarget(body, { useNicknameFallback: false });
+    if (target && target.error) {
+      return jsonResponse(target.status || 400, { ok: false, error_code: target.error, error: `Invalid slot` });
+    }
+    if (!target) {
+      const label = String(body.device_id || body.target_nickname || body.slot || "").trim();
       return jsonResponse(404, {
         ok: false,
         error_code: "UNKNOWN_DEVICE_TARGET",
-        error: `Unknown mobile device target '${targetNick}'`,
+        error: `Unknown device target '${label}'`,
       });
     }
+    const oldNick = target.nickname;
+    if (target.slot === "desktop") {
+      if (newNick !== oldNick && state.mobileSessions.has(newNick)) {
+        return jsonResponse(409, { ok: false, error_code: "NICKNAME_CONFLICT", error: `Nickname '${newNick}' already assigned` });
+      }
+      state.desktop.nickname = newNick;
+      return jsonResponse(200, {
+        ok: true,
+        slot: "desktop",
+        device_id: state.desktop.device_id || `slot:desktop:${newNick}`,
+        nickname: newNick,
+        relay_version: versionMeta.relayVersion,
+        server_time_ms: nowMs,
+        devices: state.snapshotDevices(nowMs),
+        named_devices: state.snapshotNamedMobileDevices(nowMs),
+        fleet: state.snapshotFleet(nowMs),
+      });
+    }
+    const sess = target.session;
     if (
-      (newNick !== targetNick && state.mobileSessions.has(newNick)) ||
+      (newNick !== oldNick && state.mobileSessions.has(newNick)) ||
       (state.desktop.enrolled && state.desktop.nickname === newNick)
     ) {
       return jsonResponse(409, { ok: false, error_code: "NICKNAME_CONFLICT", error: `Nickname '${newNick}' already assigned` });
     }
-    state.mobileSessions.delete(targetNick);
+    state.mobileSessions.delete(oldNick);
     sess.nickname = newNick;
-    sess.last_seen_ms = nowMs;
     state.mobileSessions.set(newNick, sess);
-    if (state.primaryMobileNickname === targetNick) {
+    if (state.primaryMobileNickname === oldNick) {
       state.primaryMobileNickname = newNick;
     }
     for (const lease of state.leases.values()) {
-      if (lease.target_nickname === targetNick) {
+      if (lease.target_nickname === oldNick) {
         lease.target_nickname = newNick;
       }
     }
     return jsonResponse(200, {
       ok: true,
       slot: "mobile",
+      device_id: sess.device_id || `slot:mobile:${newNick}`,
       nickname: newNick,
       relay_version: versionMeta.relayVersion,
       server_time_ms: nowMs,
-      devices: state.snapshotDevices(),
-      named_devices: state.snapshotNamedMobileDevices(),
-      fleet: state.snapshotFleet(),
+      devices: state.snapshotDevices(nowMs),
+      named_devices: state.snapshotNamedMobileDevices(nowMs),
+      fleet: state.snapshotFleet(nowMs),
     });
   }
 
   if (path === "/devices/disconnect" && method === "POST") {
-    const targetNick = String(body.target_nickname || body.nickname || "").trim().toLowerCase();
-    const sess = state.mobileSessions.get(targetNick);
-    if (!sess) {
+    const action = String(body.action || "disconnect").trim().toLowerCase();
+    if (action !== "disconnect" && action !== "reconnect") {
+      return jsonResponse(400, { ok: false, error_code: "INVALID_ACTION", error: `Invalid action '${action}'` });
+    }
+    const target = state.resolveDeviceTarget(body, { useNicknameFallback: true });
+    if (target && target.error) {
+      return jsonResponse(target.status || 400, { ok: false, error_code: target.error, error: `Invalid slot` });
+    }
+    if (!target) {
+      const label = String(body.device_id || body.target_nickname || body.nickname || body.slot || "").trim();
       return jsonResponse(404, {
         ok: false,
         error_code: "UNKNOWN_DEVICE_TARGET",
-        error: `Unknown mobile device target '${targetNick}'`,
+        error: `Unknown device target '${label}'`,
       });
     }
-    sess.online = false;
-    sess.disconnected_by_user = true;
-    sess.disconnect_epoch += 1;
-    sess.last_seen_ms = nowMs;
+    const sess = target.session;
+    if (action === "reconnect") {
+      sess.disconnected_by_user = false;
+    } else {
+      sess.online = false;
+      sess.disconnected_by_user = true;
+      if (target.slot === "mobile") {
+        sess.disconnect_epoch = (sess.disconnect_epoch || 0) + 1;
+      }
+      sess.last_seen_ms = nowMs;
+    }
     return jsonResponse(200, {
       ok: true,
-      disconnected_nickname: targetNick,
-      disconnect_epoch: sess.disconnect_epoch,
+      slot: target.slot,
+      device_id: sess.device_id || `slot:${target.slot}:${target.nickname}`,
+      action,
+      disconnected_nickname: action === "disconnect" ? target.nickname : "",
+      nickname: target.nickname,
+      disconnected_by_user: Boolean(sess.disconnected_by_user),
+      disconnect_epoch: target.slot === "mobile" ? (sess.disconnect_epoch || 0) : 0,
       relay_version: versionMeta.relayVersion,
-      devices: state.snapshotDevices(),
-      named_devices: state.snapshotNamedMobileDevices(),
-      fleet: state.snapshotFleet(),
+      devices: state.snapshotDevices(nowMs),
+      named_devices: state.snapshotNamedMobileDevices(nowMs),
+      fleet: state.snapshotFleet(nowMs),
     });
   }
 
