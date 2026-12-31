@@ -128,6 +128,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     private final java.util.concurrent.ConcurrentHashMap<Integer, FlagSecureCacheEntry> flagSecureCache =
             new java.util.concurrent.ConcurrentHashMap<>();
+    private final AtomicLong flagSecureGeneration = new AtomicLong(0L);
 
     private static final Pattern SAFE_PKG_OR_COMP = Pattern.compile("^[A-Za-z0-9._]+(/[A-Za-z0-9._$]+)?$");
     private static final Pattern SAFE_URI = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*://[^\\s]+$");
@@ -217,7 +218,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return hasValidStreamCampaignLease(req.optJSONObject("campaign_lease"), nowMs);
     }
 
-    private static boolean hasValidStreamCampaignLease(JSONObject leaseObj, long nowMs) {
+    static boolean hasValidStreamCampaignLease(JSONObject leaseObj, long nowMs) {
         if (leaseObj == null) {
             return false;
         }
@@ -1808,7 +1809,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     }
                 }
                 int reqFps = req.optInt("requested_fps", 30);
-                if (reqFps != 30 && reqFps != 60 && reqFps != 90 && reqFps != 120) {
+                if (!((reqFps >= 1 && reqFps <= 30) || reqFps == 60 || reqFps == 90 || reqFps == 120)) {
                     return errWithCode(cmd, "ERR_UNSUPPORTED_FPS", "Unsupported FPS tier: " + reqFps);
                 }
                 String projToken = req.optString("projection_token_id", "").trim();
@@ -2049,6 +2050,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 String action = req.optString("action", "tap").trim().toLowerCase(Locale.ROOT);
                 JSONObject subRes;
                 if ("text".equals(action) || "type".equals(action)) {
+                    invalidateFlagSecureCache(displayId);
                     String text = req.optString("text", "");
                     JSONObject typeReq = new JSONObject()
                             .put("cmd", "type")
@@ -2059,8 +2061,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             .put("press_enter", req.optBoolean("press_enter", false));
                     propagateOwnerPolicy(typeReq, req);
                     subRes = dispatchCommand("type", typeReq);
-                } else if ("key".equals(action) || "back".equals(action) || "home".equals(action)
-                        || "recents".equals(action) || "enter".equals(action) || "delete".equals(action)) {
+                } else if ("key".equals(action) || "hotkey".equals(action) || "back".equals(action)
+                        || "home".equals(action) || "recents".equals(action)
+                        || "enter".equals(action) || "delete".equals(action)) {
+                    invalidateFlagSecureCache(displayId);
                     String keyCode;
                     switch (action) {
                         case "back":
@@ -2260,13 +2264,14 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     }
 
     private void invalidateFlagSecureCache(int displayId) {
+        flagSecureGeneration.incrementAndGet();
         flagSecureCache.remove(displayId);
     }
 
     /**
      * Reads actual FLAG_SECURE state from WindowManager for the target display (never trusts caller input),
      * with a 500 ms monotonic TTL cache invalidated on input/window transitions (#402).
-     * Strictly fails closed (`true`) on timeout, non-zero exit, empty output, or exception (never caches stale false).
+     * Stamps pre-exec monotonic time and generation token to prevent invalidation races; strictly fails closed (`true`).
      */
     private boolean isDisplayFlagSecure(int displayId) {
         long nowMs = SystemClock.elapsedRealtime();
@@ -2274,6 +2279,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         if (cached != null && nowMs >= cached.checkedElapsedMs && (nowMs - cached.checkedElapsedMs) < FLAG_SECURE_CACHE_TTL_MS) {
             return cached.secure;
         }
+        long startGen = flagSecureGeneration.get();
+        long startElapsed = SystemClock.elapsedRealtime();
         try {
             ProcResult pr = execProcessResult(Arrays.asList("/system/bin/dumpsys", "window", "windows"), 3_000L);
             if (pr == null || pr.timedOut || pr.exitCode != 0 || pr.output == null || pr.output.trim().isEmpty()) {
@@ -2281,7 +2288,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 return true;
             }
             boolean secure = parseDumpsysDisplayFlagSecure(pr.output, displayId);
-            flagSecureCache.put(displayId, new FlagSecureCacheEntry(secure, SystemClock.elapsedRealtime()));
+            if (flagSecureGeneration.get() == startGen) {
+                flagSecureCache.put(displayId, new FlagSecureCacheEntry(secure, startElapsed));
+            }
             return secure;
         } catch (Throwable ignored) {
             flagSecureCache.remove(displayId);
@@ -2291,14 +2300,28 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
     /**
      * Captures Display 0 via uid-2000 `/system/bin/screencap -p` (argv-array, zero MediaProjection popups per ADR-003),
-     * downscales to fit [maxShort, maxLong], and encodes compact JPEG (#402).
+     * downscales with bounded pre-decode `inJustDecodeBounds`, and encodes compact JPEG (#402).
      */
     private JSONObject captureMainDisplayJpegJson(int maxShort, int maxLong, int quality) throws Exception {
         byte[] pngBytes = execProcessBytes(Arrays.asList("/system/bin/screencap", "-p"), 3_000L, 16 * 1024 * 1024);
         if (pngBytes == null || pngBytes.length == 0) {
             return errWithCode("screenshot", "CAPTURE_ERROR", "Display 0 screencap returned empty output.");
         }
-        Bitmap raw = android.graphics.BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length);
+        android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length, bounds);
+        int origW = bounds.outWidth;
+        int origH = bounds.outHeight;
+        if (origW <= 0 || origH <= 0) {
+            return errWithCode("screenshot", "CAPTURE_ERROR", "Failed reading Display 0 screencap dimensions.");
+        }
+        int sample = 1;
+        while ((origW / sample) > 2560 || (origH / sample) > 2560) {
+            sample *= 2;
+        }
+        android.graphics.BitmapFactory.Options decodeOpts = new android.graphics.BitmapFactory.Options();
+        decodeOpts.inSampleSize = sample;
+        Bitmap raw = android.graphics.BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length, decodeOpts);
         if (raw == null) {
             return errWithCode("screenshot", "CAPTURE_ERROR", "Failed decoding Display 0 screencap image.");
         }
@@ -2328,8 +2351,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     .put("ok", true)
                     .put("width", scaled.getWidth())
                     .put("height", scaled.getHeight())
-                    .put("orig_width", rw)
-                    .put("orig_height", rh)
+                    .put("orig_width", origW)
+                    .put("orig_height", origH)
                     .put("format", "jpeg")
                     .put("jpeg_base64", Base64.encodeToString(jpeg, Base64.NO_WRAP));
         } finally {
@@ -2348,6 +2371,18 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             proc = new ProcessBuilder(argv).redirectErrorStream(false).start();
             final Process pRef = proc;
             final ByteArrayOutputStream out = new ByteArrayOutputStream();
+            final java.util.concurrent.atomic.AtomicBoolean truncated = new java.util.concurrent.atomic.AtomicBoolean(false);
+            Thread stderrDrain = new Thread(() -> {
+                try (InputStream es = pRef.getErrorStream()) {
+                    byte[] sink = new byte[4096];
+                    while (es.read(sink) >= 0) {
+                        // Drain stderr so child never deadlocks on a full pipe buffer.
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, "chaos-screencap-err");
+            stderrDrain.setDaemon(true);
+            stderrDrain.start();
             Thread reader = new Thread(() -> {
                 try (InputStream is = pRef.getInputStream()) {
                     byte[] buf = new byte[16384];
@@ -2355,6 +2390,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     int total = 0;
                     while ((n = is.read(buf)) >= 0) {
                         if (total + n > maxBytes) {
+                            truncated.set(true);
+                            pRef.destroyForcibly();
                             break;
                         }
                         out.write(buf, 0, n);
@@ -2369,10 +2406,12 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             if (!finished) {
                 proc.destroyForcibly();
                 reader.join(250L);
+                stderrDrain.join(150L);
                 return null;
             }
             reader.join(500L);
-            if (proc.exitValue() != 0) {
+            stderrDrain.join(250L);
+            if (truncated.get() || proc.exitValue() != 0) {
                 return null;
             }
             return out.toByteArray();

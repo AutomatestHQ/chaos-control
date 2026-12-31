@@ -884,9 +884,7 @@ class DesktopOsInputInjector:
             raw_kc = str(event.get("keycode") or "").strip()
             if raw_kc:
                 key_name = _ANDROID_KEYCODE_TO_DESKTOP_KEY.get(raw_kc, raw_kc)
-        raw_mods: list[str] = []
-        if isinstance(event.get("modifiers"), (list, tuple)):
-            raw_mods.extend(str(m) for m in event["modifiers"])
+        raw_mods: list[str] = list(_normalize_modifiers(event.get("modifiers")))
         for flag_key, mod_name in (
             ("ctrl", "ctrl"),
             ("alt", "alt"),

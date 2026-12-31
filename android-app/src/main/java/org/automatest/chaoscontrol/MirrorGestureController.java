@@ -104,7 +104,10 @@ final class MirrorGestureController {
     private long multiDownMs = 0L;
     private float multiDownCentroidX = 0f;
     private float multiDownCentroidY = 0f;
+    private float initialTwoFingerSpanPx = 0f;
     private boolean multiMovedPastSlop = false;
+    private double scrollAccumX = 0.0;
+    private double scrollAccumY = 0.0;
 
     void setTrackpadMode(boolean enabled) {
         this.trackpadMode = enabled;
@@ -167,6 +170,9 @@ final class MirrorGestureController {
         activeDoubleTapDrag = false;
         maxPointersInGesture = 1;
         multiMovedPastSlop = false;
+        initialTwoFingerSpanPx = 0f;
+        scrollAccumX = 0.0;
+        scrollAccumY = 0.0;
     }
 
     /**
@@ -190,6 +196,10 @@ final class MirrorGestureController {
      * Called on ACTION_POINTER_DOWN for 2-finger or 3-finger gestures.
      */
     void onPointerDown(int pointerCount, float centroidX, float centroidY, long nowMs) {
+        onPointerDown(pointerCount, centroidX, centroidY, 0f, nowMs);
+    }
+
+    void onPointerDown(int pointerCount, float centroidX, float centroidY, float spanPx, long nowMs) {
         pendingDoubleTapDrag = false;
         activeDoubleTapDrag = false;
         if (pointerCount > maxPointersInGesture) {
@@ -199,8 +209,18 @@ final class MirrorGestureController {
             multiDownMs = nowMs;
             multiDownCentroidX = centroidX;
             multiDownCentroidY = centroidY;
+            initialTwoFingerSpanPx = Math.max(0f, spanPx);
             multiMovedPastSlop = false;
+            scrollAccumX = 0.0;
+            scrollAccumY = 0.0;
         }
+    }
+
+    boolean isParallelTwoFingerScroll(float currentSpanPx, float slopPx) {
+        if (initialTwoFingerSpanPx <= 0f || currentSpanPx <= 0f) {
+            return true;
+        }
+        return Math.abs(currentSpanPx - initialTwoFingerSpanPx) <= Math.max(8f, slopPx * 0.75f);
     }
 
     /**
@@ -252,12 +272,16 @@ final class MirrorGestureController {
             return GestureEvent.none();
         }
         double sign = naturalScroll ? -1.0 : 1.0;
-        double scaledDx = deltaX * 2.2 * sign;
-        double scaledDy = deltaY * 2.2 * sign;
-        if (Math.abs(scaledDx) < 4.0 && Math.abs(scaledDy) < 4.0) {
+        scrollAccumX += deltaX * 2.2 * sign;
+        scrollAccumY += deltaY * 2.2 * sign;
+        if (Math.abs(scrollAccumX) < 4.0 && Math.abs(scrollAccumY) < 4.0) {
             return GestureEvent.none();
         }
-        return GestureEvent.scroll(cursorNormX, cursorNormY, scaledDx, scaledDy);
+        double emitDx = scrollAccumX;
+        double emitDy = scrollAccumY;
+        scrollAccumX = 0.0;
+        scrollAccumY = 0.0;
+        return GestureEvent.scroll(cursorNormX, cursorNormY, emitDx, emitDy);
     }
 
     /**
@@ -271,6 +295,9 @@ final class MirrorGestureController {
         maxPointersInGesture = 1;
         multiDownMs = 0L;
         multiMovedPastSlop = false;
+        initialTwoFingerSpanPx = 0f;
+        scrollAccumX = 0.0;
+        scrollAccumY = 0.0;
         if (scalingOccurred || moved || elapsed < 0L || elapsed > MULTI_FINGER_TAP_MAX_MS) {
             return GestureEvent.none();
         }

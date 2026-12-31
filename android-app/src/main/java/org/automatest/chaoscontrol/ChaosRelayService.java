@@ -1850,14 +1850,6 @@ public final class ChaosRelayService extends Service {
                                                     + (parsedDisplayId >= 0 ? (" (display-" + parsedDisplayId + ")") : " (bg)")
                                                     + ".");
                                 }
-                                if ("stream.start".equals(type)) {
-                                    screenWakePolicy.onSessionStart(
-                                            "stream.start",
-                                            cfg.keepScreenAwakeDuringSession(),
-                                            cfg.wakeScreenForSession(),
-                                            System.currentTimeMillis(),
-                                            ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
-                                }
                                 JSONObject res;
                                 JSONObject cleanStreamMsg = new JSONObject(streamMsg.toString());
                                 stripUntrustedOriginFlags(cleanStreamMsg);
@@ -1914,6 +1906,13 @@ public final class ChaosRelayService extends Service {
                                         && res != null
                                         && res.optBoolean("ok", false)
                                         && streamMsg.optBoolean("viewer_visible", true)) {
+                                    // Acquire wake hold ONLY after authenticated stream.start succeeds with visible viewer (#402).
+                                    screenWakePolicy.onSessionStart(
+                                            "stream.start",
+                                            cfg.keepScreenAwakeDuringSession(),
+                                            cfg.wakeScreenForSession(),
+                                            System.currentTimeMillis(),
+                                            ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
                                     int negotiatedFps = res.optInt("target_fps", streamMsg.optInt("requested_fps", 30));
                                     startStreamFramePump(
                                             mgr,
@@ -1926,9 +1925,6 @@ public final class ChaosRelayService extends Service {
                                             parsedDisplayId,
                                             streamMsg.optInt("max_width", 720),
                                             streamMsg.optInt("quality", 65));
-                                } else if ("stream.start".equals(type)
-                                        && (res == null || !res.optBoolean("ok", false))) {
-                                    screenWakePolicy.onSessionEnd("stream_start_failed");
                                 } else if ("stream.stop".equals(type)
                                         && res != null
                                         && res.optBoolean("ok", false)
@@ -1938,9 +1934,6 @@ public final class ChaosRelayService extends Service {
                                     screenWakePolicy.onSessionEnd("stream.stop");
                                 }
                             } catch (Throwable t) {
-                                if ("stream.start".equals(type)) {
-                                    screenWakePolicy.onSessionEnd("stream_start_error");
-                                }
                                 String errMsg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
                                 Log.w(LOG_TAG, "Stream control " + type + " failed: " + errMsg);
                                 mgr.appendLog(

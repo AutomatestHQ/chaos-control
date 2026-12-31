@@ -91,7 +91,7 @@ public final class SliceCStateMachineDriver {
         check(livePres.surface == MirrorTelemetryModel.ErrorSurface.NONE && !livePres.dimCanvasAndBlockTouch, "live -> clean canvas");
 
         // Zero leaked protocol enums in human status copy
-        String liveSummary = MirrorTelemetryModel.humanStatusSummary(MirrorTelemetryModel.StatusState.LIVE, "rog", false);
+        String liveSummary = MirrorTelemetryModel.humanStatusSummary(MirrorTelemetryModel.StatusState.LIVE, "workstation", false);
         check(!liveSummary.contains("STREAMING_ZERO_BFRAME") && !liveSummary.contains("epoch"), "no leaked protocol enum");
 
         // Platform-adaptive rail & More sheet
@@ -158,9 +158,20 @@ public final class SliceCStateMachineDriver {
         MirrorGestureController.GestureEvent threeTap = gc.onMultiTouchUp(6_110L, false);
         check(threeTap.type == MirrorGestureController.ActionType.MIDDLE_CLICK, "3-finger tap -> MIDDLE_CLICK");
 
-        gc.onPointerDown(2, 500f, 500f, 7_000L);
+        gc.onPointerDown(2, 500f, 500f, 200f, 7_000L);
+        check(gc.isParallelTwoFingerScroll(205f, 15f), "small span delta allows parallel scroll");
+        check(!gc.isParallelTwoFingerScroll(260f, 15f), "large span delta blocks scroll during pinch");
         MirrorGestureController.GestureEvent scr = gc.onTwoFingerScrollMove(500f, 540f, 0f, 40f, 15f);
         check(scr.type == MirrorGestureController.ActionType.SCROLL && scr.deltaY < 0.0, "2-finger natural scroll");
+        // Sub-4px slow scroll deltas accumulate and emit without stalling
+        MirrorGestureController.GestureEvent slow1 = gc.onTwoFingerScrollMove(500f, 541f, 0f, 1f, 15f);
+        MirrorGestureController.GestureEvent slow2 = gc.onTwoFingerScrollMove(500f, 542f, 0f, 1f, 15f);
+        check(slow1.type == MirrorGestureController.ActionType.NONE && slow2.type == MirrorGestureController.ActionType.SCROLL,
+                "slow sub-4px 2F scroll accumulates and emits");
+        // Reconnecting over a stale frame keeps input blocked
+        MirrorTelemetryModel.ErrorPresentation connStale =
+                MirrorTelemetryModel.resolveErrorPresentation(MirrorTelemetryModel.StatusState.CONNECTING, true);
+        check(connStale.dimCanvasAndBlockTouch, "CONNECTING on stale frame keeps touch blocked");
 
         // 4. OwnerPolicy stream lifecycle metadata exemption (#402)
         OwnerPolicy op = new OwnerPolicy(Arrays.asList("com.example.bank"), true);
@@ -264,7 +275,7 @@ public final class SliceCStateMachineDriver {
         self.assertEqual(len(recorded_argvs), 2)
         self.assertNotEqual(recorded_argvs[0][2:4], recorded_argvs[1][2:4])
 
-        # Key with Android numeric keycode + boolean modifiers (previously ignored!)
+        # Key with Android numeric keycode + boolean modifiers AND string modifiers ("ctrl+alt")
         recorded_argvs.clear()
         res_key = inj.inject({
             "action": "key",
@@ -274,6 +285,15 @@ public final class SliceCStateMachineDriver {
         })
         self.assertTrue(res_key["ok"])
         self.assertIn("Control_L+Alt_L+Escape", recorded_argvs[-1][-1])
+
+        recorded_argvs.clear()
+        res_str_mod = inj.inject({
+            "action": "hotkey",
+            "key": "c",
+            "modifiers": "ctrl+shift",
+        })
+        self.assertTrue(res_str_mod["ok"])
+        self.assertIn("Control_L+Shift_L+c", recorded_argvs[-1][-1])
 
     def test_03_android_host_and_mirror_contract_wiring(self) -> None:
         bg_src = (ANDROID_JAVA_DIR / "ChaosBgUserService.java").read_text(encoding="utf-8")

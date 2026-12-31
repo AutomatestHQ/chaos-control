@@ -97,6 +97,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private final AtomicBoolean decodeInFlight = new AtomicBoolean(false);
     private final AtomicLong secureSurfaceEpoch = new AtomicLong(0L);
     private final List<Button> neutralButtons = new ArrayList<>();
+    private final List<AlertDialog> openDialogs = new ArrayList<>();
     private final CaliberAsyncAction retryAction = CaliberAsyncAction.forRetry();
     private final MirrorTelemetryModel telemetryModel = new MirrorTelemetryModel();
     private final MirrorGestureController gestureController = new MirrorGestureController();
@@ -352,6 +353,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         }
         pendingStreamStart = false;
         certProvisioningInFlight = false;
+        dismissOpenDialogs();
         ChaosRelayService.setStreamListener(null);
         if (streamingActive) {
             sendStreamStop(false);
@@ -361,6 +363,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     @Override
     protected void onDestroy() {
+        dismissOpenDialogs();
         retryAction.detach();
         activeRetryToken = -1L;
         uiHandler.removeCallbacksAndMessages(null);
@@ -630,16 +633,24 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         filesBtn = makeRailButton("Files", fittsMinPx, v -> showFilesBottomSheet());
 
         if (isAndroidTarget()) {
-            // Android target: direct 1-tap Back / Home / Recents visible without scrolling!
+            // Dedicated non-scrolling Android 3-key nav bar (48dp targets, zero overflow in Portrait or Landscape).
             androidNavCluster = new LinearLayout(this);
             androidNavCluster.setOrientation(LinearLayout.HORIZONTAL);
             androidNavCluster.setGravity(Gravity.CENTER);
-            navBackBtn = makeCompactNavButton("◀", "Back", fittsMinPx, v -> sendAndroidGlobalKey("back", "4"));
-            navHomeBtn = makeCompactNavButton("●", "Home", fittsMinPx, v -> sendAndroidGlobalKey("home", "3"));
-            navRecentsBtn = makeCompactNavButton("▢", "Recents", fittsMinPx, v -> sendAndroidGlobalKey("recents", "187"));
+            navBackBtn = makeCompactNavButton("◀ Back", "Back", fittsMinPx, v -> sendAndroidGlobalKey("back", "4"));
+            navHomeBtn = makeCompactNavButton("● Home", "Home", fittsMinPx, v -> sendAndroidGlobalKey("home", "3"));
+            navRecentsBtn = makeCompactNavButton("▢ Recents", "Recents", fittsMinPx, v -> sendAndroidGlobalKey("recents", "187"));
             androidNavCluster.addView(navBackBtn);
             androidNavCluster.addView(navHomeBtn);
             androidNavCluster.addView(navRecentsBtn);
+            workspaceLayout.addView(androidNavCluster);
+
+            displayOrNavBtn = makeRailButton("Display", fittsMinPx, v -> {
+                androidUseBackgroundDisplay = !androidUseBackgroundDisplay;
+                displayOrNavBtn.setText(androidUseBackgroundDisplay ? "BG Disp" : "Display");
+                sendStreamStart();
+            });
+            CaliberPressFeedback.lockMinWidthForLabels(displayOrNavBtn, fittsMinPx, "Display", "BG Disp");
         } else {
             displayOrNavBtn = makeRailButton("Display", fittsMinPx, v -> showDisplayPickerDialog());
         }
@@ -649,11 +660,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         actionRail.addView(modeToggleBtn);
         actionRail.addView(keyboardBtn);
         actionRail.addView(filesBtn);
-        if (isAndroidTarget() && androidNavCluster != null) {
-            actionRail.addView(androidNavCluster);
-        } else if (displayOrNavBtn != null) {
-            actionRail.addView(displayOrNavBtn);
-        }
+        actionRail.addView(displayOrNavBtn);
         actionRail.addView(moreBtn);
 
         workspaceLayout.addView(actionRail);
@@ -675,13 +682,25 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             ccLp.setMarginEnd(dp(6));
             canvasContainer.setLayoutParams(ccLp);
 
+            if (androidNavCluster != null) {
+                androidNavCluster.setOrientation(LinearLayout.VERTICAL);
+                LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
+                        dp(64), LinearLayout.LayoutParams.MATCH_PARENT);
+                navLp.setMarginEnd(dp(4));
+                androidNavCluster.setLayoutParams(navLp);
+                for (int i = 0; i < androidNavCluster.getChildCount(); i++) {
+                    View child = androidNavCluster.getChildAt(i);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+                    lp.topMargin = i == 0 ? 0 : dp(4);
+                    child.setLayoutParams(lp);
+                }
+            }
+
             actionRail.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(
                     dp(76), LinearLayout.LayoutParams.MATCH_PARENT);
             actionRail.setLayoutParams(railLp);
-            if (androidNavCluster != null) {
-                androidNavCluster.setOrientation(LinearLayout.VERTICAL);
-            }
             for (int i = 0; i < actionRail.getChildCount(); i++) {
                 View child = actionRail.getChildAt(i);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -696,18 +715,29 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             ccLp.bottomMargin = dp(6);
             canvasContainer.setLayoutParams(ccLp);
 
+            if (androidNavCluster != null) {
+                androidNavCluster.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, fittsMinPx);
+                navLp.bottomMargin = dp(4);
+                androidNavCluster.setLayoutParams(navLp);
+                for (int i = 0; i < androidNavCluster.getChildCount(); i++) {
+                    View child = androidNavCluster.getChildAt(i);
+                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                            0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+                    lp.setMarginStart(i == 0 ? 0 : dp(4));
+                    child.setLayoutParams(lp);
+                }
+            }
+
             actionRail.setOrientation(LinearLayout.HORIZONTAL);
             LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, fittsMinPx);
             actionRail.setLayoutParams(railLp);
-            if (androidNavCluster != null) {
-                androidNavCluster.setOrientation(LinearLayout.HORIZONTAL);
-            }
             for (int i = 0; i < actionRail.getChildCount(); i++) {
                 View child = actionRail.getChildAt(i);
-                float weight = (child == androidNavCluster) ? 1.8f : 1f;
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        0, LinearLayout.LayoutParams.MATCH_PARENT, weight);
+                        0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
                 lp.setMarginStart(i == 0 ? 0 : dp(4));
                 child.setLayoutParams(lp);
             }
@@ -782,7 +812,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             return;
         }
         final String[] labels = new String[]{"Display 0 (Primary)", "Display 1", "Display 2"};
-        AlertDialog.Builder builder = createCaliberDialogBuilder("Select Display");
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        AlertDialog.Builder builder = createCaliberDialogBuilder("Select Display", dialogRef);
         builder.setSingleChoiceItems(labels, Math.max(0, Math.min(2, activeDisplayIndex)), (d, which) -> {
             activeDisplayIndex = which;
             d.dismiss();
@@ -790,7 +821,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             sendStreamStart();
         });
         builder.setNegativeButton("Cancel", null);
-        showCaliberDialog(builder.create());
+        showCaliberDialog(builder.create(), dialogRef);
     }
 
     /**
@@ -801,11 +832,12 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             return;
         }
         performMirrorHaptic(filesBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
-        AlertDialog.Builder builder = createCaliberDialogBuilder("Files • " + targetNickname);
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        AlertDialog.Builder builder = createCaliberDialogBuilder("Files • " + targetNickname, dialogRef);
         builder.setMessage("Cross-OS E2EE file transfer session ready for " + targetNickname
                 + " (" + formatShortOsBadge(targetPlatform) + ").");
         builder.setPositiveButton("Close", null);
-        showCaliberDialog(builder.create());
+        showCaliberDialog(builder.create(), dialogRef);
     }
 
     private void showKeyboardAndSpecialKeysDialog() {
@@ -902,7 +934,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         comboScroll.addView(comboRow);
         content.addView(comboScroll);
 
-        AlertDialog.Builder builder = createCaliberDialogBuilder("Keyboard & Special Keys");
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        AlertDialog.Builder builder = createCaliberDialogBuilder("Keyboard & Special Keys", dialogRef);
         builder.setView(content);
         builder.setPositiveButton("Send Text", (d, w) -> {
             String txt = input.getText() == null ? "" : input.getText().toString();
@@ -911,7 +944,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
         });
         builder.setNegativeButton("Close", null);
-        showCaliberDialog(builder.create());
+        showCaliberDialog(builder.create(), dialogRef);
     }
 
     private Button makeKeyChip(
@@ -950,7 +983,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         }
         final List<String> actions = MirrorTelemetryModel.moreSheetActions(platformFamily);
         final String[] items = actions.toArray(new String[0]);
-        AlertDialog.Builder builder = createCaliberDialogBuilder("Session Controls");
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        AlertDialog.Builder builder = createCaliberDialogBuilder("Session Controls", dialogRef);
         builder.setItems(items, (dialog, which) -> {
             if (which < 0 || which >= items.length) {
                 return;
@@ -958,7 +992,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             handleMoreSheetAction(items[which]);
         });
         builder.setNegativeButton("Close", null);
-        showCaliberDialog(builder.create());
+        showCaliberDialog(builder.create(), dialogRef);
     }
 
     private void handleMoreSheetAction(String action) {
@@ -976,8 +1010,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             sendDesktopOrAndroidKey("Tab", "61", false, true, false, false);
         } else if ("Display: Main / Background".equals(action)) {
             androidUseBackgroundDisplay = !androidUseBackgroundDisplay;
+            if (displayOrNavBtn != null && isAndroidTarget()) {
+                displayOrNavBtn.setText(androidUseBackgroundDisplay ? "BG Disp" : "Display");
+            }
             sendStreamStart();
-        } else if ("Wake / Power".equals(action) || "Power / Lock / Wake".equals(action)) {
+        } else if ("Wake / Power".equals(action) || "Lock Screen (Super+L)".equals(action)) {
             if (isAndroidTarget()) {
                 sendAndroidGlobalKey("power", "26");
             } else {
@@ -989,8 +1026,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             sendAndroidGlobalKey("key", "25");
         } else if ("Notifications".equals(action)) {
             sendAndroidGlobalKey("notifications", "83");
-        } else if ("Rotate Screen".equals(action)) {
-            sendAndroidGlobalKey("key", "27");
         } else if ("Screenshot".equals(action) || "Screenshot / Re-keyframe".equals(action)) {
             if (isAndroidTarget()) {
                 sendAndroidGlobalKey("screenshot", "120");
@@ -1007,17 +1042,23 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     }
 
     private void showQualityProfileDialog() {
-        final String[] labels = new String[]{"Smooth (30 fps • Q70)", "Balanced (15 fps • Q65)", "Data Saver (10 fps • Q50)"};
-        final int[] fpsVals = new int[]{30, 15, 10};
-        final int[] qVals = new int[]{70, 65, 50};
-        AlertDialog.Builder b = createCaliberDialogBuilder("Quality & FPS Profile");
+        final String[] labels = new String[]{
+                "High (30 fps • Q75)",
+                "Balanced (30 fps • Q60)",
+                "Data Saver (30 fps • Q45)",
+                "Ultra Smooth (60 fps • Q70)"
+        };
+        final int[] fpsVals = new int[]{30, 30, 30, 60};
+        final int[] qVals = new int[]{75, 60, 45, 70};
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        AlertDialog.Builder b = createCaliberDialogBuilder("Quality & FPS Profile", dialogRef);
         b.setItems(labels, (d, i) -> {
             requestedFpsProfile = fpsVals[i];
             requestedQuality = qVals[i];
             sendStreamStart();
         });
         b.setNegativeButton("Cancel", null);
-        showCaliberDialog(b.create());
+        showCaliberDialog(b.create(), dialogRef);
     }
 
     private void showTrackpadSettingsDialog() {
@@ -1027,7 +1068,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 "Remote Cursor Reticle: " + (gestureController.isShowRemoteCursor() ? "ON" : "OFF") + " (Toggle)",
                 "Reset Viewport Zoom (100%)"
         };
-        AlertDialog.Builder b = createCaliberDialogBuilder("Trackpad & Cursor Settings");
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        AlertDialog.Builder b = createCaliberDialogBuilder("Trackpad & Cursor Settings", dialogRef);
         b.setItems(labels, (d, i) -> {
             if (i == 0) {
                 float cur = gestureController.trackpadSensitivity();
@@ -1043,7 +1085,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             }
         });
         b.setNegativeButton("Close", null);
-        showCaliberDialog(b.create());
+        showCaliberDialog(b.create(), dialogRef);
     }
 
     private void showSessionTelemetryDialog() {
@@ -1056,10 +1098,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 + "Transport: " + transportLabel + "\n"
                 + "Viewport Zoom: " + MirrorViewportMath.formatZoomPercent(zoomScale) + "\n"
                 + "Input Mode: " + (gestureController.isTrackpadMode() ? "Trackpad" : "Direct Touch");
-        AlertDialog.Builder b = createCaliberDialogBuilder("Session Telemetry");
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        AlertDialog.Builder b = createCaliberDialogBuilder("Session Telemetry", dialogRef);
         b.setMessage(msg);
         b.setPositiveButton("OK", null);
-        showCaliberDialog(b.create());
+        showCaliberDialog(b.create(), dialogRef);
     }
 
     private void pushLocalClipboardToRemote() {
@@ -1089,9 +1132,19 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         return new ContextThemeWrapper(this, themeRes);
     }
 
-    private final AlertDialog[] activeCaliberDialogRef = new AlertDialog[1];
+    private void dismissOpenDialogs() {
+        for (AlertDialog d : new ArrayList<>(openDialogs)) {
+            try {
+                if (d != null && d.isShowing()) {
+                    d.dismiss();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        openDialogs.clear();
+    }
 
-    private AlertDialog.Builder createCaliberDialogBuilder(String title) {
+    private AlertDialog.Builder createCaliberDialogBuilder(String title, final AlertDialog[] dialogRef) {
         ThemePalette p = currentPalette();
         CaliberComponentKit.Tokens tokens = CaliberComponentKit.tokens(p.dark);
         Context ctx = createThemedDialogContext(p);
@@ -1135,7 +1188,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         closeBg.setCornerRadius(dp(10));
         closeBtn.setBackground(closeBg);
         closeBtn.setOnClickListener(v -> {
-            AlertDialog cur = activeCaliberDialogRef[0];
+            AlertDialog cur = dialogRef != null && dialogRef.length > 0 ? dialogRef[0] : null;
             if (cur != null && cur.isShowing()) {
                 cur.dismiss();
             }
@@ -1145,11 +1198,15 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         return new AlertDialog.Builder(ctx, themeRes).setCustomTitle(header);
     }
 
-    private void showCaliberDialog(AlertDialog dialog) {
+    private void showCaliberDialog(AlertDialog dialog, final AlertDialog[] dialogRef) {
         if (dialog == null || isFinishing() || isDestroyed()) {
             return;
         }
-        activeCaliberDialogRef[0] = dialog;
+        if (dialogRef != null && dialogRef.length > 0) {
+            dialogRef[0] = dialog;
+        }
+        openDialogs.add(dialog);
+        dialog.setOnDismissListener(d -> openDialogs.remove(dialog));
         ThemePalette p = currentPalette();
         CaliberComponentKit.Tokens tokens = CaliberComponentKit.tokens(p.dark);
         if (dialog.getWindow() != null) {
@@ -1320,7 +1377,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             movedPastSlop = true;
             uiHandler.removeCallbacks(longPressRunnable);
             updateTwoFingerCentroid(event, -1);
-            gestureController.onPointerDown(pointerCount, lastTwoFingerX, lastTwoFingerY, nowMs);
+            float spanPx = pointerCount >= 2
+                    ? (float) Math.hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0))
+                    : 0f;
+            gestureController.onPointerDown(pointerCount, lastTwoFingerX, lastTwoFingerY, spanPx, nowMs);
         } else if (action == MotionEvent.ACTION_MOVE && pointerCount >= 2) {
             uiHandler.removeCallbacks(longPressRunnable);
             movedPastSlop = true;
@@ -1334,12 +1394,16 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             float midY = sumY / (float) pointerCount;
             float dxMid = midX - lastTwoFingerX;
             float dyMid = midY - lastTwoFingerY;
+            float curSpanPx = (float) Math.hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0));
             if (!multiTouchGestureActive) {
                 multiTouchGestureActive = true;
             } else if (zoomScale > 1.05f) {
                 panX += dxMid;
                 panY += dyMid;
-            } else if (!scalingActive && pointerCount == 2) {
+            } else if (!scalingActive
+                    && !scalingOccurredInGesture
+                    && pointerCount == 2
+                    && gestureController.isParallelTwoFingerScroll(curSpanPx, slopPx)) {
                 MirrorGestureController.GestureEvent scrollEv =
                         gestureController.onTwoFingerScrollMove(midX, midY, dxMid, dyMid, slopPx);
                 dispatchGestureEvent(scrollEv);
@@ -1348,7 +1412,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             lastTwoFingerY = midY;
         }
 
-        if (scaleDetector != null && pointerCount >= 2) {
+        if (scaleDetector != null) {
             scaleDetector.onTouchEvent(event);
         }
 
@@ -2306,8 +2370,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 }
             }
             String pillLabel = telemetryModel.formatTelemetryPill(SystemClock.elapsedRealtime(), transportLabel);
+            ThemePalette p = currentPalette();
             telemetryPill.setText(currentPalette().dark ? "● " + pillLabel : pillLabel);
-            updateTelemetryUi();
+            styleTelemetryForState(p, telemetryModel.statusState());
         });
     }
 

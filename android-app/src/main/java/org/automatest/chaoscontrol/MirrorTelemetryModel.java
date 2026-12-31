@@ -154,7 +154,8 @@ final class MirrorTelemetryModel {
             if (!hasRenderedFrame) {
                 return new ErrorPresentation(ErrorSurface.CENTER_OVERLAY, false, true);
             }
-            return new ErrorPresentation(ErrorSurface.NONE, false, false);
+            // Keep stale frozen frame dimmed & non-interactive until a fresh frame decodes.
+            return new ErrorPresentation(ErrorSurface.NONE, false, true);
         }
         if (!hasRenderedFrame) {
             return new ErrorPresentation(ErrorSurface.CENTER_OVERLAY, true, true);
@@ -190,7 +191,6 @@ final class MirrorTelemetryModel {
                     "Volume Up",
                     "Volume Down",
                     "Notifications",
-                    "Rotate Screen",
                     "Screenshot",
                     "Clipboard Sync",
                     "Trackpad & Cursor Settings",
@@ -203,7 +203,7 @@ final class MirrorTelemetryModel {
                 "Middle Click",
                 "Send Ctrl+Alt+Del",
                 "Send Alt+Tab",
-                "Power / Lock / Wake",
+                "Lock Screen (Super+L)",
                 "Screenshot / Re-keyframe",
                 "Quality & FPS Profile",
                 "Trackpad & Cursor Settings",

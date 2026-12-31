@@ -954,10 +954,14 @@ public final class ChaosAccessibilityService extends AccessibilityService {
         }
         boolean reqCtrl = req.optBoolean("request_control", true);
         boolean peerAuthVerified = req.optBoolean("peer_stream_auth_verified", false);
-        if (reqCtrl && !peerAuthVerified && req.optJSONObject("campaign_lease") == null) {
-            return errJson("UNLEASED_MUTATION_FORBIDDEN",
-                    "stream.start with request_control=true requires valid PeerStreamCapabilityCert or CampaignApprovalLease")
-                    .put("target_fps", 0);
+        long nowMs = System.currentTimeMillis();
+        if (reqCtrl && !peerAuthVerified) {
+            JSONObject leaseObj = req.optJSONObject("campaign_lease");
+            if (!ChaosBgUserService.hasValidStreamCampaignLease(leaseObj, nowMs)) {
+                return errJson("UNLEASED_MUTATION_FORBIDDEN",
+                        "stream.start with request_control=true requires valid unexpired CampaignApprovalLease or PeerStreamCapabilityCert")
+                        .put("target_fps", 0);
+            }
         }
         int requestedFps = req.optInt("requested_fps", 2);
         int boundedFps = Math.max(1, Math.min(A11Y_MAX_FPS, requestedFps <= 0 ? 2 : requestedFps));
@@ -1145,9 +1149,10 @@ public final class ChaosAccessibilityService extends AccessibilityService {
 
     private JSONObject handleA11yStreamInput(JSONObject req, List<AccessibilityWindowInfo> windows) throws Exception {
         boolean peerAuthVerified = req.optBoolean("peer_stream_auth_verified", false);
-        if (!peerAuthVerified && req.optJSONObject("campaign_lease") == null) {
+        long nowMs = System.currentTimeMillis();
+        if (!peerAuthVerified && !ChaosBgUserService.hasValidStreamCampaignLease(req.optJSONObject("campaign_lease"), nowMs)) {
             return errJson("UNLEASED_MUTATION_FORBIDDEN",
-                    "stream.input requires valid PeerStreamCapabilityCert or CampaignApprovalLease");
+                    "stream.input requires valid unexpired CampaignApprovalLease or PeerStreamCapabilityCert");
         }
         String senderId = req.optString("sender_device_id", req.optString("src_device_id", "")).trim();
         long evEpoch = req.optLong("generation_epoch", -1L);
@@ -1170,19 +1175,33 @@ public final class ChaosAccessibilityService extends AccessibilityService {
         JSONObject res;
         if ("text".equals(action) || "type".equals(action)) {
             res = performTextInsert(windows, req.optString("text", ""), req.optBoolean("replace_existing", false), false);
-        } else if ("key".equals(action) || "back".equals(action) || "home".equals(action)
-                || "recents".equals(action) || "notifications".equals(action) || "power".equals(action)) {
-            String kc = "key".equals(action)
+        } else if ("key".equals(action) || "hotkey".equals(action) || "back".equals(action) || "home".equals(action)
+                || "recents".equals(action) || "notifications".equals(action)
+                || "power".equals(action) || "screenshot".equals(action)) {
+            String kc = ("key".equals(action) || "hotkey".equals(action))
                     ? optNonNullString(req, "keycode").toUpperCase(Locale.ROOT)
                     : action.toUpperCase(Locale.ROOT);
             if (kc.isEmpty()) {
                 kc = optNonNullString(req, "key").toUpperCase(Locale.ROOT);
             }
-            int globalAction = mapGlobalAction(kc);
-            if (globalAction < 0) {
-                return errJson("UNSUPPORTED_A11Y_KEY", "Keycode unsupported in accessibility fallback: " + kc);
+            if ("24".equals(kc) || "VOLUME_UP".equals(kc) || "25".equals(kc) || "VOLUME_DOWN".equals(kc)) {
+                android.media.AudioManager am = (android.media.AudioManager) getSystemService(android.content.Context.AUDIO_SERVICE);
+                if (am != null) {
+                    int dir = ("24".equals(kc) || "VOLUME_UP".equals(kc))
+                            ? android.media.AudioManager.ADJUST_RAISE
+                            : android.media.AudioManager.ADJUST_LOWER;
+                    am.adjustVolume(dir, android.media.AudioManager.FLAG_SHOW_UI);
+                    res = new JSONObject().put("ok", true).put("keycode", kc);
+                } else {
+                    return errJson("UNSUPPORTED_A11Y_KEY", "AudioManager unavailable for volume key: " + kc);
+                }
+            } else {
+                int globalAction = mapGlobalAction(kc);
+                if (globalAction < 0) {
+                    return errJson("UNSUPPORTED_A11Y_KEY", "Keycode unsupported in accessibility fallback: " + kc);
+                }
+                res = new JSONObject().put("ok", performGlobalAction(globalAction)).put("keycode", kc);
             }
-            res = new JSONObject().put("ok", performGlobalAction(globalAction)).put("keycode", kc);
         } else {
             double nx = req.optDouble("norm_x", Double.NaN);
             double ny = req.optDouble("norm_y", Double.NaN);
@@ -1217,6 +1236,9 @@ public final class ChaosAccessibilityService extends AccessibilityService {
             } else if ("scroll".equals(action)) {
                 double dx = req.optDouble("delta_x", 0.0);
                 double dy = req.optDouble("delta_y", 0.0);
+                if (!Double.isFinite(dx) || !Double.isFinite(dy)) {
+                    return errJson("ERR_OUT_OF_BOUNDS_COORDS", "scroll delta_x/delta_y must be finite");
+                }
                 int sx2 = Math.max(0, Math.min(dispW - 1, (int) Math.round(px - dx)));
                 int sy2 = Math.max(0, Math.min(dispH - 1, (int) Math.round(py - dy)));
                 if (sx2 == px && sy2 == py) {
