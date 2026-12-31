@@ -1178,6 +1178,17 @@ public final class ChaosAccessibilityService extends AccessibilityService {
         } else if ("key".equals(action) || "hotkey".equals(action) || "back".equals(action) || "home".equals(action)
                 || "recents".equals(action) || "notifications".equals(action)
                 || "power".equals(action) || "screenshot".equals(action)) {
+            boolean hasModifiers = req.optBoolean("ctrl", false)
+                    || req.optBoolean("alt", false)
+                    || req.optBoolean("shift", false)
+                    || req.optBoolean("super", false)
+                    || req.optBoolean("meta", false)
+                    || (req.optJSONArray("modifiers") != null && req.optJSONArray("modifiers").length() > 0)
+                    || (req.opt("modifiers") instanceof String && !req.optString("modifiers", "").trim().isEmpty());
+            if (hasModifiers) {
+                return errJson("UNSUPPORTED_A11Y_KEY",
+                        "Modified hotkeys require Shizuku uid-2000 input backend; unsupported in accessibility fallback.");
+            }
             String kc = ("key".equals(action) || "hotkey".equals(action))
                     ? optNonNullString(req, "keycode").toUpperCase(Locale.ROOT)
                     : action.toUpperCase(Locale.ROOT);

@@ -688,6 +688,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         dp(64), LinearLayout.LayoutParams.MATCH_PARENT);
                 navLp.setMarginEnd(dp(4));
                 androidNavCluster.setLayoutParams(navLp);
+                if (navBackBtn != null) navBackBtn.setText("◀");
+                if (navHomeBtn != null) navHomeBtn.setText("●");
+                if (navRecentsBtn != null) navRecentsBtn.setText("▢");
                 for (int i = 0; i < androidNavCluster.getChildCount(); i++) {
                     View child = androidNavCluster.getChildAt(i);
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -721,6 +724,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         LinearLayout.LayoutParams.MATCH_PARENT, fittsMinPx);
                 navLp.bottomMargin = dp(4);
                 androidNavCluster.setLayoutParams(navLp);
+                if (navBackBtn != null) navBackBtn.setText("◀ Back");
+                if (navHomeBtn != null) navHomeBtn.setText("● Home");
+                if (navRecentsBtn != null) navRecentsBtn.setText("▢ Recents");
                 for (int i = 0; i < androidNavCluster.getChildCount(); i++) {
                     View child = androidNavCluster.getChildAt(i);
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -772,6 +778,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setIncludeFontPadding(false);
+        b.setSingleLine(true);
         b.setGravity(Gravity.CENTER);
         b.setMinWidth(minHeightPx);
         b.setMinimumWidth(minHeightPx);

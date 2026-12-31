@@ -307,23 +307,27 @@ public final class SliceCStateMachineDriver {
         # #402 P1 owner-paired allowMainDisplay default
         self.assertIn("resolveDefaultAllowMainDisplay(hasOwnerTrust)", cfg_src)
 
-        # #402 Display-0 uid-2000 capture + 500ms cached fail-closed FLAG_SECURE
+        # #402 Display-0 uid-2000 capture + 500ms cached fail-closed FLAG_SECURE + R2 modifiers & finally invalidation
         for tok in (
             "FLAG_SECURE_CACHE_TTL_MS = 500L",
             "captureMainDisplayJpegJson",
             "invalidateFlagSecureCache(",
+            "collectStreamKeyModifiers(req)",
+            "if (mutatesDisplay)",
             '"double_click".equals(action)',
             '"move".equals(action)',
         ):
             self.assertIn(tok, bg_src)
 
-        # #402 Tier-2 zero-Shizuku A11y stream.* handlers with adaptive backoff
+        # #402 Tier-2 zero-Shizuku A11y stream.* handlers with adaptive backoff & modified-hotkey guard
         for tok in (
             'case "stream.start":',
             'case "stream.stop":',
             'case "stream.status":',
             'case "stream.frame":',
             'case "stream.input":',
+            "ChaosBgUserService.hasValidStreamCampaignLease(",
+            "boolean hasModifiers =",
             "ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT",
             "ERROR_TAKE_SCREENSHOT_SECURE_WINDOW",
         ):

@@ -2048,7 +2048,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 }
                 String screen = req.optString("screen", "background");
                 String action = req.optString("action", "tap").trim().toLowerCase(Locale.ROOT);
+                boolean mutatesDisplay = !("move".equals(action) || "middle_click".equals(action));
                 JSONObject subRes;
+                try {
                 if ("text".equals(action) || "type".equals(action)) {
                     invalidateFlagSecureCache(displayId);
                     String text = req.optString("text", "");
@@ -2097,12 +2099,10 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                             .put("screen", screen)
                             .put("display_id", displayId)
                             .put("keycode", keyCode);
-                    if (req.has("meta")) {
-                        keyReq.put("meta", req.optInt("meta", 0));
+                    JSONArray mergedMods = collectStreamKeyModifiers(req);
+                    if (mergedMods.length() > 0) {
+                        keyReq.put("modifiers", mergedMods);
                     }
-                    if (req.optBoolean("ctrl", false)) keyReq.put("ctrl", true);
-                    if (req.optBoolean("alt", false)) keyReq.put("alt", true);
-                    if (req.optBoolean("shift", false)) keyReq.put("shift", true);
                     propagateOwnerPolicy(keyReq, req);
                     subRes = dispatchCommand("key", keyReq);
                 } else {
@@ -2223,6 +2223,11 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     subRes.put("px", px);
                     subRes.put("py", py);
                 }
+                } finally {
+                    if (mutatesDisplay) {
+                        invalidateFlagSecureCache(displayId);
+                    }
+                }
                 subRes.put("cmd", cmd);
                 subRes.put("action", action);
                 subRes.put("accepted", subRes.optBoolean("ok", false));
@@ -2261,6 +2266,34 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
      */
     static boolean parseDumpsysDisplayFlagSecure(String dumpsysOutput, int displayId) {
         return OwnerPolicy.parseDumpsysDisplayFlagSecure(dumpsysOutput, displayId);
+    }
+
+    private static JSONArray collectStreamKeyModifiers(JSONObject req) {
+        Set<String> mods = new LinkedHashSet<>();
+        Object rawMods = req.opt("modifiers");
+        if (rawMods instanceof JSONArray) {
+            JSONArray arr = (JSONArray) rawMods;
+            for (int i = 0; i < arr.length(); i++) {
+                String s = arr.optString(i, "").trim().toLowerCase(Locale.ROOT);
+                if (!s.isEmpty()) mods.add(s);
+            }
+        } else if (rawMods instanceof String) {
+            for (String part : ((String) rawMods).split("[,+\\s]+")) {
+                String s = part.trim().toLowerCase(Locale.ROOT);
+                if (!s.isEmpty()) mods.add(s);
+            }
+        }
+        if (req.optBoolean("ctrl", false)) mods.add("ctrl");
+        if (req.optBoolean("alt", false)) mods.add("alt");
+        if (req.optBoolean("shift", false)) mods.add("shift");
+        if (req.optBoolean("super", false) || req.optBoolean("meta", false) || req.optBoolean("cmd", false)) {
+            mods.add("meta");
+        }
+        JSONArray out = new JSONArray();
+        for (String m : mods) {
+            out.put(m);
+        }
+        return out;
     }
 
     private void invalidateFlagSecureCache(int displayId) {
@@ -2316,7 +2349,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             return errWithCode("screenshot", "CAPTURE_ERROR", "Failed reading Display 0 screencap dimensions.");
         }
         int sample = 1;
-        while ((origW / sample) > 2560 || (origH / sample) > 2560) {
+        while (((origW / sample) > 2560 || (origH / sample) > 2560) && sample < (1 << 20)) {
             sample *= 2;
         }
         android.graphics.BitmapFactory.Options decodeOpts = new android.graphics.BitmapFactory.Options();
