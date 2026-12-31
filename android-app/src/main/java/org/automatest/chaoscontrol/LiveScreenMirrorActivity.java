@@ -1061,6 +1061,20 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         cancelThread.start();
     }
 
+    private static String redactFileThrowable(Throwable t) {
+        if (t == null) {
+            return "[NetworkError]";
+        }
+        String msg = t.getMessage();
+        if (msg != null && !msg.trim().isEmpty()) {
+            String code = CaliberAsyncAction.redactErrorCode(msg);
+            if (!"[NetworkError]".equals(code)) {
+                return code;
+            }
+        }
+        return CaliberAsyncAction.redactErrorTag(t);
+    }
+
     private void requestRemoteFileList(final String remotePath) {
         requestRemoteFileList(remotePath, false);
     }
@@ -1087,7 +1101,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 final JSONArray entries = res.optJSONArray("entries");
                 uiHandler.post(() -> renderRemoteFileEntries(listedPath, entries, preserveStatusBanner));
             } catch (Throwable t) {
-                String err = CaliberAsyncAction.redactErrorCode(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                String err = redactFileThrowable(t);
                 lastFileTransferRetry = () -> requestRemoteFileList(remotePath, false);
                 updateFilesUi("Browse failed " + err, 0, false, false, true);
             }
@@ -1306,8 +1320,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 if (fileTransferCancelled.get() || FileTransferClient.ERR_CANCELLED.equals(t.getMessage())) {
                     updateFilesUi("Upload cancelled", 0, false, false, false);
                 } else {
-                    String err = CaliberAsyncAction.redactErrorCode(
-                            t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                    String err = redactFileThrowable(t);
                     updateFilesUi("Upload error " + err, 0, false, false, true);
                 }
             } finally {
@@ -1489,8 +1502,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 if (fileTransferCancelled.get() || FileTransferClient.ERR_CANCELLED.equals(t.getMessage())) {
                     updateFilesUi("Download cancelled", 0, false, false, false);
                 } else {
-                    String err = CaliberAsyncAction.redactErrorCode(
-                            t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                    String err = redactFileThrowable(t);
                     updateFilesUi("Download error " + err, 0, false, false, true);
                 }
             } finally {
@@ -2827,14 +2839,20 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         final String msgType = msg.optString("type", "");
         if ("file.response".equals(msgType)) {
             JSONObject filePayload = msg.optJSONObject("payload");
+            final String reqId = msg.optString("request_id", "");
             final String fileMsgHost = OwnerPolicy.resolveAuthoritativeStreamHost(
                     msg.optString("src_device_id", ""),
                     msg.optString("host_device_id", ""),
                     filePayload != null ? filePayload.optString("host_device_id", "") : "");
-            if (!OwnerPolicy.isMatchingStreamHost(fileMsgHost, targetDeviceId, targetNickname)) {
+            final boolean isRelayOriginatedError = fileMsgHost.isEmpty()
+                    && filePayload != null
+                    && !filePayload.optBoolean("ok", true)
+                    && !reqId.isEmpty()
+                    && pendingFileResponses.containsKey(reqId);
+            if (!isRelayOriginatedError
+                    && !OwnerPolicy.isMatchingStreamHost(fileMsgHost, targetDeviceId, targetNickname)) {
                 return;
             }
-            String reqId = msg.optString("request_id", "");
             if (filePayload == null) {
                 filePayload = msg;
             }
