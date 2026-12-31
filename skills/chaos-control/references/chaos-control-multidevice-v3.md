@@ -99,5 +99,6 @@ When a verified recovery run supersedes a previous `primary_strategy`, the faile
 - Legacy `cloudflare-worker/` is deprecated (`HTTP 410 DEPRECATED_RELAY`, `deploy.sh` exits `1`).
 - ChaosTerminal handoff boundary (`docs/ADR-006-chaos-terminal-handoff.md`): non-destructive detach preserves `systemd` services and revokes active UI epochs with `USER_TAKEOVER_EPOCH_REVOKED`.
 - Keep `APP_VERSION="4.0.3"`, `APP_VERSION_CODE=38`, zero-PII (`scripts/ci/check_zero_pii.py`), and `MAX_APPROVALS=1` (`scripts/ci/check_single_approval_law.py`).
+- Dual-Path Workstation Relay: tag `chaos-control-relay.service` with `# X-ChaosControl-Managed: v4` and load `0600` `gdrive-queue.env`. Pair `CHAOS_EXPECTED_OWNER_HASH` with a `>=16`-byte base64 `CHAOS_OWNER_PBKDF2_SALT_B64`; use `sync-cloud-queue-vault` (not 1-key `export-vault-bundle`) to refresh `registry.json` in place, and verify Linux `gi` (AT-SPI2) importability.
 
 > Release versioning: every release monotonically bumps `core/version.py` and `android-app/src/main/AndroidManifest.xml` via `scripts/release/bump_version.py` (current baseline: `4.0.3` / `versionCode=38`).

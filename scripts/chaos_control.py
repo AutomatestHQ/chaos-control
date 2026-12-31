@@ -5584,7 +5584,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exp = sub.add_parser(
         "export-vault-bundle",
-        help="Export public signed registry.json inside chaos-control-e2ee-vault-v3.json (zero private secrets).",
+        help="Export public signed registry.json only (zero private secrets; do not overwrite the full cloud-sealer vault).",
     )
     p_exp.add_argument("--output", default="", help="Optional 0600 output path (defaults to <secrets-dir>/chaos-control-e2ee-vault-v3.json)")
     p_exp.add_argument("--secrets-dir", default=str(Path.home() / ".chaos-control" / "secrets"))
@@ -5744,7 +5744,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_fdn.add_argument("--dst", required=True, help="Local destination file path")
     p_fdn.add_argument("--local-root", default="", help="Optional local approved root for direct/loopback execution")
     p_fdn.add_argument("--json", action="store_true", help="Output raw JSON receipt")
+
+    p_scqv = sub.add_parser(
+        "sync-cloud-queue-vault",
+        help="Update registry.json in a full cloud-sealer vault bundle without stripping keys.",
+    )
+    p_scqv.add_argument("--vault-json", required=True)
+    p_scqv.add_argument("--registry-json", required=True)
+    p_scqv.add_argument("--out", default="")
+
+    p_vcqc = sub.add_parser(
+        "verify-cloud-queue-compat",
+        help="Verify relay unit marker, gdrive-queue.env, and cloud-sealer vault compatibility.",
+    )
+    p_vcqc.add_argument("--unit-file", default="")
+    p_vcqc.add_argument("--env-file", default="")
+    p_vcqc.add_argument("--vault-json", default="")
     return p
+
+
+def cmd_sync_cloud_queue_vault(args: argparse.Namespace) -> int:
+    from core.cloud_queue_compat import sync_cloud_queue_vault_registry_in_place
+
+    vault_p = Path(args.vault_json).expanduser()
+    reg_p = Path(args.registry_json).expanduser()
+    out_p = Path(args.out).expanduser() if args.out else vault_p
+    updated = sync_cloud_queue_vault_registry_in_place(
+        _read_strict_json_safe(vault_p, limit=1_048_576, label="vault_json"),
+        _read_strict_json_safe(reg_p, limit=524_288, label="registry_json"),
+    )
+    _write_0600(out_p, json.dumps(updated, indent=2, sort_keys=True) + "\n")
+    print(json.dumps({"ok": True, "out": str(out_p), "verified": updated.get("roundtrip_verified_devices", [])}))
+    return 0
+
+
+def cmd_verify_cloud_queue_compat(args: argparse.Namespace) -> int:
+    from core.cloud_queue_compat import (
+        RELAY_MANAGED_MARKER,
+        REQUIRED_CLOUD_SEALER_VAULT_FILES,
+        parse_env_text,
+        validate_drive_queue_env,
+    )
+
+    errors: list[str] = []
+    if args.unit_file:
+        txt = _read_text_safe(Path(args.unit_file).expanduser(), label="unit_file")
+        if not any(line == RELAY_MANAGED_MARKER for line in txt.splitlines()):
+            errors.append("RELAY_UNIT_UNMANAGED")
+    if args.env_file:
+        env_txt = _read_text_safe(Path(args.env_file).expanduser(), label="env_file")
+        env_res = validate_drive_queue_env(parse_env_text(env_txt))
+        errors.extend(env_res["errors"])
+    if args.vault_json:
+        vdoc = _read_strict_json_safe(Path(args.vault_json).expanduser(), limit=1_048_576, label="vault_json")
+        files = vdoc.get("files") if isinstance(vdoc.get("files"), dict) else {}
+        if any(not (isinstance(files.get(k), str) and files[k].strip()) for k in REQUIRED_CLOUD_SEALER_VAULT_FILES):
+            errors.append("CLOUD_VAULT_SECRET_STRIP_FORBIDDEN")
+    print(json.dumps({"ok": not errors, "errors": errors}))
+    return 0 if not errors else 1
 
 
 def cmd_file(args: argparse.Namespace) -> int:
@@ -5963,6 +6020,8 @@ def main(argv: list[str] | None = None) -> int:
         "dispatch": cmd_dispatch,
         "revoke": cmd_revoke,
         "export-vault-bundle": cmd_export_vault_bundle,
+        "sync-cloud-queue-vault": cmd_sync_cloud_queue_vault,
+        "verify-cloud-queue-compat": cmd_verify_cloud_queue_compat,
         "learn-digest": cmd_learn_digest,
         "self-test": cmd_self_test,
         "bundle-desktop": cmd_bundle_desktop,
