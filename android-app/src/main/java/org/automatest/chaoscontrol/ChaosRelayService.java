@@ -502,6 +502,25 @@ public final class ChaosRelayService extends Service {
                 nonceHex, System.currentTimeMillis(), body);
     }
 
+    /**
+     * Builds an authenticated cross-OS E2EE file transfer message (`file.*`, #410) bound to
+     * the owner-signed PeerStreamCapabilityCert + ECDSA P-256 PoP.
+     */
+    static JSONObject buildAuthenticatedFilePayload(
+            Context ctx,
+            String fileVerb,
+            String targetHost,
+            long generationEpoch,
+            String requestId,
+            JSONObject body
+    ) throws Exception {
+        JSONObject msg = buildAuthenticatedStreamPayload(ctx, "stream.input", targetHost, generationEpoch, body);
+        msg.put("type", fileVerb);
+        msg.put("cmd", fileVerb);
+        msg.put("request_id", requestId == null ? "" : requestId);
+        return msg;
+    }
+
     private static String resolvePinnedOwnerSpkiB64Static(Context ctx) {
         String sealed = SealedConfig.OWNER_ECDSA_SPKI_B64;
         if (sealed != null && !sealed.trim().isEmpty() && !sealed.contains("REPLACE_WITH_")) {
@@ -1795,6 +1814,11 @@ public final class ChaosRelayService extends Service {
                     } else {
                         listener.onStreamMessage(msg);
                     }
+                }
+            } else if ("file.response".equals(type)) {
+                StreamListener listener = activeStreamListener;
+                if (listener != null) {
+                    listener.onStreamMessage(msg);
                 }
             } else if ("error".equals(type)) {
                 mgr.appendLog("Relay error: " + msg.optString("error"));

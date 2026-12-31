@@ -506,6 +506,19 @@ _input_takeover_mod = _load_sibling_module("chaos_desktop_input_takeover", "inpu
 _acp_mux_mod = _load_sibling_module("chaos_desktop_acp_worker_mux", "acp_worker_mux.py")
 _sandbox_mod = _load_sibling_module("chaos_desktop_sandbox_runner", "sandbox_runner.py")
 _stream_backend_mod = _load_sibling_module("chaos_desktop_stream_backend", "desktop_stream_backend.py")
+_file_transfer_mod = _load_sibling_module("chaos_file_transfer_backend", "file_transfer_backend.py")
+_FILE_TRANSFER_VERBS: frozenset[str] = frozenset(
+    {
+        "file.list",
+        "file.upload.init",
+        "file.upload.chunk",
+        "file.upload.commit",
+        "file.download.init",
+        "file.download.chunk",
+        "file.download.verify",
+        "file.cancel",
+    }
+)
 
 _CORE_MOD_CACHE: dict[str, Any] = {}
 _MAX_MIRROR_VIEWERS = 32
@@ -2205,11 +2218,12 @@ class DesktopRelayWsClient:
                 else:
                     env_min_epoch = int(raw_env_epoch)
                 eff_min_cert_epoch = max(1, reg_min_epoch, env_min_epoch)
+                eff_expected_cmd = "stream.input" if mtype in _FILE_TRANSFER_VERBS else mtype
                 peer_res = verify_peer_fn(
                     cert=peer_cert,
                     pop=peer_pop,
                     owner_spki_pem=_spki_b64_to_pem(self.daemon.vault["owner_pub_spki_b64"]),
-                    expected_cmd=mtype,
+                    expected_cmd=eff_expected_cmd,
                     expected_host=expected_host_val,
                     revoked_spkis=revoked_snap,
                     replay_cache=self.daemon._stream_pop_replay_cache,
@@ -2698,6 +2712,45 @@ class DesktopRelayWsClient:
                             "payload": stream_res,
                         },
                     )
+                elif mtype in _FILE_TRANSFER_VERBS:
+                    relay_src_id = (
+                        str(getattr(self, "_relay_device_id", "") or "").strip()
+                        or f"slot:desktop:{self.daemon.nickname}"
+                    )
+                    auth_check = await self.daemon._run_on_exec_thread(
+                        self._verify_stream_message_sync, mtype, msg
+                    )
+                    if not auth_check.get("ok"):
+                        file_res: dict[str, Any] = {
+                            "ok": False,
+                            "cmd": mtype,
+                            "error_code": str(auth_check.get("error_code") or "ENVELOPE_VERIFICATION_FAILED"),
+                            "error": str(auth_check.get("error") or "File transfer auth verification failed"),
+                        }
+                    else:
+                        dispatch_msg = dict(auth_check.get("dispatch_msg") or msg)
+                        verified_ft = bool(auth_check.get("verified"))
+                        if not verified_ft:
+                            file_res = {
+                                "ok": False,
+                                "cmd": mtype,
+                                "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                                "error": "Signed ChaosEnvelope v3 or PeerStreamCapabilityCert required for file transfer",
+                            }
+                        else:
+                            file_res = await self.daemon._run_on_exec_thread(
+                                lambda: self.daemon.handle_file_transfer_command(mtype, dispatch_msg)
+                            )
+                    await self._send_json(
+                        writer,
+                        {
+                            "type": "file.response",
+                            "src_device_id": relay_src_id,
+                            "dst_device_id": str(msg.get("src_device_id") or ""),
+                            "request_id": str(msg.get("request_id") or ""),
+                            "payload": file_res,
+                        },
+                    )
         finally:
             self.connected = False
             self._handshake_done = False
@@ -3162,6 +3215,11 @@ class StandaloneDesktopDaemon:
                     else None
                 ),
             )
+        self.file_transfer_backend: Any = (
+            _file_transfer_mod.DesktopFileTransferBackend()
+            if _file_transfer_mod is not None
+            else None
+        )
         self._session_index: Any = None
         self._session_index_path: Path | None = None
         self._exec_pool_closed: bool = False
@@ -3692,6 +3750,22 @@ class StandaloneDesktopDaemon:
                 }
         return {"ok": False, "cmd": cmd, "error_code": "UNKNOWN_MIRROR_CMD"}
 
+    def handle_file_transfer_command(
+        self,
+        cmd: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Handle authenticated cross-OS E2EE `file.*` commands (#410)."""
+        if self.file_transfer_backend is None:
+            return {
+                "ok": False,
+                "cmd": str(cmd or ""),
+                "error_code": "FILE_TRANSFER_UNAVAILABLE",
+                "error": "Desktop file transfer backend is not installed",
+            }
+        e2ee_key = self.vault.get("e2ee_master_key")
+        return self.file_transfer_backend.handle_command(cmd, params or {}, e2ee_key=e2ee_key)
+
     def start_worker_mux(self) -> dict[str, Any]:
         """Start the zero-port ACP multiplexer runtime used by live daemon turns (idempotent)."""
         if self.acp_mux_started and getattr(self, "acp_mux_runtime", None) is not None:
@@ -3845,6 +3919,11 @@ class StandaloneDesktopDaemon:
                 sess_idx.close()
             except Exception as exc:
                 _log_diag("close_session_index", exc)
+        if self.file_transfer_backend is not None and callable(getattr(self.file_transfer_backend, "close_all", None)):
+            try:
+                self.file_transfer_backend.close_all()
+            except Exception as exc:
+                _log_diag("close_file_transfer_backend", exc)
         for obj in (self._stream_capturer, self._stream_input_injector, self.guide_hud, self.shaft_client):
             close_fn = getattr(obj, "close", None) if obj is not None else None
             if callable(close_fn):

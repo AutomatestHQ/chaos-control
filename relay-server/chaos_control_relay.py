@@ -39,6 +39,7 @@ import stat
 import struct
 import sys
 import tempfile
+import collections
 import threading
 import time
 import urllib.error
@@ -8216,6 +8217,18 @@ async def _handle_ws(
                 )
                 if res is not None:
                     await _send_ws_frame_locked(state, writer, 0x1, json.dumps(res).encode("utf-8"))
+            elif mtype in _FILE_TRANSFER_WS_TYPES and authed:
+                res = await _handle_ws_file_transfer_message(
+                    state,
+                    writer,
+                    ws_slot,
+                    msg,
+                    raw_byte_len=len(raw_msg),
+                    authed_device_id=ws_device_id,
+                    ws_nickname=ws_nickname,
+                )
+                if res is not None:
+                    await _send_ws_frame_locked(state, writer, 0x1, json.dumps(res).encode("utf-8"))
     except _WsProtocolError:
         try:
             await _send_ws_frame_locked(state, writer, 0x8, struct.pack("!H", 1002), timeout_s=1.0)
@@ -9202,6 +9215,140 @@ async def _handle_ws_stream_cert_message(
         await _safe_send_ws_json(state, target_w, fwd)
         return None
 
+    return None
+
+
+_FILE_TRANSFER_WS_TYPES: frozenset[str] = frozenset(
+    {
+        "file.list",
+        "file.upload.init",
+        "file.upload.chunk",
+        "file.upload.commit",
+        "file.download.init",
+        "file.download.chunk",
+        "file.download.verify",
+        "file.cancel",
+        "file.response",
+    }
+)
+_MAX_FILE_TRANSFER_FRAME_BYTES: int = 512 * 1024
+_FILE_TRANSFER_RATE_WINDOW_S: float = 10.0
+_FILE_TRANSFER_RATE_MAX_FRAMES: int = 400
+
+
+async def _handle_ws_file_transfer_message(
+    state: RelayState,
+    sender_writer: asyncio.StreamWriter,
+    sender_slot: str,
+    msg: dict[str, Any],
+    *,
+    raw_byte_len: int = 0,
+    authed_device_id: str | None = None,
+    ws_nickname: str = "",
+) -> dict[str, Any] | None:
+    """Zero-knowledge E2EE forwarding for cross-OS `file.*` frames strictly between owner-paired endpoints (#410).
+
+    Never persists file payload bytes to disk or audit logs; enforces bounded frame size & rate/backpressure.
+    """
+    mtype = str(msg.get("type") or "").strip()
+    req_id = str(msg.get("request_id") or "").strip()
+    if raw_byte_len > _MAX_FILE_TRANSFER_FRAME_BYTES:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "SIZE_LIMIT_EXCEEDED",
+                "error": f"File transfer WS frame exceeds {_MAX_FILE_TRANSFER_FRAME_BYTES} bytes",
+            },
+        }
+    resolved_src = (
+        str(authed_device_id or "").strip()
+        or _resolve_stream_sender_device_id(state, sender_writer, sender_slot, ws_nickname)
+    )
+    if not resolved_src:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "ERR_SENDER_IDENTITY_UNBOUND",
+                "error": "Authenticated sender device identity unavailable",
+            },
+        }
+
+    # Per-connection sliding-window rate guard (backpressure against chunk flooding)
+    now_mono = time.monotonic()
+    rate_map = getattr(state, "_file_transfer_rate_windows", None)
+    if rate_map is None:
+        rate_map = {}
+        state._file_transfer_rate_windows = rate_map  # type: ignore[attr-defined]
+    win = rate_map.setdefault(resolved_src, collections.deque())
+    cutoff = now_mono - _FILE_TRANSFER_RATE_WINDOW_S
+    while win and win[0] < cutoff:
+        win.popleft()
+    if len(win) >= _FILE_TRANSFER_RATE_MAX_FRAMES:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "RATE_LIMITED",
+                "error": "File transfer frame rate limit exceeded; back off and retry",
+            },
+        }
+    win.append(now_mono)
+
+    dst_id = str(msg.get("dst_device_id") or msg.get("host_device_id") or "").strip()
+    if not dst_id:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "ERR_UNKNOWN_TARGET",
+                "error": "Non-empty dst_device_id required for file transfer forwarding",
+            },
+        }
+
+    target_w = state.resolve_writer_for_device(dst_id)
+    if target_w is None:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "ERR_TARGET_OFFLINE",
+                "error": f"Target peer {dst_id!r} is offline",
+            },
+        }
+
+    fwd = dict(msg)
+    fwd["src_device_id"] = resolved_src
+    fwd["dst_device_id"] = dst_id
+    fwd.pop("src_subslot_device_id", None)
+    fwd.pop("subslot_device_id", None)
+    if sender_slot == "mobile":
+        auth_nick = _resolve_mobile_authoritative_nickname(state, sender_writer, ws_nickname)
+        if auth_nick:
+            fwd["src_nickname"] = auth_nick
+    routed = await _safe_send_ws_json(state, target_w, fwd)
+    if not routed:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "ERR_TARGET_OFFLINE",
+                "error": f"Failed delivering {mtype} to peer {dst_id!r}",
+            },
+        }
     return None
 
 
