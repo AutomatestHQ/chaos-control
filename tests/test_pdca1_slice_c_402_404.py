@@ -107,13 +107,13 @@ public final class SliceCStateMachineDriver {
         gc.setDesktopTarget(true);
         gc.setTrackpadMode(false);
 
-        // Direct Touch: tap & double-tap -> DOUBLE_CLICK
+        // Direct Touch: tap & double-tap -> deferred TAP (0 + 2 = 2 clicks total on double-tap)
         gc.onPrimaryDown(100f, 200f, 1_000L, 40f);
         MirrorGestureController.GestureEvent tap1 = gc.onSingleFingerUp(100f, 200f, 1_040L, false, 40f, 0.25, 0.5, 0.25, 0.5);
-        check(tap1.type == MirrorGestureController.ActionType.TAP, "direct tap1");
+        check(tap1.type == MirrorGestureController.ActionType.NONE && gc.hasPendingTap(), "direct tap1 deferred");
         gc.onPrimaryDown(104f, 203f, 1_180L, 40f);
         MirrorGestureController.GestureEvent dbl = gc.onSingleFingerUp(104f, 203f, 1_210L, false, 40f, 0.26, 0.51, 0.26, 0.51);
-        check(dbl.type == MirrorGestureController.ActionType.DOUBLE_CLICK, "direct double-tap -> DOUBLE_CLICK");
+        check(dbl.type == MirrorGestureController.ActionType.DOUBLE_CLICK && !gc.hasPendingTap(), "direct double-tap -> DOUBLE_CLICK (2 clicks total)");
 
         // Direct Touch: long-press on Desktop -> RIGHT_CLICK; on Android -> LONG_PRESS
         MirrorGestureController.GestureEvent lpDesk = gc.onLongPress(0.4, 0.6);
@@ -138,15 +138,15 @@ public final class SliceCStateMachineDriver {
         MirrorGestureController.GestureEvent mv2 = gc.onTrackpadMove(10f, 0f, 1000f, 1000f, 3_020L, true);
         check(mv2.type == MirrorGestureController.ActionType.MOVE && mv2.normX > mv1.normX, "trackpad emits after >=16ms");
 
-        // Trackpad double-tap-hold-drag
+        // Trackpad double-tap-hold-drag (0 phantom clicks before drag)
         gc.onPrimaryDown(300f, 300f, 4_000L, 40f);
         MirrorGestureController.GestureEvent tpTap = gc.onSingleFingerUp(300f, 300f, 4_030L, false, 40f, 0.5, 0.5, 0.5, 0.5);
-        check(tpTap.type == MirrorGestureController.ActionType.TAP, "trackpad first tap");
+        check(tpTap.type == MirrorGestureController.ActionType.NONE && gc.hasPendingTap(), "trackpad first tap deferred");
         double dragStartX = gc.cursorNormX();
         gc.onPrimaryDown(302f, 301f, 4_150L, 40f);
         gc.onTrackpadMove(80f, 40f, 1000f, 1000f, 4_200L, true);
         MirrorGestureController.GestureEvent tpDrag = gc.onSingleFingerUp(382f, 341f, 4_260L, true, 40f, 0.5, 0.5, 0.6, 0.6);
-        check(tpDrag.type == MirrorGestureController.ActionType.DRAG && tpDrag.endNormX > dragStartX, "trackpad double-tap-hold-drag");
+        check(tpDrag.type == MirrorGestureController.ActionType.DRAG && !gc.hasPendingTap() && tpDrag.endNormX > dragStartX, "trackpad double-tap-hold-drag");
 
         // 2-finger tap -> RIGHT_CLICK, 3-finger tap -> MIDDLE_CLICK, 2-finger drag -> SCROLL
         gc.onPointerDown(2, 500f, 500f, 5_000L);

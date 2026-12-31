@@ -154,12 +154,23 @@ public final class DozeExemptionPolicy {
         String oem = normalizeOemLabel(manufacturer);
         String checklist = formatChecklistSummary(manufacturer);
         if (status == Status.OEM_FREEZER_WARNING) {
+            if (detectOemFamily(manufacturer) == OemFamily.OXYGEN_COLOR_OS) {
+                return oem
+                        + " (OplusHansManager) froze the relay process while the screen was off (OEM_FREEZE_DETECTED). "
+                        + "Allow background activity and disable App Quick Freeze to stop screen-off freezes: "
+                        + checklist + ".";
+            }
             return oem
                     + " froze the relay process while the screen was off (OEM_FREEZE_DETECTED). "
                     + "Complete the OEM checklist to stop screen-off freezes: "
                     + checklist + ".";
         }
         if (status == Status.NEEDS_EXEMPTION) {
+            if (detectOemFamily(manufacturer) == OemFamily.OXYGEN_COLOR_OS) {
+                return oem
+                        + " (OplusHansManager) can freeze the background relay WebSocket when the screen locks. "
+                        + "Allow background activity / disable App Quick Freeze: " + checklist + ".";
+            }
             return oem
                     + " Doze can suspend the background relay WebSocket when the screen locks. "
                     + "Recommended settings: " + checklist + ".";
@@ -175,7 +186,7 @@ public final class DozeExemptionPolicy {
         switch (detectOemFamily(manufacturer)) {
             case OXYGEN_COLOR_OS:
                 return Collections.unmodifiableList(Arrays.asList(
-                        "Allow background activity",
+                        "Allow background activity / disable App Quick Freeze",
                         "Allow auto-launch",
                         "Lock Chaos Control in Recents"));
             case ONE_UI:

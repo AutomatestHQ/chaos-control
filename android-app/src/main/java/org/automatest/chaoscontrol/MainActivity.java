@@ -807,10 +807,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         fleetPeersContainer.setOrientation(LinearLayout.VERTICAL);
         cardDevices.addView(fleetPeersContainer);
 
-        fleetConnectionsView = makeText("Active connections: none", 12.5f, false, false);
-        fleetConnectionsView.setPadding(0, dp(8), 0, dp(4));
-        cardDevices.addView(fleetConnectionsView);
-
         // Slot 1: Mobile Row ("This Phone (Android)")
         LinearLayout mobileBox = makeInsetBox(dp(8));
         LinearLayout mobTop = new LinearLayout(this);
@@ -820,8 +816,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         LinearLayout mobLabels = new LinearLayout(this);
         mobLabels.setOrientation(LinearLayout.VERTICAL);
         mobLabels.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        mobileNameView = makeText(liveMobileNickname, 14f, true, true);
-        mobileSubtitleView = makeText("Android • This Phone", 11f, false, false);
+        mobileNameView = makeText(liveMobileNickname + " [Android]", 14f, true, true);
+        mobileSubtitleView = makeText("Android \u00b7 This Phone", 11f, false, false);
         mobLabels.addView(mobileNameView);
         mobLabels.addView(mobileSubtitleView);
 
@@ -891,6 +887,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         desktopActionsRow.addView(desktopActionBtn);
         desktopBox.addView(desktopActionsRow);
         cardDevices.addView(desktopBox);
+
+        fleetConnectionsView = makeText("Active connections: none", 12.5f, false, false);
+        fleetConnectionsView.setPadding(0, dp(10), 0, dp(2));
+        cardDevices.addView(fleetConnectionsView);
+
         page.addView(cardDevices);
 
         // Card 4: Live RPC Console & Exit Diagnostics
@@ -2067,12 +2068,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private static String formatPlatformLabel(String raw) {
         if (raw == null) return "Desktop";
         String low = raw.trim().toLowerCase(Locale.ROOT);
+        if (low.contains("ios") || low.contains("iphone") || low.contains("ipad")) return "iOS";
         if ("linux".equals(low)) return "Linux";
         if ("windows".equals(low)) return "Windows";
         if ("macos".equals(low) || "darwin".equals(low)) return "macOS";
         if ("android".equals(low)) return "Android";
         if ("android_vr".equals(low) || "vr".equals(low)) return "Chaos VR";
-        if ("ios".equals(low)) return "iOS";
         return raw.isEmpty() ? "Desktop" : raw;
     }
 
@@ -2100,10 +2101,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         boolean showDisconnectedSuffix = liveMobileDisconnectedByUser
                 && snap.state == ConnectionSnapshot.State.STOPPED;
 
-        mobileNameView.setText(shownMobNick);
+        mobileNameView.setText(shownMobNick + " [Android]");
         mobileSubtitleView.setText(showDisconnectedSuffix
-                ? "Android • This Device (Local Host) • Relay Stopped"
-                : "Android • This Device (Local Host)");
+                ? "Android \u00b7 This Device (Local Host) \u00b7 Relay Stopped"
+                : "Android \u00b7 This Device (Local Host)");
 
         String selfPill = snap.selfCardPillLabel();
         int selfPillBg;
@@ -2221,7 +2222,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             top.setGravity(Gravity.CENTER_VERTICAL);
 
             TextView nameTv = new TextView(this);
-            nameTv.setText(nick + "  [" + formatPlatformLabel(plat) + "]");
+            nameTv.setText(nick + " [" + formatPlatformLabel(plat) + "]");
             nameTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
             nameTv.setTypeface(Typeface.DEFAULT_BOLD);
             nameTv.setTextColor(caliberTokens.textPrimary);

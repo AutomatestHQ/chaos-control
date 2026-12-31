@@ -472,6 +472,11 @@ final class ShizukuBridgeManager {
                         .put("ok", false)
                         .put("error_code", quickDec.errorCode)
                         .put("error", quickDec.reason);
+                if (cmd.startsWith("stream.")) {
+                    denied.put("cmd", cmd)
+                            .put("target_fps", 0)
+                            .put("state", "CAPTURE_ERROR");
+                }
                 recordTrace(cmd, false, quickDec.errorCode, tStartNs);
                 return denied;
             }
@@ -479,10 +484,16 @@ final class ShizukuBridgeManager {
         if (wantsMain && !"ping".equals(effCmd) && !"session.close".equals(effCmd) && !isTeardown && !allowMain) {
             appendLog("BLOCKED Display-0 request (" + cmd + "): Allow Main Screen is OFF.");
             recordTrace(cmd, false, "MAIN_DISPLAY_LOCKED", tStartNs);
-            return new JSONObject()
+            JSONObject denied = new JSONObject()
                     .put("ok", false)
                     .put("error_code", "MAIN_DISPLAY_LOCKED")
                     .put("error", "Main screen (Display 0) access is locked in ChaosControl settings; use screen='background'.");
+            if (cmd.startsWith("stream.")) {
+                denied.put("cmd", cmd)
+                        .put("target_fps", 0)
+                        .put("state", "CAPTURE_ERROR");
+            }
+            return denied;
         }
         return null;
     }

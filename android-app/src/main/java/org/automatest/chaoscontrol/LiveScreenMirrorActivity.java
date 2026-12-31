@@ -166,8 +166,20 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private boolean movedPastSlop = false;
     private boolean longPressFired = false;
 
+    private final Runnable pendingSingleTapRunnable = () -> {
+        if (isFinishing() || isDestroyed() || staleErrorBlockingInput) {
+            gestureController.cancelPendingTap();
+            return;
+        }
+        MirrorGestureController.GestureEvent ev = gestureController.flushPendingTapNow();
+        if (ev.type == MirrorGestureController.ActionType.TAP) {
+            dispatchGestureEvent(ev);
+        }
+    };
+
     private final Runnable longPressRunnable = () -> {
         if (!movedPastSlop && !scalingActive && !multiTouchGestureActive && !staleErrorBlockingInput) {
+            uiHandler.removeCallbacks(pendingSingleTapRunnable);
             longPressFired = true;
             double[] directCoords = mapPointToNormalized(downX, downY);
             double nx = directCoords != null ? directCoords[0] : gestureController.cursorNormX();
@@ -221,10 +233,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private Button keyboardBtn;
     private Button filesBtn;
     private Button displayOrNavBtn;
-    private LinearLayout androidNavCluster;
-    private Button navBackBtn;
-    private Button navHomeBtn;
-    private Button navRecentsBtn;
     private Button moreBtn;
 
     private final Runnable certProvisionTimeoutRunnable = () -> {
@@ -355,6 +363,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     @Override
     protected void onStop() {
+        uiHandler.removeCallbacks(pendingSingleTapRunnable);
+        gestureController.cancelPendingTap();
         uiHandler.removeCallbacks(longPressRunnable);
         uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
         uiHandler.removeCallbacks(streamStartTimeoutRunnable);
@@ -409,6 +419,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private boolean isAndroidTarget() {
         return platformFamily == MirrorTelemetryModel.PlatformFamily.ANDROID;
+    }
+
+    private boolean isIosTarget() {
+        return platformFamily == MirrorTelemetryModel.PlatformFamily.IOS;
     }
 
     private void buildUi() {
@@ -482,7 +496,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         osBadgeView.setLayoutParams(osLp);
         topBar.addView(osBadgeView);
 
-        // Read-only Zoom % indicator (100%–400%, tabular-nums), driven live by pinch-to-zoom (#404)
+        // Zoom % indicator (100%–400%, tabular-nums), 1-tap reset to 100% when zoomed (#404/#428)
         zoomPercentBadge = new TextView(this);
         zoomPercentBadge.setText(MirrorViewportMath.formatZoomPercent(zoomScale));
         zoomPercentBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
@@ -493,11 +507,37 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         zoomPercentBadge.setFocusable(false);
         zoomPercentBadge.setContentDescription("Viewport zoom percentage");
         zoomPercentBadge.setPadding(dp(6), dp(3), dp(6), dp(3));
+        zoomPercentBadge.setOnClickListener(v -> {
+            if (zoomScale > MIN_ZOOM_SCALE + 0.001f) {
+                performMirrorHaptic(zoomPercentBadge, CaliberAsyncAction.HapticCue.LIGHT_TAP);
+                resetViewportZoomAndPan();
+            }
+        });
         LinearLayout.LayoutParams zoomLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         zoomLp.setMarginEnd(dp(4));
         zoomPercentBadge.setLayoutParams(zoomLp);
         topBar.addView(zoomPercentBadge);
+        // Fitts >= 48dp TouchDelegate around compact zoomPercentBadge without expanding topBar height.
+        topBar.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (zoomPercentBadge == null) {
+                return;
+            }
+            android.graphics.Rect hit = new android.graphics.Rect();
+            zoomPercentBadge.getHitRect(hit);
+            if (hit.isEmpty()) {
+                return;
+            }
+            int padW = Math.max(0, (fittsMinPx - hit.width() + 1) / 2);
+            int padH = Math.max(0, (fittsMinPx - hit.height() + 1) / 2);
+            hit.inset(-padW, -padH);
+            hit.top = Math.max(0, hit.top);
+            hit.bottom = Math.min(bottom - top, hit.bottom);
+            if (disconnectBtn != null && disconnectBtn.getLeft() > hit.left) {
+                hit.right = Math.min(hit.right, disconnectBtn.getLeft());
+            }
+            topBar.setTouchDelegate(new android.view.TouchDelegate(hit, zoomPercentBadge));
+        });
 
         telemetryPill = new TextView(this);
         telemetryPill.setText("0 fps • " + transportLabel + " • --");
@@ -657,24 +697,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         filesBtn = makeRailButton("Files", fittsMinPx, v -> showFilesBottomSheet());
 
         if (isAndroidTarget()) {
-            // Dedicated non-scrolling Android 3-key nav bar (48dp targets, zero overflow in Portrait or Landscape).
-            androidNavCluster = new LinearLayout(this);
-            androidNavCluster.setOrientation(LinearLayout.HORIZONTAL);
-            androidNavCluster.setGravity(Gravity.CENTER);
-            navBackBtn = makeCompactNavButton("◀ Back", "Back", fittsMinPx, v -> sendAndroidGlobalKey("back", "4"));
-            navHomeBtn = makeCompactNavButton("● Home", "Home", fittsMinPx, v -> sendAndroidGlobalKey("home", "3"));
-            navRecentsBtn = makeCompactNavButton("▢ Recents", "Recents", fittsMinPx, v -> sendAndroidGlobalKey("recents", "187"));
-            androidNavCluster.addView(navBackBtn);
-            androidNavCluster.addView(navHomeBtn);
-            androidNavCluster.addView(navRecentsBtn);
-            workspaceLayout.addView(androidNavCluster);
-
-            displayOrNavBtn = makeRailButton("Display", fittsMinPx, v -> {
-                androidUseBackgroundDisplay = !androidUseBackgroundDisplay;
-                displayOrNavBtn.setText(androidUseBackgroundDisplay ? "BG Disp" : "Display");
-                sendStreamStart();
-            });
-            CaliberPressFeedback.lockMinWidthForLabels(displayOrNavBtn, fittsMinPx, "Display", "BG Disp");
+            // Aligned 1:1 with MirrorTelemetryModel.primaryRailSlots(ANDROID): mode, keyboard, files, nav, more.
+            displayOrNavBtn = makeRailButton("Nav", fittsMinPx, v -> showAndroidNavDialog());
+        } else if (isIosTarget()) {
+            // Aligned 1:1 with MirrorTelemetryModel.primaryRailSlots(IOS): mode, keyboard, files, info, more.
+            displayOrNavBtn = makeRailButton("Info", fittsMinPx, v -> showSessionTelemetryDialog());
         } else {
             displayOrNavBtn = makeRailButton("Display", fittsMinPx, v -> showDisplayPickerDialog());
         }
@@ -706,24 +733,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             ccLp.setMarginEnd(dp(6));
             canvasContainer.setLayoutParams(ccLp);
 
-            if (androidNavCluster != null) {
-                androidNavCluster.setOrientation(LinearLayout.VERTICAL);
-                LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
-                        dp(64), LinearLayout.LayoutParams.MATCH_PARENT);
-                navLp.setMarginEnd(dp(4));
-                androidNavCluster.setLayoutParams(navLp);
-                if (navBackBtn != null) navBackBtn.setText("◀");
-                if (navHomeBtn != null) navHomeBtn.setText("●");
-                if (navRecentsBtn != null) navRecentsBtn.setText("▢");
-                for (int i = 0; i < androidNavCluster.getChildCount(); i++) {
-                    View child = androidNavCluster.getChildAt(i);
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-                    lp.topMargin = i == 0 ? 0 : dp(4);
-                    child.setLayoutParams(lp);
-                }
-            }
-
             actionRail.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(
                     dp(76), LinearLayout.LayoutParams.MATCH_PARENT);
@@ -741,24 +750,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
             ccLp.bottomMargin = dp(6);
             canvasContainer.setLayoutParams(ccLp);
-
-            if (androidNavCluster != null) {
-                androidNavCluster.setOrientation(LinearLayout.HORIZONTAL);
-                LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, fittsMinPx);
-                navLp.bottomMargin = dp(4);
-                androidNavCluster.setLayoutParams(navLp);
-                if (navBackBtn != null) navBackBtn.setText("◀ Back");
-                if (navHomeBtn != null) navHomeBtn.setText("● Home");
-                if (navRecentsBtn != null) navRecentsBtn.setText("▢ Recents");
-                for (int i = 0; i < androidNavCluster.getChildCount(); i++) {
-                    View child = androidNavCluster.getChildAt(i);
-                    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                            0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
-                    lp.setMarginStart(i == 0 ? 0 : dp(4));
-                    child.setLayoutParams(lp);
-                }
-            }
 
             actionRail.setOrientation(LinearLayout.HORIZONTAL);
             LinearLayout.LayoutParams railLp = new LinearLayout.LayoutParams(
@@ -794,30 +785,36 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         return b;
     }
 
-    private Button makeCompactNavButton(String glyph, String desc, int minHeightPx, View.OnClickListener listener) {
-        Button b = new Button(this);
-        b.setText(glyph);
-        b.setContentDescription(desc);
-        b.setAllCaps(false);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setIncludeFontPadding(false);
-        b.setSingleLine(true);
-        b.setGravity(Gravity.CENTER);
-        b.setMinWidth(minHeightPx);
-        b.setMinimumWidth(minHeightPx);
-        b.setMinHeight(minHeightPx);
-        b.setMinimumHeight(minHeightPx);
-        b.setPadding(0, 0, 0, 0);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
-        lp.setMarginStart(dp(2));
-        lp.setMarginEnd(dp(2));
-        b.setLayoutParams(lp);
-        b.setOnClickListener(listener);
-        CaliberPressFeedback.attach(b, this::isReducedMotionEnabled);
-        neutralButtons.add(b);
-        return b;
+    private void showAndroidNavDialog() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        final String displayOption = androidUseBackgroundDisplay
+                ? "Switch to Main Display"
+                : "Switch to Background Display";
+        final String[] items = new String[]{
+                "◀ Back",
+                "● Home",
+                "▢ Recents",
+                displayOption
+        };
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        AlertDialog.Builder builder = createCaliberDialogBuilder("Android Navigation", dialogRef);
+        builder.setItems(items, (dialog, which) -> {
+            performMirrorHaptic(displayOrNavBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
+            if (which == 0) {
+                sendAndroidGlobalKey("back", "4");
+            } else if (which == 1) {
+                sendAndroidGlobalKey("home", "3");
+            } else if (which == 2) {
+                sendAndroidGlobalKey("recents", "187");
+            } else if (which == 3) {
+                androidUseBackgroundDisplay = !androidUseBackgroundDisplay;
+                sendStreamStart();
+            }
+        });
+        builder.setNegativeButton("Close", null);
+        showCaliberDialog(builder.create(), dialogRef);
     }
 
     private void toggleInputMode() {
@@ -1595,29 +1592,31 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         input.setPadding(dp(12), dp(10), dp(12), dp(10));
         content.addView(input);
 
-        // Modifier toggles strip (Ctrl, Alt, Super/Cmd, Shift)
-        HorizontalScrollView modScroll = new HorizontalScrollView(dialogCtx);
-        modScroll.setPadding(0, dp(10), 0, dp(6));
-        LinearLayout modRow = new LinearLayout(dialogCtx);
-        modRow.setOrientation(LinearLayout.HORIZONTAL);
-        modRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, modCtrl ? "Ctrl*" : "Ctrl", v -> {
-            modCtrl = !modCtrl;
-            ((Button) v).setText(modCtrl ? "Ctrl*" : "Ctrl");
-        }));
-        modRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, modAlt ? "Alt*" : "Alt", v -> {
-            modAlt = !modAlt;
-            ((Button) v).setText(modAlt ? "Alt*" : "Alt");
-        }));
-        modRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, modSuper ? "Super*" : "Super", v -> {
-            modSuper = !modSuper;
-            ((Button) v).setText(modSuper ? "Super*" : "Super");
-        }));
-        modRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, modShift ? "Shift*" : "Shift", v -> {
-            modShift = !modShift;
-            ((Button) v).setText(modShift ? "Shift*" : "Shift");
-        }));
-        modScroll.addView(modRow);
-        content.addView(modScroll);
+        // Modifier toggles strip (desktop & Android only; excluded on iOS targets)
+        if (!isIosTarget()) {
+            HorizontalScrollView modScroll = new HorizontalScrollView(dialogCtx);
+            modScroll.setPadding(0, dp(10), 0, dp(6));
+            LinearLayout modRow = new LinearLayout(dialogCtx);
+            modRow.setOrientation(LinearLayout.HORIZONTAL);
+            modRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, modCtrl ? "Ctrl*" : "Ctrl", v -> {
+                modCtrl = !modCtrl;
+                ((Button) v).setText(modCtrl ? "Ctrl*" : "Ctrl");
+            }));
+            modRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, modAlt ? "Alt*" : "Alt", v -> {
+                modAlt = !modAlt;
+                ((Button) v).setText(modAlt ? "Alt*" : "Alt");
+            }));
+            modRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, modSuper ? "Super*" : "Super", v -> {
+                modSuper = !modSuper;
+                ((Button) v).setText(modSuper ? "Super*" : "Super");
+            }));
+            modRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, modShift ? "Shift*" : "Shift", v -> {
+                modShift = !modShift;
+                ((Button) v).setText(modShift ? "Shift*" : "Shift");
+            }));
+            modScroll.addView(modRow);
+            content.addView(modScroll);
+        }
 
         // Special keys & navigation strip
         HorizontalScrollView specialScroll = new HorizontalScrollView(dialogCtx);
@@ -1642,25 +1641,29 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         specialScroll.addView(specialRow);
         content.addView(specialScroll);
 
-        // Common hotkeys & F1-F12 strip
-        HorizontalScrollView comboScroll = new HorizontalScrollView(dialogCtx);
-        LinearLayout comboRow = new LinearLayout(dialogCtx);
-        comboRow.setOrientation(LinearLayout.HORIZONTAL);
-        comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+C", v -> sendDesktopOrAndroidKey("c", "31", true, false, false, false)));
-        comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+V", v -> sendDesktopOrAndroidKey("v", "50", true, false, false, false)));
-        comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+X", v -> sendDesktopOrAndroidKey("x", "52", true, false, false, false)));
-        comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+Z", v -> sendDesktopOrAndroidKey("z", "54", true, false, false, false)));
-        comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+A", v -> sendDesktopOrAndroidKey("a", "29", true, false, false, false)));
-        comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Alt+Tab", v -> sendDesktopOrAndroidKey("Tab", "61", false, true, false, false)));
-        comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+Alt+Del", v -> sendDesktopOrAndroidKey("Delete", "112", true, true, false, false)));
-        for (int f = 1; f <= 12; f++) {
-            final String fKey = "F" + f;
-            final String fCode = String.valueOf(130 + f);
-            comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, fKey, v ->
-                    sendDesktopOrAndroidKey(fKey, fCode, modCtrl, modAlt, modShift, modSuper)));
+        // Common hotkeys & F1-F12 strip (desktop-only combos omitted on iOS/Android)
+        if (!isIosTarget()) {
+            HorizontalScrollView comboScroll = new HorizontalScrollView(dialogCtx);
+            LinearLayout comboRow = new LinearLayout(dialogCtx);
+            comboRow.setOrientation(LinearLayout.HORIZONTAL);
+            comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+C", v -> sendDesktopOrAndroidKey("c", "31", true, false, false, false)));
+            comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+V", v -> sendDesktopOrAndroidKey("v", "50", true, false, false, false)));
+            comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+X", v -> sendDesktopOrAndroidKey("x", "52", true, false, false, false)));
+            comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+Z", v -> sendDesktopOrAndroidKey("z", "54", true, false, false, false)));
+            comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+A", v -> sendDesktopOrAndroidKey("a", "29", true, false, false, false)));
+            if (platformFamily == MirrorTelemetryModel.PlatformFamily.DESKTOP) {
+                comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Alt+Tab", v -> sendDesktopOrAndroidKey("Tab", "61", false, true, false, false)));
+                comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, "Ctrl+Alt+Del", v -> sendDesktopOrAndroidKey("Delete", "112", true, true, false, false)));
+            }
+            for (int f = 1; f <= 12; f++) {
+                final String fKey = "F" + f;
+                final String fCode = String.valueOf(130 + f);
+                comboRow.addView(makeKeyChip(dialogCtx, p, fittsMinPx, fKey, v ->
+                        sendDesktopOrAndroidKey(fKey, fCode, modCtrl, modAlt, modShift, modSuper)));
+            }
+            comboScroll.addView(comboRow);
+            content.addView(comboScroll);
         }
-        comboScroll.addView(comboRow);
-        content.addView(comboScroll);
 
         final AlertDialog[] dialogRef = new AlertDialog[1];
         AlertDialog.Builder builder = createCaliberDialogBuilder("Keyboard & Special Keys", dialogRef);
@@ -1738,9 +1741,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             sendDesktopOrAndroidKey("Tab", "61", false, true, false, false);
         } else if ("Display: Main / Background".equals(action)) {
             androidUseBackgroundDisplay = !androidUseBackgroundDisplay;
-            if (displayOrNavBtn != null && isAndroidTarget()) {
-                displayOrNavBtn.setText(androidUseBackgroundDisplay ? "BG Disp" : "Display");
-            }
             sendStreamStart();
         } else if ("Wake / Power".equals(action) || "Lock Screen (Super+L)".equals(action)) {
             if (isAndroidTarget()) {
@@ -2015,7 +2015,13 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             frameView.setTranslationY(panY);
         }
         if (zoomPercentBadge != null) {
+            boolean zoomed = zoomScale > MIN_ZOOM_SCALE + 0.001f;
             zoomPercentBadge.setText(MirrorViewportMath.formatZoomPercent(zoomScale));
+            zoomPercentBadge.setClickable(zoomed);
+            zoomPercentBadge.setFocusable(zoomed);
+            zoomPercentBadge.setContentDescription(zoomed
+                    ? "Reset viewport zoom to 100%"
+                    : "Viewport zoom percentage");
         }
         refreshCursorOverlay();
     }
@@ -2104,6 +2110,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             multiTouchGestureActive = true;
             movedPastSlop = true;
             uiHandler.removeCallbacks(longPressRunnable);
+            uiHandler.removeCallbacks(pendingSingleTapRunnable);
             updateTwoFingerCentroid(event, -1);
             float spanPx = pointerCount >= 2
                     ? (float) Math.hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0))
@@ -2161,6 +2168,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         }
         if (action == MotionEvent.ACTION_CANCEL) {
             uiHandler.removeCallbacks(longPressRunnable);
+            uiHandler.removeCallbacks(pendingSingleTapRunnable);
             gestureController.resetTransientGestureState();
             if (multiTouchGestureActive || scalingActive) {
                 multiTouchGestureActive = false;
@@ -2196,21 +2204,30 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     event.getX(), event.getY(), nowMs, movedPastSlop, doubleTapSlopPx, sx, sy, ex, ey);
             if (!gestureController.isTrackpadMode()
                     && (ev.type == MirrorGestureController.ActionType.TAP
-                            || ev.type == MirrorGestureController.ActionType.DOUBLE_CLICK)
+                            || ev.type == MirrorGestureController.ActionType.DOUBLE_CLICK
+                            || (ev.type == MirrorGestureController.ActionType.NONE && gestureController.hasPendingTap()))
                     && cursorOverlayView != null) {
                 cursorOverlayView.triggerTapRipple(event.getX(), event.getY(), isReducedMotionEnabled());
             }
             refreshCursorOverlay();
-            dispatchGestureEvent(ev);
+            if (ev.type == MirrorGestureController.ActionType.NONE && gestureController.hasPendingTap()) {
+                uiHandler.removeCallbacks(pendingSingleTapRunnable);
+                uiHandler.postDelayed(pendingSingleTapRunnable, MirrorGestureController.DOUBLE_TAP_WINDOW_MS);
+            } else {
+                uiHandler.removeCallbacks(pendingSingleTapRunnable);
+                dispatchGestureEvent(ev);
+            }
             return true;
         }
         if (multiTouchGestureActive || scalingActive || pointerCount > 1) {
             uiHandler.removeCallbacks(longPressRunnable);
+            uiHandler.removeCallbacks(pendingSingleTapRunnable);
             movedPastSlop = true;
             return true;
         }
 
         if (action == MotionEvent.ACTION_DOWN) {
+            uiHandler.removeCallbacks(pendingSingleTapRunnable);
             multiTouchGestureActive = false;
             scalingOccurredInGesture = false;
             downX = event.getX();
@@ -2220,6 +2237,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             movedPastSlop = false;
             longPressFired = false;
             gestureController.onPrimaryDown(downX, downY, nowMs, doubleTapSlopPx);
+            if (gestureController.hasPendingTap()) {
+                // Displaced rapid tap on a different target: flush previous pending click immediately.
+                MirrorGestureController.GestureEvent prevTap = gestureController.flushPendingTapNow();
+                dispatchGestureEvent(prevTap);
+            }
             uiHandler.removeCallbacks(longPressRunnable);
             uiHandler.postDelayed(longPressRunnable, LONG_PRESS_TIMEOUT_MS);
             return true;
@@ -2297,7 +2319,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             showCanvasOverlay(overlayTitle, overlayDetail, pres.showOverlayRetry);
         } else if (pres.surface == MirrorTelemetryModel.ErrorSurface.STALE_FRAME_TOAST) {
             hideCanvasOverlay();
-            showMirrorToastBanner(toastText == null || toastText.isEmpty() ? overlayTitle : toastText);
+            boolean showRetry = telemetryModel.statusState() != MirrorTelemetryModel.StatusState.CONNECTING;
+            String bannerText = (toastText == null || toastText.isEmpty())
+                    ? (showRetry ? overlayTitle : "Reconnecting...")
+                    : toastText;
+            showMirrorToastBanner(bannerText, showRetry);
         } else {
             hideCanvasOverlay();
             hideMirrorToastBanner();
@@ -2467,10 +2493,17 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     }
 
     private void showMirrorToastBanner(String text) {
+        showMirrorToastBanner(text, true);
+    }
+
+    private void showMirrorToastBanner(String text, boolean showRetryButton) {
         if (mirrorToastBanner == null || mirrorToastTextView == null) {
             return;
         }
         mirrorToastTextView.setText(text == null ? "" : text);
+        if (mirrorToastRetryBtn != null) {
+            mirrorToastRetryBtn.setVisibility(showRetryButton ? View.VISIBLE : View.GONE);
+        }
         styleMirrorToastBanner(currentPalette());
         mirrorToastBanner.setVisibility(View.VISIBLE);
     }
@@ -2485,13 +2518,14 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         if (mirrorToastBanner == null || p == null) {
             return;
         }
+        boolean reconnecting = telemetryModel.statusState() == MirrorTelemetryModel.StatusState.CONNECTING;
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(p.pillErrBg);
+        bg.setColor(reconnecting ? p.pillWarnBg : p.pillErrBg);
         bg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
         bg.setStroke(Math.max(1, dp(1)), p.border);
         mirrorToastBanner.setBackground(bg);
         if (mirrorToastTextView != null) {
-            mirrorToastTextView.setTextColor(p.pillErrFg);
+            mirrorToastTextView.setTextColor(reconnecting ? p.pillWarnFg : p.pillErrFg);
         }
         if (mirrorToastRetryBtn != null) {
             GradientDrawable rb = new GradientDrawable();
@@ -2529,7 +2563,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             applyErrorSurface(
                     "Provisioning stream certificate...",
                     "Requesting owner-signed stream capability for " + targetNickname + ".",
-                    "");
+                    "Reconnecting...");
             updateTelemetryUi();
             boolean sent = ChaosRelayService.requestPeerStreamCertIfNeeded(this, canonicalTargetHost);
             if (!sent) {
@@ -2555,7 +2589,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         applyErrorSurface(
                 "Connecting to " + targetNickname + "...",
                 "Starting E2EE live screen stream.",
-                "");
+                "Reconnecting...");
         updateTelemetryUi();
         sendStreamStart();
     }
@@ -3008,7 +3042,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                                 showE2eeError("Stream frame decode failed.");
                             }
                         } catch (Throwable t) {
-                            showE2eeError("Stream E2EE decrypt failed: " + t.getClass().getSimpleName());
+                            boolean authFail = isGcmAuthFailure(t);
+                            String errMsg = authFail
+                                    ? CaliberAsyncAction.guidanceForErrorCode("E2EEDecryptError")
+                                    : ("Stream E2EE decrypt failed: " + t.getClass().getSimpleName());
+                            showE2eeError(errMsg);
                         } finally {
                             decodeInFlight.set(false);
                         }
@@ -3083,20 +3121,16 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 e2eeErrorActive = false;
                 telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.IDLE);
                 resetRetryActionQuietly();
-                if (lastRenderedBitmap == null) {
-                    applyErrorSurface(
-                            "Stream idle",
-                            "Waiting for active screen updates from " + targetNickname + ".",
-                            "");
-                }
+                applyErrorSurface(
+                        "Stream idle",
+                        "Waiting for active screen updates from " + targetNickname + ".",
+                        "");
             } else if ("CONNECTING".equals(state)) {
-                if (lastRenderedBitmap == null) {
-                    telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.CONNECTING);
-                    applyErrorSurface(
-                            "Connecting to " + targetNickname + "...",
-                            "Waiting for first encrypted frame.",
-                            "");
-                }
+                telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.CONNECTING);
+                applyErrorSurface(
+                        "Connecting to " + targetNickname + "...",
+                        "Waiting for first encrypted frame.",
+                        "Reconnecting...");
             } else if (!errCode.isEmpty() || (isVerifiedControlMsg && src.has("ok") && !src.optBoolean("ok", true))) {
                 String effErrCode = !errCode.isEmpty() ? errCode : src.optString("error", "STREAM_STATUS_FAILED");
                 if ("STREAM_CERT_EPOCH_REVOKED".equals(effErrCode)
@@ -3115,6 +3149,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 boolean isBenignInputErr = "stream.input".equals(statusCmd)
                         && !"ERR_TARGET_OFFLINE".equals(effErrCode)
                         && !"USER_TAKEOVER_EPOCH_REVOKED".equals(effErrCode)
+                        && !"MAIN_DISPLAY_LOCKED".equals(effErrCode)
+                        && !"OWNER_PAUSED".equals(effErrCode)
                         && lastRenderedBitmap != null;
                 if (!isBenignInputErr) {
                     boolean offlineErr = "ERR_TARGET_OFFLINE".equals(effErrCode) || "OFFLINE".equals(state);
@@ -3182,6 +3218,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         telemetryPill.setBackground(pillBg);
         telemetryPill.setTextColor(fgColor);
 
+        // Dark mode renders its single status dot inside telemetryPill ("● "); light mode uses statusDotView.
+        statusDotView.setVisibility(p.dark ? View.GONE : View.VISIBLE);
         GradientDrawable dotBg = new GradientDrawable();
         dotBg.setShape(GradientDrawable.OVAL);
         dotBg.setColor(dotColor);
@@ -3337,6 +3375,23 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         }
     }
 
+    private static boolean isGcmAuthFailure(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth < 6) {
+            if (cur instanceof javax.crypto.AEADBadTagException) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null && (msg.contains("GCM_AUTH_FAILED") || msg.contains("E2EE_DECRYPT_FAILED"))) {
+                return true;
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
+    }
+
     private void showE2eeError(String message) {
         e2eeErrorActive = true;
         Log.w(LOG_TAG, message);
@@ -3362,11 +3417,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             return "OS";
         }
         String norm = rawPlatform.trim().toLowerCase(Locale.ROOT);
+        if (norm.contains("ios") || norm.contains("iphone") || norm.contains("ipad")) return "iOS";
         if (norm.contains("linux")) return "Linux";
         if (norm.contains("win")) return "Win";
         if (norm.contains("mac") || norm.contains("darwin")) return "macOS";
-        if (norm.contains("android") || norm.contains("mobile")) return "Android";
-        if (norm.contains("ios")) return "iOS";
+        if (norm.contains("android") || norm.contains("mobile") || norm.contains("phone")) return "Android";
         return rawPlatform.trim();
     }
 

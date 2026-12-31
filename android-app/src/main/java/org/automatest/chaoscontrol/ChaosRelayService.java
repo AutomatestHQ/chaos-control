@@ -1774,13 +1774,16 @@ public final class ChaosRelayService extends Service {
                 }
                 String hardwareModel = (Build.MANUFACTURER + " " + Build.MODEL).trim();
                 String canonicalDeviceId = deriveCanonicalMobileDeviceId(cfg.deviceSpkiSha256());
+                android.content.pm.PackageInfo helloPkg = resolveAppPackageInfo();
                 JSONObject hello = new JSONObject()
                         .put("type", "device_hello")
                         .put("slot", "mobile")
                         .put("nickname", cfg.deviceNickname())
                         .put("platform", "android")
                         .put("device", hardwareModel)
-                        .put("hardware_model", hardwareModel);
+                        .put("hardware_model", hardwareModel)
+                        .put("app_version", extractAppVersionName(helloPkg))
+                        .put("app_version_code", extractAppVersionCode(helloPkg));
                 if (!canonicalDeviceId.isEmpty()) {
                     hello.put("device_id", canonicalDeviceId);
                 }
@@ -2244,6 +2247,9 @@ public final class ChaosRelayService extends Service {
         if ("device.capabilities".equals(cmd)) {
             JSONObject caps = rawRes.optJSONObject("capabilities");
             if (caps != null) {
+                android.content.pm.PackageInfo capPkg = resolveAppPackageInfo();
+                caps.put("app_version", extractAppVersionName(capPkg));
+                caps.put("app_version_code", extractAppVersionCode(capPkg));
                 caps.put("keep_screen_awake_during_session", cfg.keepScreenAwakeDuringSession());
                 caps.put("wake_screen_for_active_session_and_restore", cfg.wakeScreenForSession());
                 caps.put("woke_display_for_session", screenWakePolicy.wokeDisplayForSession());
@@ -2254,6 +2260,25 @@ public final class ChaosRelayService extends Service {
             return new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawRes.toString()));
         }
         return rawRes;
+    }
+
+    private android.content.pm.PackageInfo resolveAppPackageInfo() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String extractAppVersionName(android.content.pm.PackageInfo pkgInfo) {
+        if (pkgInfo != null && pkgInfo.versionName != null && !pkgInfo.versionName.trim().isEmpty()) {
+            return pkgInfo.versionName.trim();
+        }
+        return "unknown";
+    }
+
+    private static long extractAppVersionCode(android.content.pm.PackageInfo pkgInfo) {
+        return pkgInfo != null ? Math.max(0L, pkgInfo.getLongVersionCode()) : 0L;
     }
 
     private static JSONObject applyOwnerPolicyToStep(
