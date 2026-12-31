@@ -270,10 +270,10 @@ jobs:
           chmod 0700 "$XDG_RUNTIME_DIR"
           cat > "$XDG_RUNTIME_DIR/sway.conf" <<'EOF'
           output HEADLESS-1 resolution 1280x720
-          xwayland enable
+          xwayland force
           default_border none
           EOF
-          WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_NO_HARDWARE_CURSORS=1 \
+          WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 WLR_NO_HARDWARE_CURSORS=1 \
             sway -c "$XDG_RUNTIME_DIR/sway.conf" >"$XDG_RUNTIME_DIR/sway.log" 2>&1 &
           sway_pid=$!
           cleanup() {
@@ -298,32 +298,50 @@ jobs:
           done
           test -n "${SWAYSOCK:-}" && test -n "${WAYLAND_DISPLAY:-}"
           for _ in $(seq 1 40); do
-            xdisp=$(ls -1 /tmp/.X11-unix/ 2>/dev/null | sed -n 's/^X\([0-9][0-9]*\)$/:\1/p' | head -n 1 || true)
-            if [ -n "$xdisp" ]; then
-              export DISPLAY="$xdisp"
+            if swaymsg -t get_outputs 2>/dev/null | grep -q '"HEADLESS-1"'; then
               break
             fi
             sleep 0.25
           done
+          for _ in $(seq 1 40); do
+            xdisp=$(ls -1 /tmp/.X11-unix/ 2>/dev/null | sed -n 's/^X\([0-9][0-9]*\)$/:\1/p' | head -n 1 || true)
+            if [ -n "$xdisp" ]; then
+              export DISPLAY="$xdisp"
+              if env -u LD_LIBRARY_PATH /usr/bin/python3 -c 'import tkinter as tk; r=tk.Tk(); r.update(); r.destroy()' >/dev/null 2>&1; then
+                break
+              fi
+            fi
+            sleep 0.25
+          done
           test -n "${DISPLAY:-}"
-          /usr/bin/python3 - <<'PY'
+          env -u LD_LIBRARY_PATH /usr/bin/python3 - <<'PY'
           import json, os, subprocess, sys, time
           sys.path.insert(0, "desktop-agent")
           import capture_driver
           tk_code = (
               "import tkinter as tk;"
               "r=tk.Tk(); r.title('ChaosControl HUD'); r.geometry('128x128+100+100');"
-              "r.configure(bg='#ff00ff'); r.mainloop()"
+              "r.configure(bg='#ff00ff'); r.update(); r.mainloop()"
           )
-          proc = subprocess.Popen(["/usr/bin/python3", "-c", tk_code])
+          proc = subprocess.Popen(
+              ["/usr/bin/python3", "-c", tk_code],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
           try:
               ids = []
-              for _ in range(30):
+              for _ in range(50):
+                  if proc.poll() is not None:
+                      out, err = proc.communicate(timeout=2)
+                      raise AssertionError(f"Tk HUD exited early rc={proc.returncode} stdout={out!r} stderr={err!r}")
                   ids = capture_driver.discover_wayland_hud_ids()
                   if ids:
                       break
                   time.sleep(0.2)
-              assert ids, "no ChaosControl HUD window discovered in sway tree"
+              if not ids:
+                  tree = subprocess.run(["swaymsg", "-t", "get_tree"], capture_output=True, text=True, check=False)
+                  raise AssertionError(f"no ChaosControl HUD window discovered in sway tree; tree={tree.stdout[:2000]}")
               time.sleep(0.3)
               raw = capture_driver._grim_capture_rgb("grim")
               raw_hits = sum(1 for i in range(0, len(raw) - 2, 3) if raw[i:i+3] == b"\xff\x00\xff")
