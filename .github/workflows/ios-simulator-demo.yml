@@ -1,12 +1,9 @@
 name: iOS Simulator Demo GIF Capture (macos-15)
 
 on:
+  schedule:
+    - cron: "20 3 * * *"
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - ".github/workflows/ios-simulator-demo.yml"
-      - "ios-app/**"
 
 permissions:
   contents: read
