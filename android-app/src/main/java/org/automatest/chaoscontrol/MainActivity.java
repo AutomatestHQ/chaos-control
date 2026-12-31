@@ -1864,10 +1864,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     slot,
                     d.optString("transport", "relay_wss_e2ee"),
                     d.optBoolean("online", false),
+                    d.optBoolean("ws_connected", d.optBoolean("online", false)),
                     d.optBoolean("disconnected_by_user", false),
                     d.optLong("last_seen_ms", 0L),
                     cachedOnly,
-                    isSelf));
+                    isSelf,
+                    d.optString("spki_sha256", d.optString("device_spki_sha256", "")),
+                    d.optString("hardware_model", "")));
         }
         return out;
     }
@@ -2338,7 +2341,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             discBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             discBtn.setOnClickListener(v -> {
                 applyTapFeedback(discBtn, isReducedMotionEnabled());
-                togglePeerConnectionAsync(devId, slot, disc ? "reconnect" : "disconnect");
+                togglePeerConnectionAsync(devId, slot, nick, disc ? "reconnect" : "disconnect");
             });
 
             mgmt.addView(renBtn);
@@ -2393,13 +2396,25 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void togglePeerConnectionAsync(final String deviceId, final String slot, final String action) {
+        togglePeerConnectionAsync(deviceId, slot, "", action);
+    }
+
+    private void togglePeerConnectionAsync(
+            final String deviceId,
+            final String slot,
+            final String targetNickname,
+            final String action
+    ) {
         submitUserAction(() -> {
             try {
-                JSONObject req = new JSONObject().put("action", action);
-                if (deviceId != null && !deviceId.isEmpty() && !deviceId.startsWith("slot:")) {
-                    req.put("device_id", deviceId);
-                } else {
-                    req.put("slot", slot);
+                JSONObject req = new JSONObject()
+                        .put("action", action)
+                        .put("slot", slot == null ? "" : slot.trim());
+                if (deviceId != null && !deviceId.trim().isEmpty()) {
+                    req.put("device_id", deviceId.trim());
+                }
+                if (targetNickname != null && !targetNickname.trim().isEmpty()) {
+                    req.put("target_nickname", targetNickname.trim().toLowerCase(Locale.ROOT));
                 }
                 JSONObject resp = executeRelayRestCall("POST", "/devices/disconnect", req);
                 int code = resp.optInt("_http_status", 0);
@@ -2594,7 +2609,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             input.setSelection(input.getText().length());
         }
 
-        String titleLabel = "mobile".equals(slot) ? "Rename This Phone" : "Rename Paired Computer";
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
+        boolean isSelfTarget = "mobile".equals(slot) && isSelfMobileDeviceId(deviceId, cfg);
+        String displayTarget = (currentNickname == null || currentNickname.trim().isEmpty())
+                ? slot
+                : currentNickname.trim();
+        String titleLabel = isSelfTarget
+                ? "Rename This Phone"
+                : ("Rename " + displayTarget);
         final AlertDialog[] dialogRef = new AlertDialog[1];
         LinearLayout titleHeader = buildDialogHeader(
                 dialogCtx,
@@ -2632,7 +2654,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                                 Toast.LENGTH_LONG).show();
                         return;
                     }
-                    performDeviceRenameAsync(deviceId, slot, candidate);
+                    performDeviceRenameAsync(deviceId, slot, currentNickname, candidate);
                 })
                 .create();
         dialogRef[0] = dialog;
@@ -2664,6 +2686,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         String cleanId = deviceId.trim();
         String mySubslot = cfg.subslotDeviceId().trim();
         String myNick = cfg.deviceNickname().trim().toLowerCase(Locale.ROOT);
+        String myCanonicalId = ChaosRelayService.deriveCanonicalMobileDeviceId(cfg.deviceSpkiSha256());
+        if (!myCanonicalId.isEmpty() && cleanId.equals(myCanonicalId)) {
+            return true;
+        }
         if (!mySubslot.isEmpty()) {
             return cleanId.equals(mySubslot) || cleanId.equals("slot:mobile:" + myNick);
         }
@@ -2674,6 +2700,15 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void performDeviceRenameAsync(final String deviceId, final String slot, final String newNickname) {
+        performDeviceRenameAsync(deviceId, slot, "", newNickname);
+    }
+
+    private void performDeviceRenameAsync(
+            final String deviceId,
+            final String slot,
+            final String targetNickname,
+            final String newNickname
+    ) {
         final ChaosConfigStore cfg = ChaosConfigStore.get(this);
         final boolean isSelfMobile = "mobile".equals(slot) && isSelfMobileDeviceId(deviceId, cfg);
         submitUserAction(() -> {
@@ -2681,8 +2716,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 JSONObject req = new JSONObject()
                         .put("slot", slot)
                         .put("new_nickname", newNickname);
-                if (deviceId != null && !deviceId.isEmpty() && !deviceId.startsWith("slot:")) {
-                    req.put("device_id", deviceId);
+                if (deviceId != null && !deviceId.trim().isEmpty()) {
+                    req.put("device_id", deviceId.trim());
+                }
+                if (targetNickname != null && !targetNickname.trim().isEmpty()) {
+                    req.put("target_nickname", targetNickname.trim().toLowerCase(Locale.ROOT));
                 }
                 JSONObject resp = executeRelayRestCall("POST", "/devices/rename", req);
                 int code = resp.optInt("_http_status", 0);

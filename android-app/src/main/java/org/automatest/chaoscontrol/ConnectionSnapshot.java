@@ -32,10 +32,13 @@ public final class ConnectionSnapshot {
         public final String slot;
         public final String transport;
         public final boolean online;
+        public final boolean wsConnected;
         public final boolean disconnectedByUser;
         public final long lastSeenMs;
         public final boolean cachedOnly;
         public final boolean isSelf;
+        public final String spkiSha256;
+        public final String hardwareModel;
 
         public PeerView(
                 String deviceId,
@@ -49,20 +52,71 @@ public final class ConnectionSnapshot {
                 boolean cachedOnly,
                 boolean isSelf
         ) {
+            this(
+                    deviceId,
+                    nickname,
+                    platform,
+                    slot,
+                    transport,
+                    online,
+                    online,
+                    disconnectedByUser,
+                    lastSeenMs,
+                    cachedOnly,
+                    isSelf,
+                    "",
+                    ""
+            );
+        }
+
+        public PeerView(
+                String deviceId,
+                String nickname,
+                String platform,
+                String slot,
+                String transport,
+                boolean online,
+                boolean wsConnected,
+                boolean disconnectedByUser,
+                long lastSeenMs,
+                boolean cachedOnly,
+                boolean isSelf,
+                String spkiSha256,
+                String hardwareModel
+        ) {
             this.deviceId = (deviceId == null) ? "" : deviceId;
             this.nickname = (nickname == null) ? "" : nickname;
             this.platform = (platform == null) ? "" : platform;
             this.slot = (slot == null) ? "" : slot;
             this.transport = (transport == null) ? "" : transport;
             this.online = online;
+            this.wsConnected = wsConnected;
             this.disconnectedByUser = disconnectedByUser;
             this.lastSeenMs = lastSeenMs;
             this.cachedOnly = cachedOnly;
             this.isSelf = isSelf;
+            this.spkiSha256 = (spkiSha256 == null) ? "" : spkiSha256.trim().toLowerCase(Locale.ROOT);
+            this.hardwareModel = (hardwareModel == null) ? "" : hardwareModel.trim();
         }
 
         public String normalizedDeviceId() {
             return deviceId.trim().toLowerCase(Locale.ROOT);
+        }
+
+        public String normalizedSlot() {
+            return slot.trim().toLowerCase(Locale.ROOT);
+        }
+
+        public String normalizedNickname() {
+            return nickname.trim().toLowerCase(Locale.ROOT);
+        }
+
+        public String normalizedSpkiSha256() {
+            return spkiSha256.trim().toLowerCase(Locale.ROOT);
+        }
+
+        public boolean isSyntheticSlotId() {
+            return normalizedDeviceId().startsWith("slot:");
         }
 
         public boolean isLiveOnline() {
@@ -138,21 +192,112 @@ public final class ConnectionSnapshot {
         if (rawPeers == null || rawPeers.isEmpty()) {
             return Collections.emptyList();
         }
-        LinkedHashMap<String, PeerView> byId = new LinkedHashMap<>();
+        List<PeerView> merged = new ArrayList<>();
         for (PeerView p : rawPeers) {
             if (p == null) {
                 continue;
             }
-            String key = p.normalizedDeviceId();
-            if (key.isEmpty()) {
+            if (p.normalizedDeviceId().isEmpty()) {
                 continue;
             }
-            PeerView existing = byId.get(key);
-            if (existing == null || shouldReplace(existing, p)) {
-                byId.put(key, p);
+            int matchIdx = -1;
+            for (int i = 0; i < merged.size(); i++) {
+                if (isSamePeerAlias(merged.get(i), p)) {
+                    matchIdx = i;
+                    break;
+                }
+            }
+            if (matchIdx < 0) {
+                merged.add(p);
+                continue;
+            }
+            PeerView combined = mergePeerAliases(merged.get(matchIdx), p);
+            merged.set(matchIdx, combined);
+            // Collapse any other entries that became transitively linked by the merged metadata.
+            for (int j = merged.size() - 1; j > matchIdx; j--) {
+                if (isSamePeerAlias(combined, merged.get(j))) {
+                    combined = mergePeerAliases(combined, merged.remove(j));
+                    merged.set(matchIdx, combined);
+                }
             }
         }
-        return Collections.unmodifiableList(new ArrayList<>(byId.values()));
+        return Collections.unmodifiableList(merged);
+    }
+
+    private static boolean isSamePeerAlias(PeerView a, PeerView b) {
+        String idA = a.normalizedDeviceId();
+        String idB = b.normalizedDeviceId();
+        if (!idA.isEmpty() && idA.equals(idB)) {
+            return true;
+        }
+        String spkiA = a.normalizedSpkiSha256();
+        String spkiB = b.normalizedSpkiSha256();
+        if (!spkiA.isEmpty() && spkiA.equals(spkiB)) {
+            return true;
+        }
+        String slotA = a.normalizedSlot();
+        String slotB = b.normalizedSlot();
+        String nickA = a.normalizedNickname();
+        String nickB = b.normalizedNickname();
+        return !slotA.isEmpty() && !nickA.isEmpty() && slotA.equals(slotB) && nickA.equals(nickB);
+    }
+
+    private static PeerView mergePeerAliases(PeerView existing, PeerView candidate) {
+        PeerView winner = shouldReplace(existing, candidate) ? candidate : existing;
+        PeerView other = (winner == candidate) ? existing : candidate;
+
+        // Prefer non-`slot:` canonical deviceId whenever either alias provides one.
+        String chosenDeviceId;
+        if (!winner.isSyntheticSlotId()) {
+            chosenDeviceId = winner.deviceId;
+        } else if (!other.isSyntheticSlotId() && !other.normalizedDeviceId().isEmpty()) {
+            chosenDeviceId = other.deviceId;
+        } else {
+            chosenDeviceId = winner.deviceId;
+        }
+
+        // Prefer live online / wsConnected when merging aliases for the same peer.
+        boolean anyLiveOnline = existing.isLiveOnline() || candidate.isLiveOnline();
+        boolean chosenOnline = anyLiveOnline || winner.online;
+        boolean chosenWs = (existing.wsConnected && !existing.disconnectedByUser)
+                || (candidate.wsConnected && !candidate.disconnectedByUser)
+                || winner.wsConnected;
+        boolean chosenDisc = anyLiveOnline ? false : winner.disconnectedByUser;
+        long chosenLastSeen = Math.max(existing.lastSeenMs, candidate.lastSeenMs);
+        boolean chosenCached = existing.cachedOnly && candidate.cachedOnly;
+        boolean chosenSelf = existing.isSelf || candidate.isSelf;
+
+        String chosenNick = !winner.nickname.trim().isEmpty() ? winner.nickname : other.nickname;
+        String chosenPlatform = !winner.platform.trim().isEmpty() ? winner.platform : other.platform;
+        String chosenSlot = !winner.slot.trim().isEmpty() ? winner.slot : other.slot;
+        String chosenTransport = chooseRicherTransport(winner.transport, other.transport, chosenWs);
+        String chosenSpki = !winner.spkiSha256.isEmpty() ? winner.spkiSha256 : other.spkiSha256;
+        String chosenHwModel = !winner.hardwareModel.isEmpty() ? winner.hardwareModel : other.hardwareModel;
+
+        return new PeerView(
+                chosenDeviceId,
+                chosenNick,
+                chosenPlatform,
+                chosenSlot,
+                chosenTransport,
+                chosenOnline,
+                chosenWs,
+                chosenDisc,
+                chosenLastSeen,
+                chosenCached,
+                chosenSelf,
+                chosenSpki,
+                chosenHwModel
+        );
+    }
+
+    private static String chooseRicherTransport(String primary, String secondary, boolean wsConnected) {
+        String p = primary == null ? "" : primary.trim();
+        String s = secondary == null ? "" : secondary.trim();
+        if (wsConnected && p.toLowerCase(Locale.ROOT).contains("http") && s.toLowerCase(Locale.ROOT).contains("wss")) {
+            return s;
+        }
+        return !p.isEmpty() ? p : s;
     }
 
     private static boolean shouldReplace(PeerView existing, PeerView candidate) {
@@ -168,7 +313,13 @@ public final class ConnectionSnapshot {
         if (!existing.cachedOnly && candidate.cachedOnly) {
             return false;
         }
-        return candidate.isLiveOnline() && !existing.isLiveOnline();
+        if (candidate.isLiveOnline() && !existing.isLiveOnline()) {
+            return true;
+        }
+        if (!candidate.isLiveOnline() && existing.isLiveOnline()) {
+            return false;
+        }
+        return existing.isSyntheticSlotId() && !candidate.isSyntheticSlotId();
     }
 
     public List<PeerView> remotePeers() {
