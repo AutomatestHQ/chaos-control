@@ -2880,9 +2880,14 @@ public final class ChaosRelayService extends Service {
         try {
             JobScheduler scheduler = appCtx.getSystemService(JobScheduler.class);
             if (scheduler != null) {
+                android.os.PersistableBundle extras = new android.os.PersistableBundle();
+                extras.putString(
+                        PostUpdateReconnectJobService.EXTRA_RECOVERY_ACTION,
+                        action == null ? PackageReplacedReceiver.ACTION_MY_PACKAGE_REPLACED : action);
                 JobInfo job = new JobInfo.Builder(
                         RECOVERY_JOB_ID,
                         new ComponentName(appCtx, PostUpdateReconnectJobService.class))
+                        .setExtras(extras)
                         .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                         .setMinimumLatency(15_000L)
                         .setOverrideDeadline(120_000L)

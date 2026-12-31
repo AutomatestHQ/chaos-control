@@ -96,11 +96,12 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
             self.assertEqual(fleet_by_nick["op13"].get("app_version"), "4.20261231.13")
             self.assertEqual(fleet_by_nick["op13"].get("app_version_code"), 2026123113)
 
-            # Reject control chars / non-positive / bool / Unicode superscript version codes.
+            # Reject control chars / non-positive / bool / Unicode superscript / oversized DoS version codes.
             self.assertIsNone(relay._sanitize_app_version("4.0\nBAD"))
             self.assertIsNone(relay._sanitize_app_version_code(True))
             self.assertIsNone(relay._sanitize_app_version_code(0))
             self.assertIsNone(relay._sanitize_app_version_code("²"))
+            self.assertIsNone(relay._sanitize_app_version_code("9" * 5000))
             self.assertEqual(relay._sanitize_app_version_code("2026123113"), 2026123113)
 
             # Disk persistence roundtrip: app_version and app_version_code must survive reload.
@@ -123,11 +124,12 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
             state.fleet_writers[old_did] = w_peer
             state.fleet_writer_identities[old_did] = {"slot": "mobile", "spki_sha256": "a" * 64, "pop_verified": True, "writer": w_peer}
             state.fleet_peers[old_did] = {"device_id": old_did, "slot": "mobile", "nickname": "op13", "platform": "android", "last_seen_ms": 100}
-            state.fleet_connections[f"conn:viewer1->{old_did}:mirror"] = {
-                "connection_id": f"conn:viewer1->{old_did}:mirror",
+            state.fleet_connections[f"conn:viewer1->{old_did}:files"] = {
+                "connection_id": f"conn:viewer1->{old_did}:files",
                 "src_device_id": "viewer1",
                 "dst_device_id": old_did,
-                "mode": "mirror",
+                "active_writer_device_id": old_did,
+                "kind": "files",
             }
 
             relay._rekey_fleet_peer_locked(
@@ -144,10 +146,11 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
                 capabilities=None,
                 now_ms=200,
             )
-            self.assertNotIn(f"conn:viewer1->{old_did}:mirror", state.fleet_connections)
-            migrated_cid = f"conn:viewer1->{new_did}:mirror"
+            self.assertNotIn(f"conn:viewer1->{old_did}:files", state.fleet_connections)
+            migrated_cid = f"conn:viewer1->{new_did}:files"
             self.assertIn(migrated_cid, state.fleet_connections)
             self.assertEqual(state.fleet_connections[migrated_cid]["dst_device_id"], new_did)
+            self.assertEqual(state.fleet_connections[migrated_cid]["active_writer_device_id"], new_did)
 
             # Renaming a synthetic slot:mobile:<old_nick> peer via device_id AND target_nickname
             # must rekey fleet_peers, fleet_writers, fleet_connections, and return updated device_id.
@@ -158,7 +161,7 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
                 "connection_id": "conn:v1->slot:mobile:tab1:mirror",
                 "src_device_id": "v1",
                 "dst_device_id": "slot:mobile:tab1",
-                "mode": "mirror",
+                "kind": "mirror",
             }
             sess = state._ensure_mobile_session("tab1", primary=False)
             sess["device_id"] = "slot:mobile:tab1"
@@ -195,6 +198,25 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
             self.assertEqual(state.mobile_sessions["tab3"]["device_id"], "slot:mobile:tab3")
             self.assertIn("conn:v1->slot:mobile:tab3:mirror", state.fleet_connections)
 
+            # Real dev-android-* peer with stale ghost slot:mobile:<old> must update real peer nickname.
+            w_real = _DummyWriter()
+            real_did = "dev-android-999999999999"
+            state.fleet_peers["slot:mobile:real1"] = {"device_id": "slot:mobile:real1", "slot": "mobile", "nickname": "real1", "platform": "android", "last_seen_ms": 50}
+            state.fleet_peers[real_did] = {"device_id": real_did, "slot": "mobile", "nickname": "real1", "platform": "android", "last_seen_ms": 200}
+            real_sess = state._ensure_mobile_session("real1", primary=False)
+            real_sess["device_id"] = real_did
+            state.mobile_writers["real1"] = w_real
+            http_w3 = _DummyWriter()
+            asyncio.run(
+                relay._handle_devices_rename(
+                    state,
+                    {"slot": "mobile", "target_nickname": "real1", "new_nickname": "real2"},
+                    http_w3,
+                )
+            )
+            self.assertEqual(state.fleet_peers[real_did]["nickname"], "real2")
+            self.assertEqual(state.mobile_sessions["real2"]["device_id"], real_did)
+
             # Legacy key in ("mobile", "desktop") fallback must check is_closing() and disconnected_by_user.
             state.phone_writer = _DummyWriter(closing=True)
             state.desktop_writer = _DummyWriter(closing=False)
@@ -222,10 +244,11 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
         self.assertIn('android:permission="android.permission.BIND_JOB_SERVICE"', manifest)
 
         mirror_src = (REPO / "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java").read_text(encoding="utf-8")
+        # assert-justified: split volatile fields consolidated into atomic PendingCertUpgrade and activeStreamCertReqId
         self.assertIn('!"MAIN_DISPLAY_FORBIDDEN".equals(effErrCode)', mirror_src)
         self.assertIn("topBar.setTouchDelegate(null);", mirror_src)
-        self.assertIn("pendingFileCertUpgradeReqId", mirror_src)
-        self.assertIn("pendingStreamCertReqId", mirror_src)
+        self.assertIn("PendingCertUpgrade", mirror_src)
+        self.assertIn("activeStreamCertReqId", mirror_src)
         self.assertIn("requestPeerStreamCertIfNeededWithId(", mirror_src)
 
         main_src = (REPO / "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java").read_text(encoding="utf-8")

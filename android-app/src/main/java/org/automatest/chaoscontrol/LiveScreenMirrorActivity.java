@@ -102,10 +102,19 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private final AtomicLong fileReqSeq = new AtomicLong(0L);
     private final AtomicBoolean fileTransferCancelled = new AtomicBoolean(false);
     private final AtomicBoolean fileTransferInFlight = new AtomicBoolean(false);
+    private static final class PendingCertUpgrade {
+        final String reqId;
+        final java.util.concurrent.CompletableFuture<Boolean> future;
+
+        PendingCertUpgrade(String reqId, java.util.concurrent.CompletableFuture<Boolean> future) {
+            this.reqId = reqId == null ? "" : reqId;
+            this.future = future;
+        }
+    }
+
     private volatile java.util.concurrent.CompletableFuture<JSONObject> activeFileRpcFuture = null;
-    private volatile java.util.concurrent.CompletableFuture<Boolean> pendingFileCertUpgradeFuture = null;
-    private volatile String pendingFileCertUpgradeReqId = "";
-    private volatile String pendingStreamCertReqId = "";
+    private volatile PendingCertUpgrade pendingFileCertUpgrade = null;
+    private volatile String activeStreamCertReqId = "";
     private volatile String activeFileTransferId = "";
     private volatile String currentRemoteFileDir = "";
     private volatile Runnable lastFileTransferRetry = null;
@@ -139,7 +148,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private boolean androidUseBackgroundDisplay = false;
     private volatile boolean streamingActive = false;
     private volatile boolean pendingStreamStart = false;
-    private volatile boolean certProvisioningInFlight = false;
     private boolean staleErrorBlockingInput = false;
 
     private volatile long pendingEchoSentElapsedMs = -1L;
@@ -239,9 +247,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private Button moreBtn;
 
     private final Runnable certProvisionTimeoutRunnable = () -> {
-        if (!isFinishing() && !isDestroyed() && certProvisioningInFlight) {
-            certProvisioningInFlight = false;
-            pendingStreamCertReqId = "";
+        if (!isFinishing() && !isDestroyed() && !activeStreamCertReqId.isEmpty()) {
+            activeStreamCertReqId = "";
             logStreamAudit(
                     AuditLogBuffer.Category.RPC,
                     AuditLogBuffer.Level.ERROR,
@@ -384,8 +391,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             retryBtn.setText(retryAction.idleLabel());
         }
         pendingStreamStart = false;
-        certProvisioningInFlight = false;
-        pendingStreamCertReqId = "";
+        activeStreamCertReqId = "";
         dismissOpenDialogs();
         ChaosRelayService.setStreamListener(null);
         if (streamingActive) {
@@ -401,13 +407,12 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             f.cancel(true);
         }
         pendingFileResponses.clear();
-        java.util.concurrent.CompletableFuture<Boolean> certUpgradeFut = pendingFileCertUpgradeFuture;
-        if (certUpgradeFut != null) {
-            certUpgradeFut.cancel(true);
-            pendingFileCertUpgradeFuture = null;
+        PendingCertUpgrade certUpgrade = pendingFileCertUpgrade;
+        if (certUpgrade != null) {
+            pendingFileCertUpgrade = null;
+            certUpgrade.future.cancel(true);
         }
-        pendingFileCertUpgradeReqId = "";
-        pendingStreamCertReqId = "";
+        activeStreamCertReqId = "";
         dismissOpenDialogs();
         retryAction.detach();
         activeRetryToken = -1L;
@@ -1010,8 +1015,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     private boolean requestFileCertUpgradeSync(String canonicalHost) {
         java.util.concurrent.CompletableFuture<Boolean> upgradeFut = new java.util.concurrent.CompletableFuture<>();
         String reqId = ChaosRelayService.nextStreamCertRequestId();
-        pendingFileCertUpgradeReqId = reqId;
-        pendingFileCertUpgradeFuture = upgradeFut;
+        PendingCertUpgrade holder = new PendingCertUpgrade(reqId, upgradeFut);
+        pendingFileCertUpgrade = holder;
         try {
             boolean sent = ChaosRelayService.requestPeerStreamCertIfNeededWithId(this, canonicalHost, reqId);
             if (!sent) {
@@ -1022,9 +1027,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         } catch (Throwable ignored) {
             return false;
         } finally {
-            if (pendingFileCertUpgradeFuture == upgradeFut) {
-                pendingFileCertUpgradeFuture = null;
-                pendingFileCertUpgradeReqId = "";
+            if (pendingFileCertUpgrade == holder) {
+                pendingFileCertUpgrade = null;
             }
         }
     }
@@ -1569,11 +1573,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         if (activeFut != null) {
             activeFut.cancel(true);
         }
-        java.util.concurrent.CompletableFuture<Boolean> certUpgradeFut = pendingFileCertUpgradeFuture;
-        if (certUpgradeFut != null) {
-            pendingFileCertUpgradeFuture = null;
-            pendingFileCertUpgradeReqId = "";
-            certUpgradeFut.cancel(true);
+        PendingCertUpgrade certUpgrade = pendingFileCertUpgrade;
+        if (certUpgrade != null) {
+            pendingFileCertUpgrade = null;
+            certUpgrade.future.cancel(true);
         }
         sendFileCancelBestEffort(tid);
         updateFilesUi("Cancelling transfer...", 0, false, false, false);
@@ -2631,7 +2634,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
         final String canonicalTargetHost = canonicalTargetHost();
         if (!ChaosRelayService.isRelayConnected()) {
-            certProvisioningInFlight = false;
+            activeStreamCertReqId = "";
             telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.OFFLINE);
             logStreamAudit(
                     AuditLogBuffer.Category.NETWORK,
@@ -2647,8 +2650,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         }
         if (!ChaosRelayService.hasValidPeerStreamCert(this, canonicalTargetHost)) {
             String certReqId = ChaosRelayService.nextStreamCertRequestId();
-            pendingStreamCertReqId = certReqId;
-            certProvisioningInFlight = true;
+            activeStreamCertReqId = certReqId;
             telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.CONNECTING);
             applyErrorSurface(
                     "Provisioning stream certificate...",
@@ -2657,8 +2659,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             updateTelemetryUi();
             boolean sent = ChaosRelayService.requestPeerStreamCertIfNeededWithId(this, canonicalTargetHost, certReqId);
             if (!sent) {
-                certProvisioningInFlight = false;
-                pendingStreamCertReqId = "";
+                if (certReqId.equals(activeStreamCertReqId)) {
+                    activeStreamCertReqId = "";
+                }
                 telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.ERROR);
                 logStreamAudit(
                         AuditLogBuffer.Category.RPC,
@@ -2675,8 +2678,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             uiHandler.postDelayed(certProvisionTimeoutRunnable, CERT_PROVISION_TIMEOUT_MS);
             return;
         }
-        certProvisioningInFlight = false;
-        pendingStreamCertReqId = "";
+        activeStreamCertReqId = "";
         telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.CONNECTING);
         applyErrorSurface(
                 "Connecting to " + targetNickname + "...",
@@ -2996,40 +2998,36 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         }
         if ("stream.cert_response".equals(msgType)) {
             final String respReqId = msg.optString("request_id", "").trim();
+            if (respReqId.isEmpty()) {
+                return;
+            }
             final boolean certOk = msg.optBoolean("ok", false);
             final boolean certVerified = msg.optBoolean("cert_verified", false);
             final String certErrCode = msg.optString("error_code", "");
             final String certErr = msg.optString("error", "");
-            java.util.concurrent.CompletableFuture<Boolean> upgradeWaiter = pendingFileCertUpgradeFuture;
-            final String expectedUpgradeReqId = pendingFileCertUpgradeReqId;
-            if (upgradeWaiter != null) {
-                if (!expectedUpgradeReqId.isEmpty() && !expectedUpgradeReqId.equals(respReqId)) {
-                    // Stale, empty, or unrelated stream.cert_response; fail closed on correlation mismatch.
-                } else {
-                    pendingFileCertUpgradeFuture = null;
-                    pendingFileCertUpgradeReqId = "";
-                    upgradeWaiter.complete(certOk && certVerified);
-                    if (!certProvisioningInFlight && !pendingStreamStart) {
-                        return;
-                    }
+            PendingCertUpgrade upgradeHolder = pendingFileCertUpgrade;
+            if (upgradeHolder != null
+                    && !upgradeHolder.reqId.isEmpty()
+                    && upgradeHolder.reqId.equals(respReqId)) {
+                if (pendingFileCertUpgrade == upgradeHolder) {
+                    pendingFileCertUpgrade = null;
                 }
-            }
-            final String expectedStreamReqId = pendingStreamCertReqId;
-            if (certProvisioningInFlight
-                    && !expectedStreamReqId.isEmpty()
-                    && !expectedStreamReqId.equals(respReqId)) {
+                upgradeHolder.future.complete(certOk && certVerified);
                 return;
             }
+            final String expectedStreamReqId = activeStreamCertReqId;
+            if (expectedStreamReqId.isEmpty() || !expectedStreamReqId.equals(respReqId)) {
+                // Unsolicited, stale, or mismatched stream.cert_response; fail closed without touching mirror UI.
+                return;
+            }
+            activeStreamCertReqId = "";
             uiHandler.post(() -> {
                 if (isFinishing() || isDestroyed()) {
                     return;
                 }
-                final boolean wasProvisioningStream = certProvisioningInFlight || pendingStreamStart;
                 uiHandler.removeCallbacks(certProvisionTimeoutRunnable);
-                certProvisioningInFlight = false;
-                pendingStreamCertReqId = "";
                 if (certOk && certVerified) {
-                    if (pendingStreamStart || (!streamingActive && wasProvisioningStream)) {
+                    if (pendingStreamStart || !streamingActive) {
                         telemetryModel.setStatusState(MirrorTelemetryModel.StatusState.CONNECTING);
                         applyErrorSurface(
                                 "Connecting to " + targetNickname + "...",
@@ -3038,7 +3036,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                         updateTelemetryUi();
                         sendStreamStart();
                     }
-                } else if (wasProvisioningStream || !streamingActive) {
+                } else {
                     String reason = !certErrCode.isEmpty()
                             ? certErrCode
                             : (!certErr.isEmpty() ? certErr : "STREAM_CERT_REJECTED");

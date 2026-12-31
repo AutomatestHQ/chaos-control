@@ -11,13 +11,22 @@ import android.util.Log;
  */
 public final class PostUpdateReconnectJobService extends JobService {
     private static final String TAG = "ChaosControl";
+    static final String EXTRA_RECOVERY_ACTION = "recovery_action";
 
     @Override
     public boolean onStartJob(JobParameters params) {
+        String recoveryAction = PackageReplacedReceiver.ACTION_MY_PACKAGE_REPLACED;
+        if (params != null && params.getExtras() != null) {
+            String rawAction = params.getExtras().getString(EXTRA_RECOVERY_ACTION, "");
+            if (PackageReplacedReceiver.ACTION_BOOT_COMPLETED.equals(rawAction)
+                    || PackageReplacedReceiver.ACTION_MY_PACKAGE_REPLACED.equals(rawAction)) {
+                recoveryAction = rawAction;
+            }
+        }
         ChaosConfigStore cfg = ChaosConfigStore.get(this);
         boolean sealedValid = PackageReplacedReceiver.isSealedRuntimeValid();
         if (!PackageReplacedReceiver.shouldRestartRelay(
-                PackageReplacedReceiver.ACTION_MY_PACKAGE_REPLACED,
+                recoveryAction,
                 SealedConfig.SEALED_MODE,
                 sealedValid,
                 cfg.isRelayEnabled(),
@@ -36,7 +45,7 @@ public final class PostUpdateReconnectJobService extends JobService {
             ChaosRelayService.clearPostUpdateRecovery(this);
         } catch (RuntimeException exc) {
             Log.w(TAG, "Post-update reconnect job still FGS-restricted: " + exc.getClass().getSimpleName());
-            ChaosRelayService.postRecoveryNotificationOnly(this, PackageReplacedReceiver.ACTION_MY_PACKAGE_REPLACED);
+            ChaosRelayService.postRecoveryNotificationOnly(this, recoveryAction);
         }
         return false;
     }

@@ -1573,11 +1573,15 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     selDesc = optStrictString(req, "content_desc");
                     selResId = optStrictString(req, "resource_id");
                     selRef = optStrictString(req, "node_ref");
-                    Object rawExact = req.opt("exact");
-                    if (rawExact != null && !(rawExact instanceof Boolean)) {
-                        throw new IllegalArgumentException("exact must be a boolean");
+                    boolean parsedExact = false;
+                    if (req.has("exact") && !req.isNull("exact")) {
+                        Object rawExact = req.opt("exact");
+                        if (!(rawExact instanceof Boolean)) {
+                            throw new IllegalArgumentException("exact must be a boolean");
+                        }
+                        parsedExact = (Boolean) rawExact;
                     }
-                    exactMatch = Boolean.TRUE.equals(rawExact);
+                    exactMatch = parsedExact;
                     excludedPkgs = ownerPolicy.effectiveExcludedPackages(extractExcludedPackages(req));
                 } catch (IllegalArgumentException iae) {
                     String msg = String.valueOf(iae.getMessage());
@@ -1590,7 +1594,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int displayId = resolveTargetDisplayId(req);
                 int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
                 List<Map<String, Object>> nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
-                Map<String, Object> matched = refineSpatialMatch(req, nodes, findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef, true, exactMatch), true);
+                Map<String, Object> matched = refineSpatialMatch(
+                        req, nodes, findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef, true, exactMatch), true, exactMatch);
                 int[] center = matched == null ? null : extractCenterFromBounds(matched);
                 if (matched == null || center == null) {
                     return new JSONObject()
@@ -2892,13 +2897,25 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             String resourceId,
             String nodeRef,
             boolean forTap) {
+        return findAllMatchingNodes(nodes, text, target, contentDesc, resourceId, nodeRef, forTap, false);
+    }
+
+    static List<Map<String, Object>> findAllMatchingNodes(
+            List<Map<String, Object>> nodes,
+            String text,
+            String target,
+            String contentDesc,
+            String resourceId,
+            String nodeRef,
+            boolean forTap,
+            boolean exactMatch) {
         List<Map<String, Object>> hits = new ArrayList<>();
         if (nodes == null) {
             return hits;
         }
         for (Map<String, Object> n : nodes) {
             Map<String, Object> hit = findMatchingNode(
-                    Collections.singletonList(n), text, target, contentDesc, resourceId, nodeRef, forTap);
+                    Collections.singletonList(n), text, target, contentDesc, resourceId, nodeRef, forTap, exactMatch);
             if (hit != null) {
                 hits.add(hit);
             }
@@ -2944,6 +2961,15 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             List<Map<String, Object>> nodes,
             Map<String, Object> fallback,
             boolean forTap) {
+        return refineSpatialMatch(req, nodes, fallback, forTap, false);
+    }
+
+    static Map<String, Object> refineSpatialMatch(
+            JSONObject req,
+            List<Map<String, Object>> nodes,
+            Map<String, Object> fallback,
+            boolean forTap,
+            boolean exactMatch) {
         String rel = spatialRelationOf(req);
         if (rel.isEmpty()) {
             return fallback;
@@ -2973,7 +2999,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             return fallback;
         }
         List<Map<String, Object>> candidates = hasSelector(selText, selTarget, selDesc, selResId, selRef)
-                ? findAllMatchingNodes(nodes, selText, selTarget, selDesc, selResId, selRef, forTap)
+                ? findAllMatchingNodes(nodes, selText, selTarget, selDesc, selResId, selRef, forTap, exactMatch)
                 : (nodes == null ? Collections.emptyList() : nodes);
         for (Map<String, Object> cand : candidates) {
             if (cand == null || Boolean.TRUE.equals(cand.get("masked"))) continue;

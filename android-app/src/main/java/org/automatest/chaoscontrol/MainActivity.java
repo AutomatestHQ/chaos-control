@@ -352,7 +352,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         activeConnectToken = -1L;
         ChaosConfigStore resumeCfg = ChaosConfigStore.get(this);
         if (resumeCfg.isPostUpdateRecoveryPending()) {
-            if (resumeCfg.isRelayEnabled() && PackageReplacedReceiver.hasValidRelayConfig(
+            if ((!SealedConfig.SEALED_MODE || PackageReplacedReceiver.isSealedRuntimeValid())
+                    && resumeCfg.isRelayEnabled()
+                    && PackageReplacedReceiver.hasValidRelayConfig(
                     resumeCfg.wsUrl(), resumeCfg.tunnelWsUrl(), resumeCfg.lanWsUrl(),
                     resumeCfg.ccb1Beacon(), resumeCfg.secretHex())) {
                 try {
