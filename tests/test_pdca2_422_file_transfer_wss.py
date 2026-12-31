@@ -198,7 +198,7 @@ def _build_android_style_file_msg(
     pop = _sign_stream_pop(
         viewer_priv_pem=viewer_priv_pem,
         viewer_spki_der=viewer_spki_der,
-        cmd="stream.input",
+        cmd=verb,
         target_host=target_host,
         generation_epoch=generation_epoch,
     )
@@ -922,14 +922,14 @@ public final class TestHarness422 {
             // Sign stream_pop (canonical sorted JSON keys) and compute real Android FileTransferClient.computeFileRequestMac
             String popNonce = "0123456789abcdef0123456789abcdef";
             long popTs = System.currentTimeMillis();
-            String popClaims = "{\"challenge_nonce\":\"" + popNonce + "\",\"cmd\":\"stream.input\","
+            String popClaims = "{\"challenge_nonce\":\"" + popNonce + "\",\"cmd\":\"file.list\","
                     + "\"generation_epoch\":1,\"target_host\":\"" + targetHost + "\",\"ts_ms\":" + popTs
                     + ",\"viewer_device_spki_b64\":\"" + spkiB64 + "\"}";
             Signature s2 = Signature.getInstance("SHA256withECDSA");
             s2.initSign(kp.getPrivate());
             s2.update(popClaims.getBytes(StandardCharsets.UTF_8));
             String s2B64 = Base64.getEncoder().encodeToString(s2.sign());
-            String streamPopJson = "{\"challenge_nonce\":\"" + popNonce + "\",\"cmd\":\"stream.input\","
+            String streamPopJson = "{\"challenge_nonce\":\"" + popNonce + "\",\"cmd\":\"file.list\","
                     + "\"generation_epoch\":1,\"pop_sig_b64\":\"" + s2B64 + "\",\"target_host\":\"" + targetHost
                     + "\",\"ts_ms\":" + popTs + ",\"viewer_device_spki_b64\":\"" + spkiB64 + "\"}";
 
