@@ -673,7 +673,35 @@ assert.equal(secFleet.online, false);
 assert.equal(secFleet.ws_connected, false);
 assert.equal(secFleet.status, "offline");
 
-// 2. Fail-closed 404 on unknown targets (never fall back to primary)
+// 2. Rename & reconnect on TTL-expired peer MUST NOT resurrect last_seen_ms
+let rExp = await call(state, "POST", "/devices/rename", {{ slot: "mobile", device_id: {json.dumps(SEC_DEV_ID)}, new_nickname: "phone-sec-exp" }});
+assert.equal(rExp.status, 200);
+let secExp = rExp.json.fleet.peers.find((p) => p.nickname === "phone-sec-exp");
+assert.equal(secExp.online, false);
+assert.equal(secExp.ws_connected, false);
+assert.equal(secExp.status, "offline");
+rExp = await call(state, "POST", "/devices/disconnect", {{ action: "disconnect", slot: "mobile", target_nickname: "phone-sec-exp" }});
+assert.equal(rExp.status, 200);
+rExp = await call(state, "POST", "/devices/disconnect", {{ action: "reconnect", slot: "mobile", target_nickname: "phone-sec-exp" }});
+assert.equal(rExp.status, 200);
+secExp = rExp.json.fleet.peers.find((p) => p.nickname === "phone-sec-exp");
+assert.equal(secExp.disconnected_by_user, false);
+assert.equal(secExp.online, false);
+assert.equal(secExp.ws_connected, false);
+assert.equal(secExp.status, "offline");
+// Restore name for subsequent assertions
+rExp = await call(state, "POST", "/devices/rename", {{ slot: "mobile", target_nickname: "phone-sec-exp", new_nickname: "phone-sec" }});
+assert.equal(rExp.status, 200);
+
+// 2b. Reset heartbeatTtlMs to default when env.CHAOS_HEARTBEAT_TTL_MS is unset/invalid
+env.CHAOS_HEARTBEAT_TTL_MS = "10000";
+await call(state, "GET", "/devices");
+assert.equal(state.heartbeatTtlMs, 10000);
+delete env.CHAOS_HEARTBEAT_TTL_MS;
+await call(state, "GET", "/devices");
+assert.equal(state.heartbeatTtlMs, 90000);
+
+// 3. Fail-closed 404 on unknown targets (never fall back to primary)
 for (const [p, b] of [
   ["/devices/disconnect", {{ action: "disconnect", device_id: "dev-unknown-000", slot: "mobile" }}],
   ["/devices/disconnect", {{ action: "disconnect", target_nickname: "ghost-phone", slot: "mobile" }}],
@@ -778,9 +806,38 @@ public class TestSlice3Dedup {
                 "dev-ios-998877665544", "tablet", "ios", "mobile", "relay_wss_e2ee",
                 true, true, false, 6000L, false, false, "", "TestVendor Tablet");
 
+        // 5. B2: same (slot, nickname) with conflicting non-empty SPKI MUST NOT collapse
+        String spkiConflictA = "aaaa000000000000000000000000000000000000000000000000000000000001";
+        String spkiConflictB = "bbbb000000000000000000000000000000000000000000000000000000000002";
+        PeerView sameNickSpkiA = new PeerView(
+                "slot:mobile:shared-nick", "shared-nick", "android", "mobile", "relay_wss_e2ee",
+                true, true, false, 7000L, false, false, spkiConflictA, "TestVendor A");
+        PeerView sameNickSpkiB = new PeerView(
+                "slot:mobile:shared-nick-alt", "shared-nick", "android", "mobile", "relay_wss_e2ee",
+                true, true, false, 7100L, false, false, spkiConflictB, "TestVendor B");
+
+        // 6. B2: same (slot, nickname) with conflicting non-synthetic deviceIds MUST NOT collapse
+        PeerView sameNickDidA = new PeerView(
+                "dev-android-000000000001", "dup-nick", "android", "mobile", "relay_wss_e2ee",
+                true, true, false, 7200L, false, false, "", "TestVendor C");
+        PeerView sameNickDidB = new PeerView(
+                "dev-android-000000000002", "dup-nick", "android", "mobile", "relay_wss_e2ee",
+                true, true, false, 7300L, false, false, "", "TestVendor D");
+
+        // 7. B2 Nit #3: stale online=true must NOT mask strictly newer disconnectedByUser=true
+        PeerView staleOnline = new PeerView(
+                "slot:mobile:disc-peer", "disc-peer", "android", "mobile", "relay_wss_e2ee",
+                true, true, false, 1000L, false, false, "", "");
+        PeerView newerDisc = new PeerView(
+                "dev-android-ccccddddeeee", "disc-peer", "android", "mobile", "relay_http",
+                false, false, true, 5000L, false, false, "", "");
+
         List<PeerView> dedup = ConnectionSnapshot.deduplicatePeers(
-                Arrays.asList(ghost, canonical, olderCanon, fresherSlot, spkiA, spkiB, other));
-        eq(4, dedup.size(), "dedup size");
+                Arrays.asList(
+                        ghost, canonical, olderCanon, fresherSlot, spkiA, spkiB, other,
+                        sameNickSpkiA, sameNickSpkiB, sameNickDidA, sameNickDidB,
+                        staleOnline, newerDisc));
+        eq(9, dedup.size(), "dedup size");
 
         PeerView pSec = dedup.get(0);
         eq("dev-android-aabbcc112233", pSec.deviceId, "prefer non-slot canonical ID");
@@ -804,6 +861,15 @@ public class TestSlice3Dedup {
 
         PeerView pOther = dedup.get(3);
         eq("dev-ios-998877665544", pOther.deviceId, "distinct peer preserved");
+
+        eq("slot:mobile:shared-nick", dedup.get(4).deviceId, "conflicting SPKI A preserved");
+        eq("slot:mobile:shared-nick-alt", dedup.get(5).deviceId, "conflicting SPKI B preserved");
+        eq("dev-android-000000000001", dedup.get(6).deviceId, "conflicting canonical ID A preserved");
+        eq("dev-android-000000000002", dedup.get(7).deviceId, "conflicting canonical ID B preserved");
+
+        PeerView pDisc = dedup.get(8);
+        eq("dev-android-ccccddddeeee", pDisc.deviceId, "disc peer canonical ID");
+        ok(!pDisc.online && !pDisc.wsConnected && pDisc.disconnectedByUser, "newer disconnect wins over stale online");
 
         System.out.println("JDK_DEDUP_OK");
     }
@@ -848,6 +914,294 @@ public class TestSlice3Dedup {
         self.assertIn("static String deriveCanonicalMobileDeviceId(String spkiSha256)", relay_svc_src)
         self.assertIn('.put("hardware_model", hardwareModel)', relay_svc_src)
         self.assertIn('hello.put("device_id", canonicalDeviceId);', relay_svc_src)
+        self.assertIn("String cleanIdLower = deviceId.trim().toLowerCase(Locale.ROOT);", main_src)
+
+    def test_g_b1_pop_self_upgrade_and_hijack_rejection(self) -> None:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node runtime is required for pure-stdlib ECDSA P-256 PoP test")
+
+        def _sign_ws_pop_p256(transcript: bytes, priv_pem: str = "") -> dict[str, str]:
+            js = """
+import crypto from "node:crypto";
+const input = JSON.parse(process.argv[1]);
+let priv;
+let pub;
+if (input.priv_pem) {
+  priv = crypto.createPrivateKey(input.priv_pem);
+  pub = crypto.createPublicKey(priv);
+} else {
+  const kp = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+  priv = kp.privateKey;
+  pub = kp.publicKey;
+}
+const spkiDer = pub.export({ type: "spki", format: "der" });
+const msg = Buffer.from(input.transcript_b64, "base64");
+const sigDer = crypto.sign("sha256", msg, { key: priv, dsaEncoding: "der" });
+console.log(JSON.stringify({
+  priv_pem: priv.export({ type: "pkcs8", format: "pem" }).toString(),
+  spki_b64: spkiDer.toString("base64"),
+  spki_hex: crypto.createHash("sha256").update(spkiDer).digest("hex"),
+  sig_b64: sigDer.toString("base64"),
+}));
+"""
+            proc = subprocess.run(
+                [node, "--input-type=module", "-e", js, json.dumps({
+                    "priv_pem": priv_pem,
+                    "transcript_b64": base64.b64encode(transcript).decode("ascii"),
+                })],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"node sign failed: {proc.stderr}")
+            return json.loads(proc.stdout)
+
+        async def scenario(mod, state, port: int) -> None:
+            kp_meta = _sign_ws_pop_p256(b"init")
+            spki_b64 = kp_meta["spki_b64"]
+            spki_hex = kp_meta["spki_hex"]
+            priv_pem = kp_meta["priv_pem"]
+            pop_dev_id = f"dev-android-{spki_hex[:12]}"
+
+            # 0. Keep phone-primary connected so pop-phone and attacker are both secondary mobiles.
+            r_prim, w_prim, _ = await _ws_connect(
+                port,
+                secret=TEST_SECRET,
+                slot="mobile",
+                nickname="phone-primary",
+                hello_device_id=PRIM_DEV_ID,
+            )
+            await _sync_ws_barrier(r_prim, w_prim, b"pm0")
+
+            # 1. PoP-verified peer connects on provisional slot:mobile:pop-phone and upgrades cleanly via device_hello.
+            r_pop, w_pop = await asyncio.open_connection("127.0.0.1", port)
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            w_pop.write(
+                (
+                    f"GET /ws?slot=mobile&nickname=pop-phone HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                ).encode("ascii")
+            )
+            await w_pop.drain()
+            head = await asyncio.wait_for(r_pop.readuntil(b"\r\n\r\n"), timeout=5.0)
+            self.assertIn(b" 101 ", head.splitlines()[0])
+            chal = await _ws_read_json(r_pop)
+            nonce = str(chal["nonce"])
+            sig_hmac = hmac.new(TEST_SECRET.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            prov_did = "slot:mobile:pop-phone"
+            pop_msg = mod._ws_peer_pop_transcript(nonce, "mobile", prov_did, spki_hex)
+            pop_sig_b64 = _sign_ws_pop_p256(pop_msg, priv_pem=priv_pem)["sig_b64"]
+            w_pop.write(
+                _make_ws_frame(
+                    0x1,
+                    json.dumps({
+                        "type": "auth",
+                        "hmac": sig_hmac,
+                        "slot": "mobile",
+                        "platform": "android",
+                        "nickname": "pop-phone",
+                        "spki_sha256": spki_hex,
+                        "peer_spki_b64": spki_b64,
+                        "peer_pop_sig_b64": pop_sig_b64,
+                    }).encode("utf-8"),
+                    masked=True,
+                )
+            )
+            await w_pop.drain()
+            authed = await _ws_read_json(r_pop)
+            self.assertEqual(authed.get("type"), "authed", authed)
+            self.assertEqual(authed["device_id"], prov_did)
+
+            w_pop.write(
+                _make_ws_frame(
+                    0x1,
+                    json.dumps({
+                        "type": "device_hello",
+                        "slot": "mobile",
+                        "nickname": "pop-phone",
+                        "platform": "android",
+                        "device_id": pop_dev_id,
+                        "hardware_model": "TestVendor PopPhone",
+                    }).encode("utf-8"),
+                    masked=True,
+                )
+            )
+            await w_pop.drain()
+            await _sync_ws_barrier(r_pop, w_pop, b"pop1")
+
+            self.assertIn(pop_dev_id, state.fleet_peers)
+            self.assertNotIn(prov_did, state.fleet_peers)
+            ident = state.fleet_writer_identities.get(pop_dev_id) or {}
+            self.assertTrue(ident.get("pop_verified"), ident)
+            self.assertEqual(ident.get("spki_sha256"), spki_hex)
+
+            # Close PoP peer so target is offline, then attempt hijack by unverified caller.
+            w_pop.close()
+            await w_pop.wait_closed()
+            # Ensure cleanup ran deterministically via a lightweight HTTP read.
+            await _http_request(port, "GET", "/devices", secret=TEST_SECRET)
+
+            r_atk, w_atk, authed_atk = await _ws_connect(
+                port,
+                secret=TEST_SECRET,
+                slot="mobile",
+                nickname="attacker",
+                hello_device_id=pop_dev_id,
+            )
+            await _sync_ws_barrier(r_atk, w_atk, b"atk1")
+            self.assertEqual(authed_atk["device_id"], "slot:mobile:attacker")
+            self.assertIn("slot:mobile:attacker", state.fleet_writers)
+            self.assertNotIn(pop_dev_id, state.fleet_writers)
+            self.assertEqual(state.fleet_peers[pop_dev_id]["spki_sha256"], spki_hex)
+            self.assertEqual(state.fleet_peers[pop_dev_id]["nickname"], "pop-phone")
+
+            # Direct _rekey_fleet_peer_locked check: unverified caller MUST NOT inherit prior occupant's pop_verified
+            # and MUST NOT pop an offline SPKI-pinned ghost.
+            pinned_ghost_did = "slot:mobile:victim"
+            state.fleet_peers[pinned_ghost_did] = {
+                "device_id": pinned_ghost_did,
+                "slot": "mobile",
+                "nickname": "victim",
+                "spki_sha256": spki_hex,
+                "last_seen_ms": 1,
+            }
+            fake_prev_w = object()
+            state.fleet_writer_identities["dev-android-inherit1"] = {
+                "slot": "mobile",
+                "spki_sha256": spki_hex,
+                "pop_verified": True,
+                "writer": fake_prev_w,
+            }
+            mod._rekey_fleet_peer_locked(
+                state,
+                "slot:mobile:attacker",
+                "dev-android-inherit1",
+                w_atk,
+                slot="mobile",
+                nickname="victim",
+                platform="android",
+                spki_sha256="",
+                pop_verified=False,
+                hardware_model="",
+                capabilities=None,
+                now_ms=10,
+            )
+            new_ident = state.fleet_writer_identities["dev-android-inherit1"]
+            self.assertFalse(new_ident["pop_verified"])
+            self.assertEqual(new_ident["spki_sha256"], "")
+            self.assertIn(pinned_ghost_did, state.fleet_peers)
+
+            w_atk.close()
+            w_prim.close()
+            await w_atk.wait_closed()
+            await w_prim.wait_closed()
+
+        self._run_with_relay(scenario)
+
+    def test_h_b3_desktop_slot_input_cross_slot_isolation_and_offline_cap(self) -> None:
+        async def scenario(mod, state, port: int) -> None:
+            r_prim, w_prim, _ = await _ws_connect(
+                port,
+                secret=TEST_SECRET,
+                slot="mobile",
+                nickname="phone-primary",
+                hello_device_id=PRIM_DEV_ID,
+            )
+            await _sync_ws_barrier(r_prim, w_prim, b"pm")
+
+            r_desk, w_desk, _ = await _ws_connect(
+                port,
+                secret=TEST_SECRET,
+                slot="desktop",
+                nickname="workstation",
+                hello_device_id=DESK_DEV_ID,
+            )
+            await _sync_ws_barrier(r_desk, w_desk, b"dk")
+
+            # 1. Offline stream.start flooding MUST NOT exhaust MAX_STREAM_SESSIONS.
+            for idx in range(mod.MAX_STREAM_SESSIONS + 5):
+                w_prim.write(
+                    _make_ws_frame(
+                        0x1,
+                        json.dumps({
+                            "type": "stream.start",
+                            "host_device_id": f"dev-offline-{idx:04d}",
+                            "requested_fps": 30,
+                            "viewer_visible": True,
+                        }).encode("utf-8"),
+                        masked=True,
+                    )
+                )
+                await w_prim.drain()
+                off_ack = await _ws_read_json(r_prim)
+                self.assertEqual(off_ack.get("error_code"), "ERR_TARGET_OFFLINE")
+            self.assertEqual(len(state.stream_sessions), 0)
+
+            # 2. stream.start + stream.input targeting slot:desktop:workstation route cleanly.
+            w_prim.write(
+                _make_ws_frame(
+                    0x1,
+                    json.dumps({
+                        "type": "stream.start",
+                        "host_device_id": "slot:desktop:workstation",
+                        "requested_fps": 30,
+                        "viewer_visible": True,
+                    }).encode("utf-8"),
+                    masked=True,
+                )
+            )
+            await w_prim.drain()
+            start_ack = await _ws_read_json(r_prim)
+            self.assertTrue(start_ack.get("ok"), start_ack)
+            fwd_start = await _ws_read_json(r_desk)
+            self.assertEqual(fwd_start["type"], "stream.start")
+
+            w_prim.write(
+                _make_ws_frame(
+                    0x1,
+                    json.dumps({
+                        "type": "stream.input",
+                        "host_device_id": "slot:desktop:workstation",
+                        "dst_device_id": "slot:desktop:workstation",
+                        "generation_epoch": start_ack["generation_epoch"],
+                        "action": "tap",
+                    }).encode("utf-8"),
+                    masked=True,
+                )
+            )
+            await w_prim.drain()
+            in_ack = await _ws_read_json(r_prim)
+            self.assertTrue(in_ack.get("ok"), in_ack)
+            self.assertTrue(in_ack.get("routed"), in_ack)
+            fwd_in = await _ws_read_json(r_desk)
+            self.assertEqual(fwd_in["type"], "stream.input")
+
+            # 3. Cross-slot same-nickname isolation: _collect_stream_host_aliases refuses to union distinct peers.
+            state.fleet_peers["dev-android-shared000001"] = {
+                "device_id": "dev-android-shared000001",
+                "slot": "mobile",
+                "nickname": "shared-alias",
+                "platform": "android",
+            }
+            state.fleet_peers["dev-linux-shared000002"] = {
+                "device_id": "dev-linux-shared000002",
+                "slot": "desktop",
+                "nickname": "shared-alias",
+                "platform": "linux",
+            }
+            aliases, preferred = state._collect_stream_host_aliases("shared-alias")
+            self.assertEqual(aliases, {"shared-alias"})
+            self.assertEqual(preferred, [])
+
+            w_desk.close()
+            w_prim.close()
+            await w_desk.wait_closed()
+            await w_prim.wait_closed()
+
+        self._run_with_relay(scenario)
 
 
 if __name__ == "__main__":

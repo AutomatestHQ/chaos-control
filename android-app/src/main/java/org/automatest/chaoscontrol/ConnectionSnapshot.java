@@ -232,8 +232,11 @@ public final class ConnectionSnapshot {
         }
         String spkiA = a.normalizedSpkiSha256();
         String spkiB = b.normalizedSpkiSha256();
-        if (!spkiA.isEmpty() && spkiA.equals(spkiB)) {
-            return true;
+        if (!spkiA.isEmpty() && !spkiB.isEmpty()) {
+            return spkiA.equals(spkiB);
+        }
+        if (!a.isSyntheticSlotId() && !b.isSyntheticSlotId() && !idA.isEmpty() && !idB.isEmpty()) {
+            return false;
         }
         String slotA = a.normalizedSlot();
         String slotB = b.normalizedSlot();
@@ -256,13 +259,24 @@ public final class ConnectionSnapshot {
             chosenDeviceId = winner.deviceId;
         }
 
-        // Prefer live online / wsConnected when merging aliases for the same peer.
-        boolean anyLiveOnline = existing.isLiveOnline() || candidate.isLiveOnline();
-        boolean chosenOnline = anyLiveOnline || winner.online;
-        boolean chosenWs = (existing.wsConnected && !existing.disconnectedByUser)
-                || (candidate.wsConnected && !candidate.disconnectedByUser)
-                || winner.wsConnected;
-        boolean chosenDisc = anyLiveOnline ? false : winner.disconnectedByUser;
+        // Do not let a stale online=true mask a strictly newer disconnectedByUser=true.
+        boolean chosenOnline;
+        boolean chosenWs;
+        boolean chosenDisc;
+        if (winner.disconnectedByUser && winner.lastSeenMs > other.lastSeenMs) {
+            chosenOnline = false;
+            chosenWs = false;
+            chosenDisc = true;
+        } else {
+            boolean anyLiveOnline = existing.isLiveOnline() || candidate.isLiveOnline();
+            chosenOnline = anyLiveOnline || winner.online;
+            chosenWs = winner.disconnectedByUser
+                    ? false
+                    : ((existing.wsConnected && !existing.disconnectedByUser)
+                            || (candidate.wsConnected && !candidate.disconnectedByUser)
+                            || winner.wsConnected);
+            chosenDisc = anyLiveOnline ? false : winner.disconnectedByUser;
+        }
         long chosenLastSeen = Math.max(existing.lastSeenMs, candidate.lastSeenMs);
         boolean chosenCached = existing.cachedOnly && candidate.cachedOnly;
         boolean chosenSelf = existing.isSelf || candidate.isSelf;

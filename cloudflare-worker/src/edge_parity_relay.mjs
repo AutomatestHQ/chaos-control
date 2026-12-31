@@ -1095,6 +1095,8 @@ export async function handleEdgeParityRequest(request, env, state) {
   const envTtl = Number(env?.CHAOS_HEARTBEAT_TTL_MS);
   if (Number.isFinite(envTtl) && envTtl > 0) {
     state.heartbeatTtlMs = Math.min(Math.max(envTtl, 1000), 300_000);
+  } else {
+    state.heartbeatTtlMs = DEFAULT_HEARTBEAT_TTL_MS;
   }
 
   if (path === "/health" && method === "GET") {
@@ -1307,7 +1309,6 @@ export async function handleEdgeParityRequest(request, env, state) {
         return jsonResponse(409, { ok: false, error_code: "NICKNAME_CONFLICT", error: `Nickname '${newNick}' already assigned` });
       }
       state.desktop.nickname = newNick;
-      state.desktop.last_seen_ms = nowMs;
       return jsonResponse(200, {
         ok: true,
         slot: "desktop",
@@ -1329,7 +1330,6 @@ export async function handleEdgeParityRequest(request, env, state) {
     }
     state.mobileSessions.delete(oldNick);
     sess.nickname = newNick;
-    sess.last_seen_ms = nowMs;
     state.mobileSessions.set(newNick, sess);
     if (state.primaryMobileNickname === oldNick) {
       state.primaryMobileNickname = newNick;
@@ -1372,7 +1372,6 @@ export async function handleEdgeParityRequest(request, env, state) {
     const sess = target.session;
     if (action === "reconnect") {
       sess.disconnected_by_user = false;
-      sess.last_seen_ms = nowMs;
     } else {
       sess.online = false;
       sess.disconnected_by_user = true;

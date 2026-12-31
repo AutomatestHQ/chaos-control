@@ -2683,20 +2683,21 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (deviceId == null || deviceId.trim().isEmpty()) {
             return true;
         }
-        String cleanId = deviceId.trim();
-        String mySubslot = cfg.subslotDeviceId().trim();
+        String cleanIdLower = deviceId.trim().toLowerCase(Locale.ROOT);
+        String mySubslotLower = cfg.subslotDeviceId().trim().toLowerCase(Locale.ROOT);
         String myNick = cfg.deviceNickname().trim().toLowerCase(Locale.ROOT);
-        String myCanonicalId = ChaosRelayService.deriveCanonicalMobileDeviceId(cfg.deviceSpkiSha256());
-        if (!myCanonicalId.isEmpty() && cleanId.equals(myCanonicalId)) {
+        String myCanonicalLower = ChaosRelayService.deriveCanonicalMobileDeviceId(cfg.deviceSpkiSha256())
+                .trim().toLowerCase(Locale.ROOT);
+        if (!myCanonicalLower.isEmpty() && cleanIdLower.equals(myCanonicalLower)) {
             return true;
         }
-        if (!mySubslot.isEmpty()) {
-            return cleanId.equals(mySubslot) || cleanId.equals("slot:mobile:" + myNick);
+        if (!mySubslotLower.isEmpty()) {
+            return cleanIdLower.equals(mySubslotLower) || cleanIdLower.equals("slot:mobile:" + myNick);
         }
-        if (cleanId.startsWith("slot:mobile:")) {
-            return cleanId.substring("slot:mobile:".length()).trim().toLowerCase(Locale.ROOT).equals(myNick);
+        if (cleanIdLower.startsWith("slot:mobile:")) {
+            return cleanIdLower.substring("slot:mobile:".length()).trim().equals(myNick);
         }
-        return cleanId.equals(myNick);
+        return cleanIdLower.equals(myNick);
     }
 
     private void performDeviceRenameAsync(final String deviceId, final String slot, final String newNickname) {
