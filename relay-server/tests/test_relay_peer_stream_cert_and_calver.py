@@ -650,6 +650,7 @@ class TestRelayEndpointsCalVerAndPeerStreamCert(unittest.IsolatedAsyncioTestCase
         self.assertIsInstance(hbody["fleet"]["peers"], list)
 
     async def test_http_stream_start_and_input_with_peer_stream_cert_and_rpc_denied(self) -> None:
+        self.state.fleet_writers[self.host_id] = _FakeWriter()  # type: ignore[assignment]
         hdrs = {**self.auth_headers, "x-chaos-device-id": self.viewer_id}
 
         # Missing cert+PoP and missing ChaosEnvelope -> 403

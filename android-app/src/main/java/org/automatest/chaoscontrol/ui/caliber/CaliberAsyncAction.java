@@ -338,6 +338,40 @@ public final class CaliberAsyncAction {
         s.add("USER_TAKEOVER_EPOCH_REVOKED");
         s.add("E2EEDecryptError");
         s.add("HUD_EXCLUSION_INCOMPLETE");
+        s.add("SHIZUKU_UNAVAILABLE");
+        s.add("SHIZUKU_PERMISSION_DENIED");
+        s.add("A11Y_UNSUPPORTED_CMD");
+        s.add("A11Y_ERROR");
+        s.add("UNSUPPORTED_A11Y_KEY");
+        s.add("DISPLAY_EXPIRED_RELAUNCH_REQUIRED");
+        s.add("DISPLAY_GROUP_0_ASLEEP");
+        s.add("MAIN_DISPLAY_LOCKED");
+        s.add("MAIN_DISPLAY_FORBIDDEN");
+        s.add("CAPTURE_ERROR");
+        s.add("OWNER_PAUSED");
+        s.add("BLOCKED_APP_VISIBLE");
+        s.add("UNKNOWN_VISIBLE_PACKAGES");
+        s.add("FLAG_SECURE_ACTIVE");
+        s.add("SECURE_SURFACE_PROTECTED");
+        s.add("ERR_CONTROL_LOCK_HELD");
+        s.add("ERR_TARGET_OFFLINE");
+        s.add("TARGET_OFFLINE");
+        s.add("ERR_NOT_ACTIVE_CONTROL_WRITER");
+        s.add("ERR_NOT_STREAM_HOST");
+        s.add("ERR_TAKEOVER_UNAUTHORIZED");
+        s.add("ERR_INVALID_HOST_DEVICE_ID");
+        s.add("ERR_UNSUPPORTED_FPS");
+        s.add("ERR_STREAM_SESSION_LIMIT_EXCEEDED");
+        s.add("ERR_STREAM_VIEWER_LIMIT_EXCEEDED");
+        s.add("ERR_FLEET_CONNECTION_LIMIT_EXCEEDED");
+        s.add("ERR_SENDER_IDENTITY_SPOOFED");
+        s.add("ERR_STREAM_HOST_DST_MISMATCH");
+        s.add("STREAM_POP_MISSING");
+        s.add("STREAM_POP_INVALID");
+        s.add("STREAM_POP_REPLAY");
+        s.add("STREAM_POP_EXPIRED");
+        s.add("STREAM_AUTH_ERROR");
+        s.add("OEM_FREEZE_DETECTED");
         return Collections.unmodifiableSet(s);
     }
 
@@ -388,6 +422,17 @@ public final class CaliberAsyncAction {
         if (clean.startsWith("[") && clean.endsWith("]") && clean.length() > 2) {
             clean = clean.substring(1, clean.length() - 1).trim();
         }
+        if (clean.isEmpty() || clean.length() > 64) {
+            return "[NetworkError]";
+        }
+        // Check exact non-secret enum and exception allowlists BEFORE substring heuristics
+        // so structured codes like STREAM_AUTH_ERROR are never mangled to [NetworkError].
+        if (SAFE_ERROR_CODES.contains(clean)) {
+            return "[" + clean + "]";
+        }
+        if (SAFE_EXCEPTION_CLASSES.contains(clean)) {
+            return "[" + clean + "]";
+        }
         String lower = clean.toLowerCase(Locale.ROOT);
         if (lower.contains("://")
                 || lower.contains("?")
@@ -413,12 +458,6 @@ public final class CaliberAsyncAction {
             }
             return "[HTTP Error]";
         }
-        if (SAFE_ERROR_CODES.contains(clean)) {
-            return "[" + clean + "]";
-        }
-        if (SAFE_EXCEPTION_CLASSES.contains(clean)) {
-            return "[" + clean + "]";
-        }
         if (lower.contains("timeout")) {
             return "[SocketTimeoutException]";
         }
@@ -432,6 +471,58 @@ public final class CaliberAsyncAction {
             return "[ConnectException]";
         }
         return "[NetworkError]";
+    }
+
+    /**
+     * Maps a safe redacted error code to calm, actionable Caliber v2.1 recovery guidance.
+     * Never echoes raw URLs, hostnames, tokens, or stack traces.
+     */
+    public static String guidanceForErrorCode(String rawCode) {
+        String tag = redactErrorCode(rawCode);
+        String code = tag.substring(1, tag.length() - 1);
+        switch (code) {
+            case "ERR_TARGET_OFFLINE":
+            case "TARGET_OFFLINE":
+                return "Target device is offline or suspended. Wake it and check its relay connection.";
+            case "SHIZUKU_UNAVAILABLE":
+            case "SHIZUKU_PERMISSION_DENIED":
+                return "Shizuku is not running on the target phone. Start Shizuku or enable Accessibility fallback.";
+            case "A11Y_UNSUPPORTED_CMD":
+            case "A11Y_ERROR":
+                return "Accessibility fallback could not complete this action on the target phone.";
+            case "DISPLAY_GROUP_0_ASLEEP":
+            case "MAIN_DISPLAY_LOCKED":
+                return "Target screen is asleep or locked. Enable Wake sleeping screen or unlock the device.";
+            case "MAIN_DISPLAY_FORBIDDEN":
+                return "Main display mirroring is disabled on the target device. Enable it in Owner Policy.";
+            case "DISPLAY_EXPIRED_RELAUNCH_REQUIRED":
+                return "Target virtual display expired. Tap Retry to reopen the session.";
+            case "FLAG_SECURE_ACTIVE":
+            case "SECURE_SURFACE_PROTECTED":
+                return "Target screen is showing a protected app (FLAG_SECURE). Mirroring resumes when closed.";
+            case "BLOCKED_APP_VISIBLE":
+            case "OWNER_PAUSED":
+                return "Target device paused mirroring due to owner privacy policy.";
+            case "ERR_CONTROL_LOCK_HELD":
+                return "Another paired controller currently holds control on this device.";
+            case "USER_TAKEOVER_EPOCH_REVOKED":
+                return "Control was reclaimed on the host device. Tap Retry to sync a fresh session.";
+            case "STREAM_AUTH_ERROR":
+            case "STREAM_CERT_REJECTED":
+            case "STREAM_CERT_EXPIRED":
+            case "STREAM_CERT_REVOKED":
+            case "STREAM_CERT_EPOCH_REVOKED":
+            case "STREAM_POP_INVALID":
+            case "STREAM_POP_EXPIRED":
+            case "STREAM_POP_REPLAY":
+                return "Stream authorization needs refresh. Tap Retry to request a new peer certificate.";
+            case "OEM_FREEZE_DETECTED":
+                return "OEM background freezer paused the relay. Allow background activity and auto-launch.";
+            case "CAPTURE_ERROR":
+                return "Target screen capture failed. Tap Retry to restart capture.";
+            default:
+                return "Connection interrupted " + tag + ". Tap Retry to reconnect.";
+        }
     }
 
     public static String formatErrorBanner(String actionVerb, String redactedTag) {

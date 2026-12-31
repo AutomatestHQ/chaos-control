@@ -275,7 +275,9 @@ class AndroidHostStreamContractTests(unittest.TestCase):
                         )
                         self.assertTrue(r1["ok"], r1)
                         self.assertEqual(r1["active_writer_device_id"], LINUX_ID)
-                        self.assertEqual(r1["target_fps"], 60)
+                        self.assertEqual(r1["state"], "CONNECTING")
+                        self.assertEqual(r1["target_fps"], 0)
+                        self.assertEqual(r1["requested_fps"], 60)
                         # Consume forwarded stream.start on host
                         _, _, fwd_start = await relay._ws_read_frame(r_host)
                         self.assertEqual(json.loads(fwd_start.decode("utf-8"))["type"], "stream.start")

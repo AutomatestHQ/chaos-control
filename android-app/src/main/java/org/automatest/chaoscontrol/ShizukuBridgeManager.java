@@ -175,6 +175,25 @@ final class ShizukuBridgeManager {
     long beaconAgeMs() { return beaconAgeMs; }
     String circuitSummary() { return circuitSummary; }
 
+    private volatile boolean oemFreezeDetected = false;
+    private volatile long lastOemFreezeGapMs = 0L;
+
+    boolean hasOemFreezeDetected() { return oemFreezeDetected; }
+    long lastOemFreezeGapMs() { return lastOemFreezeGapMs; }
+
+    void recordOemFreezeDetected(long gapMs) {
+        this.oemFreezeDetected = true;
+        this.lastOemFreezeGapMs = Math.max(0L, gapMs);
+        notifyListeners();
+    }
+
+    void clearOemFreezeDetected() {
+        if (this.oemFreezeDetected) {
+            this.oemFreezeDetected = false;
+            notifyListeners();
+        }
+    }
+
     void setRelayState(String state) {
         this.relayState = state;
         if ("DISCONNECTED".equals(state)) {

@@ -38,6 +38,7 @@ import android.widget.TextView;
 import org.automatest.chaoscontrol.ui.caliber.CaliberAsyncAction;
 import org.automatest.chaoscontrol.ui.caliber.CaliberComponentKit;
 import org.automatest.chaoscontrol.ui.caliber.CaliberMotionSpec;
+import org.automatest.chaoscontrol.ui.caliber.CaliberPressFeedback;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
@@ -402,6 +403,9 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         retryBtn.setMinWidth(dp(132));
         retryBtn.setMinimumWidth(dp(132));
         retryBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
+        CaliberPressFeedback.attach(retryBtn, this::isReducedMotionEnabled);
+        CaliberPressFeedback.lockMinWidthForLabels(
+                retryBtn, dp(132), retryAction.idleLabel(), retryAction.loadingLabel());
         retryBtn.setOnClickListener(v -> retryMirrorConnection());
         neutralButtons.add(retryBtn);
         canvasOverlay.addView(retryBtn);
@@ -458,18 +462,18 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             trackpadMode = !trackpadMode;
             modeToggleBtn.setText(trackpadMode ? "Trackpad" : "Touch");
             performMirrorHaptic(modeToggleBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
-            applyMotionPulse(modeToggleBtn, CaliberMotionSpec.opticalIconSwap(isReducedMotionEnabled()));
             statusBannerView.setText(trackpadMode
                     ? "Trackpad mode active: drag moves pointer, tap clicks."
                     : "Direct touch mode active: tap or drag on canvas.");
         });
+        CaliberPressFeedback.lockMinWidthForLabels(modeToggleBtn, fittsMinPx, "Touch", "Trackpad");
         displaySwitchBtn = makeToolButton("Display 0", fittsMinPx, v -> {
             activeDisplayIndex = activeDisplayIndex == 0 ? 1 : 0;
             displaySwitchBtn.setText("Display " + activeDisplayIndex);
             performMirrorHaptic(displaySwitchBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
-            applyMotionPulse(displaySwitchBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
             sendStreamStart();
         });
+        CaliberPressFeedback.lockMinWidthForLabels(displaySwitchBtn, fittsMinPx, "Display 0", "Display 1");
         Button rightClickBtn = makeToolButton("R-Click", fittsMinPx, v ->
                 sendNormalizedInput("right_click", cursorNormX, cursorNormY));
         Button scrollUpBtn = makeToolButton("Scroll Up", fittsMinPx, v -> sendScroll(0.0, 240.0));
@@ -496,20 +500,24 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             modCtrl = !modCtrl;
             ctrlBtn.setText(modCtrl ? "Ctrl*" : "Ctrl");
         });
+        CaliberPressFeedback.lockMinWidthForLabels(ctrlBtn, fittsMinPx, "Ctrl", "Ctrl*");
         altBtn = makeToolButton("Alt", fittsMinPx, v -> {
             modAlt = !modAlt;
             altBtn.setText(modAlt ? "Alt*" : "Alt");
         });
+        CaliberPressFeedback.lockMinWidthForLabels(altBtn, fittsMinPx, "Alt", "Alt*");
         shiftBtn = makeToolButton("Shift", fittsMinPx, v -> {
             modShift = !modShift;
             shiftBtn.setText(modShift ? "Shift*" : "Shift");
         });
+        CaliberPressFeedback.lockMinWidthForLabels(shiftBtn, fittsMinPx, "Shift", "Shift*");
         Button escBtn = makeToolButton("Esc", fittsMinPx, v -> sendKeyInput("key", "111"));
         Button backBtn = makeToolButton("Back", fittsMinPx, v -> sendKeyInput("back", "4"));
         Button homeBtn = makeToolButton("Home", fittsMinPx, v -> sendKeyInput("home", "3"));
         Button recentsBtn = makeToolButton("Recents", fittsMinPx, v -> sendKeyInput("recents", "187"));
         zoomResetBtn = makeToolButton("1x", fittsMinPx, v -> resetViewportZoomAndPan());
         zoomResetBtn.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
+        CaliberPressFeedback.lockMinWidthForLabels(zoomResetBtn, fittsMinPx, "1x", "1.25x", "4.0x");
 
         modBar.addView(ctrlBtn);
         modBar.addView(altBtn);
@@ -529,10 +537,12 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         stopReleaseBtn.setTypeface(Typeface.DEFAULT_BOLD);
         stopReleaseBtn.setMinimumHeight(fittsMinPx);
         stopReleaseBtn.setPadding(dp(14), dp(11), dp(14), dp(11));
+        CaliberPressFeedback.attach(stopReleaseBtn, this::isReducedMotionEnabled);
         stopReleaseBtn.setOnClickListener(v -> {
             performMirrorHaptic(stopReleaseBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
-            applyMotionPulse(stopReleaseBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
-            sendStreamStop(true);
+            // #403: normal viewer close sends takeover=false (reserve takeover=true for explicit host revocation);
+            // #401: zero post-release shrink flash before finish().
+            sendStreamStop(false);
             finish();
         });
         rootLayout.addView(stopReleaseBtn);
@@ -555,6 +565,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         lp.rightMargin = dp(6);
         b.setLayoutParams(lp);
         b.setOnClickListener(listener);
+        CaliberPressFeedback.attach(b, this::isReducedMotionEnabled);
         neutralButtons.add(b);
         return b;
     }
@@ -744,9 +755,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         panX = 0f;
         panY = 0f;
         applyViewportTransform();
-        if (zoomResetBtn != null) {
-            applyMotionPulse(zoomResetBtn, CaliberMotionSpec.confirmPulse(isReducedMotionEnabled()));
-        }
+        performMirrorHaptic(zoomResetBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
     }
 
     private boolean updateTwoFingerCentroid(MotionEvent event, int ignoreIndex) {
@@ -1065,19 +1074,15 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             return;
         }
         retryBtn.setText(label);
+        retryBtn.setScaleX(1f);
+        retryBtn.setScaleY(1f);
         if (durationMs <= 0) {
-            retryBtn.setScaleX(1f);
-            retryBtn.setScaleY(1f);
             retryBtn.setAlpha(1f);
             return;
         }
         retryBtn.animate().cancel();
-        retryBtn.setScaleX((float) tapScale);
-        retryBtn.setScaleY((float) tapScale);
         retryBtn.setAlpha(0.86f);
         retryBtn.animate()
-                .scaleX(1f)
-                .scaleY(1f)
                 .alpha(1f)
                 .setDuration(durationMs)
                 .start();
@@ -1620,6 +1625,7 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                     ChaosRelayService.clearStoredPeerStreamCert(this);
                 }
                 String safeErr = CaliberAsyncAction.redactErrorCode(effErrCode);
+                String guidance = CaliberAsyncAction.guidanceForErrorCode(effErrCode);
                 logStreamAudit(
                         AuditLogBuffer.Category.ERRORS,
                         AuditLogBuffer.Level.ERROR,
@@ -1628,8 +1634,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 statusBannerView.setText("Stream error " + safeErr);
                 if (lastRenderedBitmap == null) {
                     showCanvasOverlay(
-                            "Mirror unavailable",
-                            "Stream error " + safeErr + ". Tap Retry.",
+                            "Mirror unavailable " + safeErr,
+                            guidance,
                             true);
                 }
             } else if (!state.isEmpty() && !e2eeErrorActive) {
@@ -1755,6 +1761,10 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         if (view == null || timing == null || !timing.isValid() || timing.durationMs <= 0) {
             return;
         }
+        if (view instanceof android.view.ViewGroup && ((android.view.ViewGroup) view).getChildCount() > 1) {
+            return;
+        }
+        CaliberPressFeedback.applyCenterPivot(view);
         view.animate().cancel();
         view.setAlpha((float) timing.startAlpha);
         view.setScaleX((float) timing.startScale);
