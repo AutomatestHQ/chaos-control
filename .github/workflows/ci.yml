@@ -278,11 +278,22 @@ jobs:
           sway_pid=$!
           cleanup() {
             rc=$?
-            if [ "$rc" -ne 0 ] && [ -f "$XDG_RUNTIME_DIR/sway.log" ]; then
-              echo "=== sway.log ==="
-              cat "$XDG_RUNTIME_DIR/sway.log" || true
+            if [ "$rc" -ne 0 ]; then
+              if [ -f "$XDG_RUNTIME_DIR/sway.log" ]; then
+                echo "=== sway.log ==="
+                cat "$XDG_RUNTIME_DIR/sway.log" || true
+              fi
+              if [ -f "$XDG_RUNTIME_DIR/tk_probe.err" ]; then
+                echo "=== tk_probe.err ==="
+                cat "$XDG_RUNTIME_DIR/tk_probe.err" || true
+              fi
+              if [ -f "$XDG_RUNTIME_DIR/tk_hud.err" ]; then
+                echo "=== tk_hud.err ==="
+                cat "$XDG_RUNTIME_DIR/tk_hud.err" || true
+              fi
             fi
             kill "$sway_pid" 2>/dev/null || true
+            wait "$sway_pid" 2>/dev/null || true
             rm -rf "$XDG_RUNTIME_DIR"
           }
           trap cleanup EXIT
@@ -297,23 +308,27 @@ jobs:
             sleep 0.25
           done
           test -n "${SWAYSOCK:-}" && test -n "${WAYLAND_DISPLAY:-}"
+          headless_ready=0
           for _ in $(seq 1 40); do
             if swaymsg -t get_outputs 2>/dev/null | grep -q '"HEADLESS-1"'; then
+              headless_ready=1
               break
             fi
             sleep 0.25
           done
+          test "$headless_ready" -eq 1
+          xwayland_ready=0
           for _ in $(seq 1 40); do
-            xdisp=$(ls -1 /tmp/.X11-unix/ 2>/dev/null | sed -n 's/^X\([0-9][0-9]*\)$/:\1/p' | head -n 1 || true)
-            if [ -n "$xdisp" ]; then
-              export DISPLAY="$xdisp"
-              if env -u LD_LIBRARY_PATH /usr/bin/python3 -c 'import tkinter as tk; r=tk.Tk(); r.update(); r.destroy()' >/dev/null 2>&1; then
-                break
+            for sock_name in $(ls -1 /tmp/.X11-unix/ 2>/dev/null | sed -n 's/^X\([0-9][0-9]*\)$/:\1/p' || true); do
+              if timeout 5 env -u LD_LIBRARY_PATH DISPLAY="$sock_name" /usr/bin/python3 -c 'import tkinter as tk; r=tk.Tk(); r.update(); r.destroy()' 2>"$XDG_RUNTIME_DIR/tk_probe.err"; then
+                export DISPLAY="$sock_name"
+                xwayland_ready=1
+                break 2
               fi
-            fi
+            done
             sleep 0.25
           done
-          test -n "${DISPLAY:-}"
+          test "$xwayland_ready" -eq 1 && test -n "${DISPLAY:-}"
           env -u LD_LIBRARY_PATH /usr/bin/python3 - <<'PY'
           import json, os, subprocess, sys, time
           sys.path.insert(0, "desktop-agent")
@@ -323,48 +338,54 @@ jobs:
               "r=tk.Tk(); r.title('ChaosControl HUD'); r.geometry('128x128+100+100');"
               "r.configure(bg='#ff00ff'); r.update(); r.mainloop()"
           )
-          proc = subprocess.Popen(
-              ["/usr/bin/python3", "-c", tk_code],
-              stdout=subprocess.PIPE,
-              stderr=subprocess.PIPE,
-              text=True,
-          )
-          try:
-              ids = []
-              for _ in range(50):
-                  if proc.poll() is not None:
-                      out, err = proc.communicate(timeout=2)
-                      raise AssertionError(f"Tk HUD exited early rc={proc.returncode} stdout={out!r} stderr={err!r}")
-                  ids = capture_driver.discover_wayland_hud_ids()
-                  if ids:
-                      break
-                  time.sleep(0.2)
-              if not ids:
-                  tree = subprocess.run(["swaymsg", "-t", "get_tree"], capture_output=True, text=True, check=False)
-                  raise AssertionError(f"no ChaosControl HUD window discovered in sway tree; tree={tree.stdout[:2000]}")
-              time.sleep(0.3)
-              raw = capture_driver._grim_capture_rgb("grim")
-              raw_hits = sum(1 for i in range(0, len(raw) - 2, 3) if raw[i:i+3] == b"\xff\x00\xff")
-              assert raw_hits > 0, f"expected aligned magenta hits pre-exclusion, got {raw_hits}"
-              captured = capture_driver.capture_wayland_pipewire(hud_window_ids=ids, matched_hud_ids=ids)
-              returned_hits = sum(1 for i in range(0, len(captured) - 2, 3) if captured[i:i+3] == b"\xff\x00\xff")
-              rep = capture_driver.CaptureDriver(
-                  backend="wayland-pipewire",
-                  hud_window_ids=ids,
-                  matched_hud_ids=ids,
-              ).capture()
-              print(json.dumps({"ids": ids, "raw_hits": raw_hits, "returned_hits": returned_hits, "driver": rep}))
-              assert returned_hits == 0, f"HUD pixels leaked: {returned_hits}"
-              assert rep["ok"] and rep["hud_exclusion_verified"], rep
-              closed = capture_driver.CaptureDriver(
-                  backend="wayland-pipewire",
-                  hud_window_ids=["hud-missing"],
-                  matched_hud_ids=[],
-              ).capture()
-              assert not closed["ok"] and closed["error_code"] == "HUD_EXCLUSION_INCOMPLETE", closed
-          finally:
-              proc.terminate()
-              proc.wait(timeout=5)
+          hud_err_path = os.path.join(os.environ["XDG_RUNTIME_DIR"], "tk_hud.err")
+          with open(hud_err_path, "wb") as hud_err_f:
+              proc = subprocess.Popen(
+                  ["/usr/bin/python3", "-c", tk_code],
+                  stdout=subprocess.DEVNULL,
+                  stderr=hud_err_f,
+              )
+              try:
+                  ids = []
+                  for _ in range(50):
+                      if proc.poll() is not None:
+                          hud_err_f.flush()
+                          err_txt = open(hud_err_path, encoding="utf-8", errors="replace").read()
+                          raise AssertionError(f"Tk HUD exited early rc={proc.returncode} stderr={err_txt!r}")
+                      ids = capture_driver.discover_wayland_hud_ids()
+                      if ids:
+                          break
+                      time.sleep(0.2)
+                  if not ids:
+                      tree = subprocess.run(["swaymsg", "-t", "get_tree"], capture_output=True, text=True, timeout=5, check=False)
+                      raise AssertionError(f"no ChaosControl HUD window discovered in sway tree; tree={tree.stdout[:2000]}")
+                  time.sleep(0.3)
+                  raw = capture_driver._grim_capture_rgb("grim")
+                  raw_hits = sum(1 for i in range(0, len(raw) - 2, 3) if raw[i:i+3] == b"\xff\x00\xff")
+                  assert raw_hits > 0, f"expected aligned magenta hits pre-exclusion, got {raw_hits}"
+                  captured = capture_driver.capture_wayland_pipewire(hud_window_ids=ids, matched_hud_ids=ids)
+                  returned_hits = sum(1 for i in range(0, len(captured) - 2, 3) if captured[i:i+3] == b"\xff\x00\xff")
+                  rep = capture_driver.CaptureDriver(
+                      backend="wayland-pipewire",
+                      hud_window_ids=ids,
+                      matched_hud_ids=ids,
+                  ).capture()
+                  print(json.dumps({"ids": ids, "raw_hits": raw_hits, "returned_hits": returned_hits, "driver": rep}))
+                  assert returned_hits == 0, f"HUD pixels leaked: {returned_hits}"
+                  assert rep["ok"] and rep["hud_exclusion_verified"], rep
+                  closed = capture_driver.CaptureDriver(
+                      backend="wayland-pipewire",
+                      hud_window_ids=["hud-missing"],
+                      matched_hud_ids=[],
+                  ).capture()
+                  assert not closed["ok"] and closed["error_code"] == "HUD_EXCLUSION_INCOMPLETE", closed
+              finally:
+                  proc.terminate()
+                  try:
+                      proc.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                      proc.wait(timeout=2)
           PY
 
   hud-proof-win32:
