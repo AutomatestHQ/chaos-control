@@ -470,7 +470,7 @@ class AndroidHostStreamContractTests(unittest.TestCase):
             repo_root / "android-app/src/main/java/org/automatest/chaoscontrol/LiveScreenMirrorActivity.java"
         ).read_text(encoding="utf-8")
         for tok in (
-            "stream.start", "stream.stop", "stream.input", "Stop & Release Control",
+            "stream.start", "stream.stop", "stream.input", "Disconnect mirror session",
             "SECURE_SURFACE_PROTECTED", "USER_TAKEOVER_EPOCH_REVOKED",
             "FLAG_SECURE", "decodeExec", "inSampleSize",
         ):

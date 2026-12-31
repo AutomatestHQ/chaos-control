@@ -114,6 +114,20 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
     private static final int FORCE_MOVE_SETTLE_ATTEMPTS = 3;
     private static final long SCREENSHOT_WAIT_POLL_MS = 50L;
     private static final int SCREENSHOT_WAIT_ATTEMPTS = 12;
+    private static final long FLAG_SECURE_CACHE_TTL_MS = 500L;
+
+    private static final class FlagSecureCacheEntry {
+        final boolean secure;
+        final long checkedElapsedMs;
+
+        FlagSecureCacheEntry(boolean secure, long checkedElapsedMs) {
+            this.secure = secure;
+            this.checkedElapsedMs = checkedElapsedMs;
+        }
+    }
+
+    private final java.util.concurrent.ConcurrentHashMap<Integer, FlagSecureCacheEntry> flagSecureCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     private static final Pattern SAFE_PKG_OR_COMP = Pattern.compile("^[A-Za-z0-9._]+(/[A-Za-z0-9._$]+)?$");
     private static final Pattern SAFE_URI = Pattern.compile("^[A-Za-z][A-Za-z0-9+.-]*://[^\\s]+$");
@@ -1265,7 +1279,30 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             case "screenshot": {
                 int displayId = resolveTargetDisplayId(req);
                 if (displayId == 0) {
-                    return err("Screenshot capture is scoped to isolated background VirtualDisplays.");
+                    if (!ownerPolicy.effectiveAllowMainDisplay(true)) {
+                        return errWithCode(cmd, "MAIN_DISPLAY_LOCKED",
+                                "Main display (Display 0) capture is disabled. Enable Allow Main Screen in ChaosControl Settings.");
+                    }
+                    if (isDisplayFlagSecure(0)) {
+                        return errWithCode(cmd, "FLAG_SECURE_BLOCKED",
+                                "Display 0 has an active FLAG_SECURE window; capture blocked for privacy.");
+                    }
+                    int mainState = queryDisplayState(0);
+                    if (mainState != DISPLAY_STATE_UNKNOWN && mainState != DISPLAY_STATE_ON) {
+                        return errWithCode(cmd, "DISPLAY_GROUP_0_ASLEEP",
+                                "Main Display 0 is asleep (state=" + mainState + "); wake display before capturing.")
+                                .put("display_id", 0)
+                                .put("main_display_state", mainState)
+                                .put("display_state_known", true);
+                    }
+                    int maxShort = req.optInt("max_short", 768);
+                    int maxLong = req.optInt("max_long", 1568);
+                    int quality = req.optInt("quality", 80);
+                    return captureMainDisplayJpegJson(maxShort, maxLong, quality)
+                            .put("display_id", 0)
+                            .put("main_display_state", mainState)
+                            .put("display_state_known", mainState != DISPLAY_STATE_UNKNOWN)
+                            .put("capture_backend", "uid2000_display0_screencap");
                 }
                 VirtualScreen s;
                 synchronized (screens) {
@@ -2077,6 +2114,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     int px = (int) Math.round(nx * Math.max(1, dispW - 1));
                     int py = (int) Math.round(ny * Math.max(1, dispH - 1));
                     if ("tap".equals(action) || "click".equals(action)) {
+                        invalidateFlagSecureCache(displayId);
                         JSONObject tapReq = new JSONObject()
                                 .put("cmd", "tap")
                                 .put("screen", screen)
@@ -2085,7 +2123,32 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                                 .put("y", py);
                         propagateOwnerPolicy(tapReq, req);
                         subRes = dispatchCommand("tap", tapReq);
-                    } else if ("long_press".equals(action)) {
+                    } else if ("double_click".equals(action) || "double_tap".equals(action)) {
+                        invalidateFlagSecureCache(displayId);
+                        JSONObject tapReq = new JSONObject()
+                                .put("cmd", "tap")
+                                .put("screen", screen)
+                                .put("display_id", displayId)
+                                .put("x", px)
+                                .put("y", py);
+                        propagateOwnerPolicy(tapReq, req);
+                        subRes = dispatchCommand("tap", tapReq);
+                        if (subRes.optBoolean("ok", false)) {
+                            try {
+                                Thread.sleep(60L);
+                            } catch (InterruptedException ie) {
+                                Thread.currentThread().interrupt();
+                            }
+                            subRes = dispatchCommand("tap", tapReq);
+                        }
+                    } else if ("move".equals(action)) {
+                        // Touch-only Android hosts acknowledge cursor glide cleanly without failing.
+                        subRes = new JSONObject()
+                                .put("ok", true)
+                                .put("display_id", displayId)
+                                .put("moved", true);
+                    } else if ("long_press".equals(action) || "right_click".equals(action)) {
+                        invalidateFlagSecureCache(displayId);
                         long lpMs = Math.max(100L, Math.min(5_000L, req.optLong("long_press_ms", 650L)));
                         JSONObject tapReq = new JSONObject()
                                 .put("cmd", "tap")
@@ -2096,9 +2159,15 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                                 .put("long_press_ms", lpMs);
                         propagateOwnerPolicy(tapReq, req);
                         subRes = dispatchCommand("tap", tapReq);
+                    } else if ("middle_click".equals(action)) {
+                        subRes = new JSONObject()
+                                .put("ok", true)
+                                .put("display_id", displayId)
+                                .put("ignored", true);
                     } else if ("drag".equals(action) || "swipe".equals(action)) {
-                        double nx2 = req.optDouble("norm_x2", req.optDouble("to_norm_x", Double.NaN));
-                        double ny2 = req.optDouble("norm_y2", req.optDouble("to_norm_y", Double.NaN));
+                        invalidateFlagSecureCache(displayId);
+                        double nx2 = req.optDouble("end_norm_x", req.optDouble("norm_x2", req.optDouble("to_norm_x", Double.NaN)));
+                        double ny2 = req.optDouble("end_norm_y", req.optDouble("norm_y2", req.optDouble("to_norm_y", Double.NaN)));
                         if (Double.isNaN(nx2) || Double.isNaN(ny2) || nx2 < 0.0 || nx2 > 1.0 || ny2 < 0.0 || ny2 > 1.0) {
                             return errWithCode(cmd, "ERR_OUT_OF_BOUNDS_COORDS",
                                     "drag/swipe requires finite norm_x2/norm_y2 in [0.0, 1.0]");
@@ -2118,6 +2187,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                         propagateOwnerPolicy(swipeReq, req);
                         subRes = dispatchCommand("swipe", swipeReq);
                     } else if ("scroll".equals(action)) {
+                        invalidateFlagSecureCache(displayId);
                         double dx = req.optDouble("delta_x", 0.0);
                         double dy = req.optDouble("delta_y", 0.0);
                         if (!Double.isFinite(dx) || !Double.isFinite(dy)) {
@@ -2189,19 +2259,131 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
         return OwnerPolicy.parseDumpsysDisplayFlagSecure(dumpsysOutput, displayId);
     }
 
+    private void invalidateFlagSecureCache(int displayId) {
+        flagSecureCache.remove(displayId);
+    }
+
     /**
-     * Reads actual FLAG_SECURE state from WindowManager for the target display (never trusts caller input).
-     * Fails closed (`true`) on timeout, non-zero exit, empty output, or exception.
+     * Reads actual FLAG_SECURE state from WindowManager for the target display (never trusts caller input),
+     * with a 500 ms monotonic TTL cache invalidated on input/window transitions (#402).
+     * Strictly fails closed (`true`) on timeout, non-zero exit, empty output, or exception (never caches stale false).
      */
     private boolean isDisplayFlagSecure(int displayId) {
+        long nowMs = SystemClock.elapsedRealtime();
+        FlagSecureCacheEntry cached = flagSecureCache.get(displayId);
+        if (cached != null && nowMs >= cached.checkedElapsedMs && (nowMs - cached.checkedElapsedMs) < FLAG_SECURE_CACHE_TTL_MS) {
+            return cached.secure;
+        }
         try {
             ProcResult pr = execProcessResult(Arrays.asList("/system/bin/dumpsys", "window", "windows"), 3_000L);
             if (pr == null || pr.timedOut || pr.exitCode != 0 || pr.output == null || pr.output.trim().isEmpty()) {
+                flagSecureCache.remove(displayId);
                 return true;
             }
-            return parseDumpsysDisplayFlagSecure(pr.output, displayId);
+            boolean secure = parseDumpsysDisplayFlagSecure(pr.output, displayId);
+            flagSecureCache.put(displayId, new FlagSecureCacheEntry(secure, SystemClock.elapsedRealtime()));
+            return secure;
         } catch (Throwable ignored) {
+            flagSecureCache.remove(displayId);
             return true;
+        }
+    }
+
+    /**
+     * Captures Display 0 via uid-2000 `/system/bin/screencap -p` (argv-array, zero MediaProjection popups per ADR-003),
+     * downscales to fit [maxShort, maxLong], and encodes compact JPEG (#402).
+     */
+    private JSONObject captureMainDisplayJpegJson(int maxShort, int maxLong, int quality) throws Exception {
+        byte[] pngBytes = execProcessBytes(Arrays.asList("/system/bin/screencap", "-p"), 3_000L, 16 * 1024 * 1024);
+        if (pngBytes == null || pngBytes.length == 0) {
+            return errWithCode("screenshot", "CAPTURE_ERROR", "Display 0 screencap returned empty output.");
+        }
+        Bitmap raw = android.graphics.BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.length);
+        if (raw == null) {
+            return errWithCode("screenshot", "CAPTURE_ERROR", "Failed decoding Display 0 screencap image.");
+        }
+        Bitmap scaled = raw;
+        try {
+            int rw = raw.getWidth();
+            int rh = raw.getHeight();
+            int shortSide = Math.min(rw, rh);
+            int longSide = Math.max(rw, rh);
+            double scale = 1.0;
+            if (maxShort > 0 && shortSide > maxShort) {
+                scale = Math.min(scale, (double) maxShort / (double) shortSide);
+            }
+            if (maxLong > 0 && longSide > maxLong) {
+                scale = Math.min(scale, (double) maxLong / (double) longSide);
+            }
+            if (scale < 0.999) {
+                int tw = Math.max(1, (int) Math.round(rw * scale));
+                int th = Math.max(1, (int) Math.round(rh * scale));
+                scaled = Bitmap.createScaledBitmap(raw, tw, th, true);
+            }
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            int q = Math.max(20, Math.min(95, quality));
+            scaled.compress(Bitmap.CompressFormat.JPEG, q, baos);
+            byte[] jpeg = baos.toByteArray();
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("width", scaled.getWidth())
+                    .put("height", scaled.getHeight())
+                    .put("orig_width", rw)
+                    .put("orig_height", rh)
+                    .put("format", "jpeg")
+                    .put("jpeg_base64", Base64.encodeToString(jpeg, Base64.NO_WRAP));
+        } finally {
+            if (scaled != raw && !scaled.isRecycled()) {
+                scaled.recycle();
+            }
+            if (!raw.isRecycled()) {
+                raw.recycle();
+            }
+        }
+    }
+
+    private static byte[] execProcessBytes(List<String> argv, long timeoutMs, int maxBytes) {
+        Process proc = null;
+        try {
+            proc = new ProcessBuilder(argv).redirectErrorStream(false).start();
+            final Process pRef = proc;
+            final ByteArrayOutputStream out = new ByteArrayOutputStream();
+            Thread reader = new Thread(() -> {
+                try (InputStream is = pRef.getInputStream()) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    int total = 0;
+                    while ((n = is.read(buf)) >= 0) {
+                        if (total + n > maxBytes) {
+                            break;
+                        }
+                        out.write(buf, 0, n);
+                        total += n;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, "chaos-screencap-read");
+            reader.setDaemon(true);
+            reader.start();
+            boolean finished = proc.waitFor(Math.max(200L, timeoutMs), java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!finished) {
+                proc.destroyForcibly();
+                reader.join(250L);
+                return null;
+            }
+            reader.join(500L);
+            if (proc.exitValue() != 0) {
+                return null;
+            }
+            return out.toByteArray();
+        } catch (Throwable ignored) {
+            if (proc != null) {
+                try {
+                    proc.destroyForcibly();
+                } catch (Throwable ignored2) {
+                }
+            }
+            return null;
         }
     }
 

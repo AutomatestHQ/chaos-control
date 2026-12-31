@@ -662,6 +662,37 @@ def _normalize_modifiers(raw_mods: Any) -> list[str]:
     return out
 
 
+_ANDROID_KEYCODE_TO_DESKTOP_KEY: dict[str, str] = {
+    "4": "Escape",
+    "19": "Up",
+    "20": "Down",
+    "21": "Left",
+    "22": "Right",
+    "61": "Tab",
+    "62": "space",
+    "66": "Return",
+    "67": "BackSpace",
+    "92": "Page_Up",
+    "93": "Page_Down",
+    "111": "Escape",
+    "112": "Delete",
+    "122": "Home",
+    "123": "End",
+    "131": "F1",
+    "132": "F2",
+    "133": "F3",
+    "134": "F4",
+    "135": "F5",
+    "136": "F6",
+    "137": "F7",
+    "138": "F8",
+    "139": "F9",
+    "140": "F10",
+    "141": "F11",
+    "142": "F12",
+}
+
+
 class DesktopOsInputInjector:
     """Real OS pointer/keyboard injector (X11/XTest + xdotool, Win32 SendInput, macOS CoreGraphics)."""
 
@@ -816,24 +847,57 @@ class DesktopOsInputInjector:
     def inject(self, event: dict[str, Any]) -> dict[str, Any]:
         action = str(event.get("action") or "move").strip().lower()
         button = str(event.get("button") or "left").strip().lower()
+        if action == "right_click":
+            action = "click"
+            button = "right"
+        elif action == "middle_click":
+            action = "click"
+            button = "middle"
+        elif action == "double_tap":
+            action = "double_click"
+        elif action == "enter":
+            action = "key"
+            event = {**event, "key": event.get("key") or "Return"}
+        elif action == "delete":
+            action = "key"
+            event = {**event, "key": event.get("key") or "BackSpace"}
+        elif action == "back":
+            action = "key"
+            event = {**event, "key": event.get("key") or "Escape"}
         if button not in _X11_BUTTON_MAP:
             button = "left"
         ox, oy, w, h = self._resolve_screen_size(event)
         px, py = _map_norm_to_px(event.get("norm_x", 0.5), event.get("norm_y", 0.5), w, h, ox, oy)
         if event.get("px") is not None and event.get("py") is not None:
             px, py = int(event["px"]), int(event["py"])
-        end_px, end_py = _map_norm_to_px(
-            event.get("end_norm_x", event.get("norm_x", 0.5)),
-            event.get("end_norm_y", event.get("norm_y", 0.5)),
-            w,
-            h,
-            ox,
-            oy,
-        )
+        raw_end_x = event.get("end_norm_x")
+        if raw_end_x is None:
+            raw_end_x = event.get("norm_x2", event.get("to_norm_x", event.get("norm_x", 0.5)))
+        raw_end_y = event.get("end_norm_y")
+        if raw_end_y is None:
+            raw_end_y = event.get("norm_y2", event.get("to_norm_y", event.get("norm_y", 0.5)))
+        end_px, end_py = _map_norm_to_px(raw_end_x, raw_end_y, w, h, ox, oy)
         dx = int(event.get("delta_x", 0) or 0)
         dy = int(event.get("delta_y", 0) or 0)
         key_name = str(event.get("key") or "").strip()
-        modifiers = _normalize_modifiers(event.get("modifiers"))
+        if not key_name:
+            raw_kc = str(event.get("keycode") or "").strip()
+            if raw_kc:
+                key_name = _ANDROID_KEYCODE_TO_DESKTOP_KEY.get(raw_kc, raw_kc)
+        raw_mods: list[str] = []
+        if isinstance(event.get("modifiers"), (list, tuple)):
+            raw_mods.extend(str(m) for m in event["modifiers"])
+        for flag_key, mod_name in (
+            ("ctrl", "ctrl"),
+            ("alt", "alt"),
+            ("shift", "shift"),
+            ("super", "super"),
+            ("meta", "super"),
+            ("cmd", "super"),
+        ):
+            if event.get(flag_key) is True:
+                raw_mods.append(mod_name)
+        modifiers = _normalize_modifiers(raw_mods)
         text = str(event.get("text") or "")
 
         if self.platform_name == "linux":

@@ -53,11 +53,23 @@ public final class ChaosAccessibilityService extends AccessibilityService {
     private static final int MAX_TREE_DEPTH = 75;
     private static final int MAX_CLICKABLE_ANCESTOR_DEPTH = 12;
     private static final Object CLIPBOARD_LOCK = new Object();
+    private static final long A11Y_MIN_FRAME_INTERVAL_MS = 350L;
+    private static final long A11Y_MAX_FRAME_INTERVAL_MS = 1_050L;
+    private static final int A11Y_MAX_FPS = 3;
     private static final ExecutorService SCREENSHOT_EXEC = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "chaoscontrol-a11y-shot");
         t.setDaemon(true);
         return t;
     });
+
+    private final Object a11yStreamLock = new Object();
+    private final Set<String> a11yStreamViewers = new LinkedHashSet<>();
+    private String a11yActiveWriter = null;
+    private String a11yActiveWriterSpki = "";
+    private long a11yGenerationEpoch = 1L;
+    private int a11yTargetFps = 2;
+    private long a11yFrameIntervalMs = A11Y_MIN_FRAME_INTERVAL_MS;
+    private long a11yLastCaptureElapsedMs = 0L;
 
     private static volatile ChaosAccessibilityService activeInstance;
 
@@ -343,6 +355,26 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                                 : "INVALID_SCREENSHOT_PROFILE";
                         resp = errJson(errCode, msg);
                     }
+                    break;
+
+                case "stream.start":
+                    resp = handleA11yStreamStart(req);
+                    break;
+
+                case "stream.stop":
+                    resp = handleA11yStreamStop(req);
+                    break;
+
+                case "stream.status":
+                    resp = handleA11yStreamStatus();
+                    break;
+
+                case "stream.frame":
+                    resp = handleA11yStreamFrame(req);
+                    break;
+
+                case "stream.input":
+                    resp = handleA11yStreamInput(req, windows);
                     break;
 
                 default: {
@@ -915,6 +947,297 @@ public final class ChaosAccessibilityService extends AccessibilityService {
                 .put("jpeg_base64", Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP));
     }
 
+    private JSONObject handleA11yStreamStart(JSONObject req) throws Exception {
+        String viewerId = req.optString("viewer_device_id", req.optString("src_device_id", "")).trim();
+        if (viewerId.isEmpty()) {
+            return errJson("INVALID_VIEWER_ID", "Non-empty viewer_device_id required").put("target_fps", 0);
+        }
+        boolean reqCtrl = req.optBoolean("request_control", true);
+        boolean peerAuthVerified = req.optBoolean("peer_stream_auth_verified", false);
+        if (reqCtrl && !peerAuthVerified && req.optJSONObject("campaign_lease") == null) {
+            return errJson("UNLEASED_MUTATION_FORBIDDEN",
+                    "stream.start with request_control=true requires valid PeerStreamCapabilityCert or CampaignApprovalLease")
+                    .put("target_fps", 0);
+        }
+        int requestedFps = req.optInt("requested_fps", 2);
+        int boundedFps = Math.max(1, Math.min(A11Y_MAX_FPS, requestedFps <= 0 ? 2 : requestedFps));
+        String reqWriterSpki = optNonNullString(req, "peer_stream_viewer_spki_sha256").toLowerCase(Locale.ROOT);
+        synchronized (a11yStreamLock) {
+            if (reqCtrl && a11yActiveWriter != null && !a11yActiveWriter.equals(viewerId)) {
+                return errJson("ERR_CONTROL_LOCK_HELD", "Control lock currently held by " + a11yActiveWriter)
+                        .put("target_fps", 0);
+            }
+            if (reqCtrl && a11yActiveWriter != null && a11yActiveWriter.equals(viewerId)
+                    && !a11yActiveWriterSpki.isEmpty()
+                    && !java.security.MessageDigest.isEqual(
+                            a11yActiveWriterSpki.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                            reqWriterSpki.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                return errJson("ERR_CONTROL_LOCK_HELD", "Control lock SPKI mismatch for active writer")
+                        .put("target_fps", 0);
+            }
+            a11yStreamViewers.add(viewerId);
+            if (reqCtrl) {
+                a11yActiveWriter = viewerId;
+                a11yActiveWriterSpki = reqWriterSpki;
+            }
+            a11yTargetFps = boundedFps;
+            a11yFrameIntervalMs = Math.max(A11Y_MIN_FRAME_INTERVAL_MS, 1000L / Math.max(1, boundedFps));
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("cmd", "stream.start")
+                    .put("backend", "accessibility_fallback")
+                    .put("capture_backend", "accessibility_take_screenshot")
+                    .put("display_id", Display.DEFAULT_DISPLAY)
+                    .put("state", "STREAMING_ZERO_BFRAME")
+                    .put("target_fps", a11yTargetFps)
+                    .put("viewers_count", a11yStreamViewers.size())
+                    .put("active_writer_device_id", a11yActiveWriter == null ? JSONObject.NULL : a11yActiveWriter)
+                    .put("generation_epoch", a11yGenerationEpoch);
+        }
+    }
+
+    private JSONObject handleA11yStreamStop(JSONObject req) throws Exception {
+        String viewerId = req.optString("viewer_device_id", req.optString("src_device_id", "")).trim();
+        boolean takeover = req.optBoolean("takeover", false);
+        boolean remoteOrigin = req.optBoolean("remote_origin", false);
+        boolean localHostOrigin = req.optBoolean("local_host_origin", false) && !remoteOrigin;
+        boolean peerAuthVerified = req.optBoolean("peer_stream_auth_verified", false);
+        String reqWriterSpki = optNonNullString(req, "peer_stream_viewer_spki_sha256").toLowerCase(Locale.ROOT);
+        synchronized (a11yStreamLock) {
+            boolean spkiMatches = a11yActiveWriterSpki.isEmpty()
+                    || java.security.MessageDigest.isEqual(
+                            a11yActiveWriterSpki.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                            reqWriterSpki.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            boolean matchingWriter = !viewerId.isEmpty() && viewerId.equals(a11yActiveWriter)
+                    && spkiMatches && (!remoteOrigin || peerAuthVerified);
+            if (takeover) {
+                if (!localHostOrigin && !matchingWriter) {
+                    return errJson("ERR_TAKEOVER_UNAUTHORIZED", "Caller is not authorized to trigger stream takeover");
+                }
+                a11yGenerationEpoch++;
+                a11yActiveWriter = null;
+                a11yActiveWriterSpki = "";
+            }
+            if (!viewerId.isEmpty()) {
+                a11yStreamViewers.remove(viewerId);
+                if (viewerId.equals(a11yActiveWriter) && spkiMatches) {
+                    a11yActiveWriter = null;
+                    a11yActiveWriterSpki = "";
+                }
+            } else if (localHostOrigin || peerAuthVerified) {
+                a11yStreamViewers.clear();
+                a11yActiveWriter = null;
+                a11yActiveWriterSpki = "";
+            } else {
+                return errJson("INVALID_VIEWER_ID", "stream.stop requires viewer_device_id or valid stream auth");
+            }
+            if (a11yStreamViewers.isEmpty()) {
+                a11yTargetFps = 0;
+            }
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("cmd", "stream.stop")
+                    .put("backend", "accessibility_fallback")
+                    .put("display_id", Display.DEFAULT_DISPLAY)
+                    .put("state", a11yStreamViewers.isEmpty() ? "IDLE_LINK_REST" : "STREAMING_ZERO_BFRAME")
+                    .put("target_fps", a11yTargetFps)
+                    .put("viewers_count", a11yStreamViewers.size())
+                    .put("active_writer_device_id", a11yActiveWriter == null ? JSONObject.NULL : a11yActiveWriter)
+                    .put("generation_epoch", a11yGenerationEpoch);
+        }
+    }
+
+    private JSONObject handleA11yStreamStatus() throws Exception {
+        synchronized (a11yStreamLock) {
+            boolean active = !a11yStreamViewers.isEmpty();
+            return new JSONObject()
+                    .put("ok", true)
+                    .put("cmd", "stream.status")
+                    .put("backend", "accessibility_fallback")
+                    .put("capture_backend", "accessibility_take_screenshot")
+                    .put("display_id", Display.DEFAULT_DISPLAY)
+                    .put("state", active ? "STREAMING_ZERO_BFRAME" : "IDLE_LINK_REST")
+                    .put("target_fps", active ? a11yTargetFps : 0)
+                    .put("viewers_count", a11yStreamViewers.size())
+                    .put("active_writer_device_id", a11yActiveWriter == null ? JSONObject.NULL : a11yActiveWriter)
+                    .put("generation_epoch", a11yGenerationEpoch);
+        }
+    }
+
+    private JSONObject handleA11yStreamFrame(JSONObject req) throws Exception {
+        boolean viewerVisible = req.optBoolean("viewer_visible", true);
+        long epoch;
+        int fps;
+        long nowElapsed = android.os.SystemClock.elapsedRealtime();
+        synchronized (a11yStreamLock) {
+            epoch = a11yGenerationEpoch;
+            fps = a11yTargetFps;
+            if (a11yStreamViewers.isEmpty() || !viewerVisible) {
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("cmd", "stream.frame")
+                        .put("backend", "accessibility_fallback")
+                        .put("state", "IDLE_LINK_REST")
+                        .put("target_fps", 0)
+                        .put("generation_epoch", epoch);
+            }
+            if (a11yLastCaptureElapsedMs > 0L && (nowElapsed - a11yLastCaptureElapsedMs) < a11yFrameIntervalMs) {
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("cmd", "stream.frame")
+                        .put("backend", "accessibility_fallback")
+                        .put("state", "STREAMING_ZERO_BFRAME")
+                        .put("target_fps", fps)
+                        .put("generation_epoch", epoch)
+                        .put("rate_limited_skip", true);
+            }
+            a11yLastCaptureElapsedMs = nowElapsed;
+        }
+        JSONObject shot = captureScreenshotCompat("balanced");
+        if (!shot.optBoolean("ok", false)) {
+            String errCode = shot.optString("error_code", "CAPTURE_ERROR");
+            if ("ERROR_TAKE_SCREENSHOT_SECURE_WINDOW".equals(errCode)) {
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("cmd", "stream.frame")
+                        .put("backend", "accessibility_fallback")
+                        .put("state", "SECURE_SURFACE_PROTECTED")
+                        .put("target_fps", 0)
+                        .put("allow_blind_vault_inject", true)
+                        .put("generation_epoch", epoch);
+            }
+            if ("ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT".equals(errCode)) {
+                synchronized (a11yStreamLock) {
+                    a11yFrameIntervalMs = Math.min(A11Y_MAX_FRAME_INTERVAL_MS, a11yFrameIntervalMs + 200L);
+                    a11yTargetFps = Math.max(1, (int) (1000L / Math.max(1L, a11yFrameIntervalMs)));
+                    fps = a11yTargetFps;
+                }
+                return new JSONObject()
+                        .put("ok", true)
+                        .put("cmd", "stream.frame")
+                        .put("backend", "accessibility_fallback")
+                        .put("state", "STREAMING_ZERO_BFRAME")
+                        .put("target_fps", fps)
+                        .put("generation_epoch", epoch)
+                        .put("rate_limited_skip", true);
+            }
+            shot.put("cmd", "stream.frame");
+            shot.put("state", "CAPTURE_ERROR");
+            shot.put("target_fps", 0);
+            shot.put("generation_epoch", epoch);
+            return shot;
+        }
+        synchronized (a11yStreamLock) {
+            if (a11yFrameIntervalMs > A11Y_MIN_FRAME_INTERVAL_MS) {
+                a11yFrameIntervalMs = Math.max(A11Y_MIN_FRAME_INTERVAL_MS, a11yFrameIntervalMs - 50L);
+                a11yTargetFps = Math.max(1, Math.min(A11Y_MAX_FPS, (int) (1000L / Math.max(1L, a11yFrameIntervalMs))));
+            }
+            fps = a11yTargetFps;
+        }
+        shot.put("cmd", "stream.frame");
+        shot.put("state", "STREAMING_ZERO_BFRAME");
+        shot.put("capture_backend", "accessibility_take_screenshot");
+        shot.put("target_fps", fps);
+        shot.put("generation_epoch", epoch);
+        shot.put("sent_at_ms", System.currentTimeMillis());
+        return shot;
+    }
+
+    private JSONObject handleA11yStreamInput(JSONObject req, List<AccessibilityWindowInfo> windows) throws Exception {
+        boolean peerAuthVerified = req.optBoolean("peer_stream_auth_verified", false);
+        if (!peerAuthVerified && req.optJSONObject("campaign_lease") == null) {
+            return errJson("UNLEASED_MUTATION_FORBIDDEN",
+                    "stream.input requires valid PeerStreamCapabilityCert or CampaignApprovalLease");
+        }
+        String senderId = req.optString("sender_device_id", req.optString("src_device_id", "")).trim();
+        long evEpoch = req.optLong("generation_epoch", -1L);
+        String reqWriterSpki = optNonNullString(req, "peer_stream_viewer_spki_sha256").toLowerCase(Locale.ROOT);
+        synchronized (a11yStreamLock) {
+            if (senderId.isEmpty() || a11yActiveWriter == null || !a11yActiveWriter.equals(senderId)) {
+                return errJson("ERR_NOT_ACTIVE_CONTROL_WRITER", "Sender does not hold active control writer lock");
+            }
+            if (!a11yActiveWriterSpki.isEmpty()
+                    && !java.security.MessageDigest.isEqual(
+                            a11yActiveWriterSpki.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                            reqWriterSpki.getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                return errJson("ERR_NOT_ACTIVE_CONTROL_WRITER", "Sender SPKI does not match active control writer binding");
+            }
+            if (evEpoch != a11yGenerationEpoch) {
+                return errJson("USER_TAKEOVER_EPOCH_REVOKED", "Input generation_epoch revoked by local takeover");
+            }
+        }
+        String action = req.optString("action", "tap").trim().toLowerCase(Locale.ROOT);
+        JSONObject res;
+        if ("text".equals(action) || "type".equals(action)) {
+            res = performTextInsert(windows, req.optString("text", ""), req.optBoolean("replace_existing", false), false);
+        } else if ("key".equals(action) || "back".equals(action) || "home".equals(action)
+                || "recents".equals(action) || "notifications".equals(action) || "power".equals(action)) {
+            String kc = "key".equals(action)
+                    ? optNonNullString(req, "keycode").toUpperCase(Locale.ROOT)
+                    : action.toUpperCase(Locale.ROOT);
+            if (kc.isEmpty()) {
+                kc = optNonNullString(req, "key").toUpperCase(Locale.ROOT);
+            }
+            int globalAction = mapGlobalAction(kc);
+            if (globalAction < 0) {
+                return errJson("UNSUPPORTED_A11Y_KEY", "Keycode unsupported in accessibility fallback: " + kc);
+            }
+            res = new JSONObject().put("ok", performGlobalAction(globalAction)).put("keycode", kc);
+        } else {
+            double nx = req.optDouble("norm_x", Double.NaN);
+            double ny = req.optDouble("norm_y", Double.NaN);
+            if (Double.isNaN(nx) || Double.isNaN(ny) || nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0) {
+                return errJson("ERR_OUT_OF_BOUNDS_COORDS", "Normalized coordinates must be finite floats in [0.0, 1.0]");
+            }
+            android.util.DisplayMetrics dm = getResources() == null ? null : getResources().getDisplayMetrics();
+            int dispW = dm != null && dm.widthPixels > 0 ? dm.widthPixels : 1080;
+            int dispH = dm != null && dm.heightPixels > 0 ? dm.heightPixels : 2400;
+            int px = (int) Math.round(nx * Math.max(1, dispW - 1));
+            int py = (int) Math.round(ny * Math.max(1, dispH - 1));
+            if ("tap".equals(action) || "click".equals(action)) {
+                res = new JSONObject().put("ok", dispatchTap(px, py, 50L));
+            } else if ("double_click".equals(action) || "double_tap".equals(action)) {
+                boolean ok = dispatchTap(px, py, 50L) && sleepQuiet(70L) && dispatchTap(px, py, 50L);
+                res = new JSONObject().put("ok", ok);
+            } else if ("long_press".equals(action) || "right_click".equals(action)) {
+                long lpMs = Math.max(100L, Math.min(5_000L, req.optLong("long_press_ms", 650L)));
+                res = new JSONObject().put("ok", dispatchTap(px, py, lpMs));
+            } else if ("move".equals(action) || "middle_click".equals(action)) {
+                res = new JSONObject().put("ok", true);
+            } else if ("drag".equals(action) || "swipe".equals(action)) {
+                double nx2 = req.optDouble("end_norm_x", req.optDouble("norm_x2", req.optDouble("to_norm_x", Double.NaN)));
+                double ny2 = req.optDouble("end_norm_y", req.optDouble("norm_y2", req.optDouble("to_norm_y", Double.NaN)));
+                if (Double.isNaN(nx2) || Double.isNaN(ny2) || nx2 < 0.0 || nx2 > 1.0 || ny2 < 0.0 || ny2 > 1.0) {
+                    return errJson("ERR_OUT_OF_BOUNDS_COORDS", "drag/swipe requires finite end coordinates in [0.0, 1.0]");
+                }
+                int px2 = (int) Math.round(nx2 * Math.max(1, dispW - 1));
+                int py2 = (int) Math.round(ny2 * Math.max(1, dispH - 1));
+                long dur = Math.max(50L, Math.min(3_000L, req.optLong("duration_ms", 260L)));
+                res = new JSONObject().put("ok", dispatchSwipe(px, py, px2, py2, dur));
+            } else if ("scroll".equals(action)) {
+                double dx = req.optDouble("delta_x", 0.0);
+                double dy = req.optDouble("delta_y", 0.0);
+                int sx2 = Math.max(0, Math.min(dispW - 1, (int) Math.round(px - dx)));
+                int sy2 = Math.max(0, Math.min(dispH - 1, (int) Math.round(py - dy)));
+                if (sx2 == px && sy2 == py) {
+                    int step = Math.max(120, dispH / 5);
+                    sy2 = dy >= 0 ? Math.max(0, py - step) : Math.min(dispH - 1, py + step);
+                }
+                res = new JSONObject().put("ok", dispatchSwipe(px, py, sx2, sy2, 240L));
+            } else {
+                return errJson("ERR_UNSUPPORTED_INPUT_ACTION", "Unsupported stream.input action: " + action);
+            }
+            res.put("px", px).put("py", py);
+        }
+        res.put("cmd", "stream.input");
+        res.put("action", action);
+        res.put("accepted", res.optBoolean("ok", false));
+        res.put("backend", "accessibility_fallback");
+        res.put("display_id", Display.DEFAULT_DISPLAY);
+        res.put("generation_epoch", evEpoch);
+        return res;
+    }
+
     private static int mapGlobalAction(String kc) {
         switch (kc) {
             case "BACK":
@@ -930,6 +1253,17 @@ public final class ChaosAccessibilityService extends AccessibilityService {
             case "KEYCODE_APP_SWITCH":
             case "187":
                 return GLOBAL_ACTION_RECENTS;
+            case "NOTIFICATIONS":
+                return GLOBAL_ACTION_NOTIFICATIONS;
+            case "POWER":
+            case "POWER_DIALOG":
+                return GLOBAL_ACTION_POWER_DIALOG;
+            case "LOCK":
+            case "LOCK_SCREEN":
+                return GLOBAL_ACTION_LOCK_SCREEN;
+            case "SCREENSHOT":
+            case "TAKE_SCREENSHOT":
+                return GLOBAL_ACTION_TAKE_SCREENSHOT;
             default:
                 return -1;
         }

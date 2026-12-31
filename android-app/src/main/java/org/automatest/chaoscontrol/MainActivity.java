@@ -2099,8 +2099,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
         mobileNameView.setText(shownMobNick);
         mobileSubtitleView.setText(showDisconnectedSuffix
-                ? "Android • This Phone • Disconnected"
-                : "Android • This Phone");
+                ? "Android • This Device (Local Host) • Relay Stopped"
+                : "Android • This Device (Local Host)");
 
         String selfPill = snap.selfCardPillLabel();
         int selfPillBg;
@@ -2230,7 +2230,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                             ? "Tunnel"
                             : (transport.contains("wss") ? "WSS" : "HTTP"));
             TextView trPill = makePill(trBadge);
-            stylePill(trPill, trBadge, p.pillWarnBg, p.pillWarnFg, p);
+            // #404: Healthy encrypted/LAN/Tunnel transports use calm L2 pills; reserve warn amber for raw HTTP fallback.
+            boolean healthyTransport = !"HTTP".equals(trBadge);
+            int trBg = healthyTransport ? p.btnSecondaryBg : p.pillWarnBg;
+            int trFg = healthyTransport ? p.textSecondary : p.pillWarnFg;
+            stylePill(trPill, trBadge, trBg, trFg, p);
 
             int stBg = "ONLINE".equals(pillLabel)
                     ? p.pillOkBg

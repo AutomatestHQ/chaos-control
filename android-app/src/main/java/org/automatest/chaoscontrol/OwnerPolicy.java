@@ -341,13 +341,30 @@ final class OwnerPolicy {
             }
             return Decision.allow();
         }
-        if (!blockedPackages.isEmpty() && (visiblePackages == null || visiblePackages.isEmpty())) {
+        boolean visEmpty = (visiblePackages == null || visiblePackages.isEmpty());
+        if (!blockedPackages.isEmpty() && visEmpty) {
+            if (isStreamLifecycleMetadataExempt(normCmd)) {
+                return Decision.allow();
+            }
             return Decision.deny("UNKNOWN_VISIBLE_PACKAGES", "visible packages unknown under owner policy");
         }
         if (blocksAny(visiblePackages)) {
             return Decision.deny("BLOCKED_APP_VISIBLE", "owner-blocked package visible on screen");
         }
         return Decision.allow();
+    }
+
+    /**
+     * Stream lifecycle metadata checks (`stream.start`, `stream.stop`, `stream.status`) are exempted
+     * from empty-display `UNKNOWN_VISIBLE_PACKAGES` denial (#402) so mirroring can initialize before
+     * any app is visible, while still failing closed if any blocked package IS visible or on frame/input.
+     */
+    static boolean isStreamLifecycleMetadataExempt(String cmd) {
+        if (cmd == null) {
+            return false;
+        }
+        String norm = cmd.trim().toLowerCase(Locale.ROOT);
+        return "stream.start".equals(norm) || "stream.stop".equals(norm) || "stream.status".equals(norm);
     }
 
     /**
