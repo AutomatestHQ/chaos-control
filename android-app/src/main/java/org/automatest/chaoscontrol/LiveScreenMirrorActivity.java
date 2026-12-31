@@ -817,32 +817,6 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         showCaliberDialog(builder.create(), dialogRef);
     }
 
-    private Button makeCompactNavButton(String glyph, String desc, int minHeightPx, View.OnClickListener listener) {
-        Button b = new Button(this);
-        b.setText(glyph);
-        b.setContentDescription(desc);
-        b.setAllCaps(false);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        b.setIncludeFontPadding(false);
-        b.setSingleLine(true);
-        b.setGravity(Gravity.CENTER);
-        b.setMinWidth(minHeightPx);
-        b.setMinimumWidth(minHeightPx);
-        b.setMinHeight(minHeightPx);
-        b.setMinimumHeight(minHeightPx);
-        b.setPadding(0, 0, 0, 0);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
-        lp.setMarginStart(dp(2));
-        lp.setMarginEnd(dp(2));
-        b.setLayoutParams(lp);
-        b.setOnClickListener(listener);
-        CaliberPressFeedback.attach(b, this::isReducedMotionEnabled);
-        neutralButtons.add(b);
-        return b;
-    }
-
     private void toggleInputMode() {
         boolean next = !gestureController.isTrackpadMode();
         gestureController.setTrackpadMode(next);
@@ -2544,13 +2518,14 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         if (mirrorToastBanner == null || p == null) {
             return;
         }
+        boolean reconnecting = telemetryModel.statusState() == MirrorTelemetryModel.StatusState.CONNECTING;
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(p.pillErrBg);
+        bg.setColor(reconnecting ? p.pillWarnBg : p.pillErrBg);
         bg.setCornerRadius(dp(CaliberMotionSpec.concentricOuterRadiusDp(4, 6)));
         bg.setStroke(Math.max(1, dp(1)), p.border);
         mirrorToastBanner.setBackground(bg);
         if (mirrorToastTextView != null) {
-            mirrorToastTextView.setTextColor(p.pillErrFg);
+            mirrorToastTextView.setTextColor(reconnecting ? p.pillWarnFg : p.pillErrFg);
         }
         if (mirrorToastRetryBtn != null) {
             GradientDrawable rb = new GradientDrawable();
@@ -3174,6 +3149,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
                 boolean isBenignInputErr = "stream.input".equals(statusCmd)
                         && !"ERR_TARGET_OFFLINE".equals(effErrCode)
                         && !"USER_TAKEOVER_EPOCH_REVOKED".equals(effErrCode)
+                        && !"MAIN_DISPLAY_LOCKED".equals(effErrCode)
+                        && !"OWNER_PAUSED".equals(effErrCode)
                         && lastRenderedBitmap != null;
                 if (!isBenignInputErr) {
                     boolean offlineErr = "ERR_TARGET_OFFLINE".equals(effErrCode) || "OFFLINE".equals(state);
@@ -3440,11 +3417,11 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             return "OS";
         }
         String norm = rawPlatform.trim().toLowerCase(Locale.ROOT);
+        if (norm.contains("ios") || norm.contains("iphone") || norm.contains("ipad")) return "iOS";
         if (norm.contains("linux")) return "Linux";
         if (norm.contains("win")) return "Win";
         if (norm.contains("mac") || norm.contains("darwin")) return "macOS";
-        if (norm.contains("android") || norm.contains("mobile")) return "Android";
-        if (norm.contains("ios")) return "iOS";
+        if (norm.contains("android") || norm.contains("mobile") || norm.contains("phone")) return "Android";
         return rawPlatform.trim();
     }
 

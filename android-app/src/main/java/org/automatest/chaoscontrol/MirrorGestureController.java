@@ -94,6 +94,7 @@ final class MirrorGestureController {
     private long lastSingleTapUpMs = -DOUBLE_TAP_WINDOW_MS * 2L;
     private float lastSingleTapX = 0f;
     private float lastSingleTapY = 0f;
+    private boolean pendingDoubleTap = false;
     private boolean pendingDoubleTapDrag = false;
     private boolean activeDoubleTapDrag = false;
     private double doubleTapDragStartX = 0.5;
@@ -171,6 +172,7 @@ final class MirrorGestureController {
     }
 
     void resetTransientGestureState() {
+        pendingDoubleTap = false;
         pendingDoubleTapDrag = false;
         activeDoubleTapDrag = false;
         pendingSingleTap = false;
@@ -224,6 +226,9 @@ final class MirrorGestureController {
         if (withinTime && withinSlop) {
             pendingSingleTap = false;
             pendingSingleTapDueMs = 0L;
+            pendingDoubleTap = true;
+        } else {
+            pendingDoubleTap = false;
         }
         pendingDoubleTapDrag = trackpadMode && withinTime && withinSlop;
         if (pendingDoubleTapDrag) {
@@ -240,6 +245,7 @@ final class MirrorGestureController {
     }
 
     void onPointerDown(int pointerCount, float centroidX, float centroidY, float spanPx, long nowMs) {
+        pendingDoubleTap = false;
         pendingDoubleTapDrag = false;
         activeDoubleTapDrag = false;
         pendingSingleTap = false;
@@ -357,6 +363,8 @@ final class MirrorGestureController {
      * Desktop targets map long-press to {@code RIGHT_CLICK}; Android targets map to {@code LONG_PRESS}.
      */
     GestureEvent onLongPress(double directNormX, double directNormY) {
+        pendingDoubleTap = false;
+        pendingDoubleTapDrag = false;
         pendingSingleTap = false;
         pendingSingleTapDueMs = 0L;
         double nx = trackpadMode ? cursorNormX : clamp01(directNormX);
@@ -385,6 +393,7 @@ final class MirrorGestureController {
         if (trackpadMode) {
             if (activeDoubleTapDrag) {
                 activeDoubleTapDrag = false;
+                pendingDoubleTap = false;
                 pendingDoubleTapDrag = false;
                 pendingSingleTap = false;
                 pendingSingleTapDueMs = 0L;
@@ -392,6 +401,7 @@ final class MirrorGestureController {
                 return GestureEvent.drag(doubleTapDragStartX, doubleTapDragStartY, cursorNormX, cursorNormY);
             }
             if (movedPastSlop) {
+                pendingDoubleTap = false;
                 pendingDoubleTapDrag = false;
                 pendingSingleTap = false;
                 pendingSingleTapDueMs = 0L;
@@ -399,10 +409,12 @@ final class MirrorGestureController {
                 lastMoveEmitMs = nowMs;
                 return GestureEvent.point(ActionType.MOVE, cursorNormX, cursorNormY);
             }
-            boolean isDouble = pendingDoubleTapDrag
+            boolean isDouble = pendingDoubleTap
+                    || pendingDoubleTapDrag
                     || ((nowMs - lastSingleTapUpMs) >= 0L
                             && (nowMs - lastSingleTapUpMs) <= DOUBLE_TAP_WINDOW_MS
                             && Math.hypot(upX - lastSingleTapX, upY - lastSingleTapY) <= Math.max(1f, doubleTapSlopPx));
+            pendingDoubleTap = false;
             pendingDoubleTapDrag = false;
             if (isDouble) {
                 pendingSingleTap = false;
@@ -426,14 +438,17 @@ final class MirrorGestureController {
         cursorNormX = nx;
         cursorNormY = ny;
         if (movedPastSlop) {
+            pendingDoubleTap = false;
             pendingSingleTap = false;
             pendingSingleTapDueMs = 0L;
             lastSingleTapUpMs = -DOUBLE_TAP_WINDOW_MS * 2L;
             return GestureEvent.drag(startNormX, startNormY, nx, ny);
         }
-        boolean isDouble = (nowMs - lastSingleTapUpMs) >= 0L
-                && (nowMs - lastSingleTapUpMs) <= DOUBLE_TAP_WINDOW_MS
-                && Math.hypot(upX - lastSingleTapX, upY - lastSingleTapY) <= Math.max(1f, doubleTapSlopPx);
+        boolean isDouble = pendingDoubleTap
+                || ((nowMs - lastSingleTapUpMs) >= 0L
+                        && (nowMs - lastSingleTapUpMs) <= DOUBLE_TAP_WINDOW_MS
+                        && Math.hypot(upX - lastSingleTapX, upY - lastSingleTapY) <= Math.max(1f, doubleTapSlopPx));
+        pendingDoubleTap = false;
         if (isDouble) {
             pendingSingleTap = false;
             pendingSingleTapDueMs = 0L;

@@ -2065,12 +2065,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private static String formatPlatformLabel(String raw) {
         if (raw == null) return "Desktop";
         String low = raw.trim().toLowerCase(Locale.ROOT);
+        if (low.contains("ios") || low.contains("iphone") || low.contains("ipad")) return "iOS";
         if ("linux".equals(low)) return "Linux";
         if ("windows".equals(low)) return "Windows";
         if ("macos".equals(low) || "darwin".equals(low)) return "macOS";
         if ("android".equals(low)) return "Android";
         if ("android_vr".equals(low) || "vr".equals(low)) return "Chaos VR";
-        if ("ios".equals(low)) return "iOS";
         return raw.isEmpty() ? "Desktop" : raw;
     }
 

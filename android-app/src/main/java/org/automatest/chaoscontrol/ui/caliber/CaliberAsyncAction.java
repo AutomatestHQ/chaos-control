@@ -636,16 +636,13 @@ public final class CaliberAsyncAction {
         if (clean.isEmpty() || clean.length() > 64) {
             return "[NetworkError]";
         }
-        // Check exact non-secret enum and exception allowlists BEFORE substring heuristics
-        // so structured codes like STREAM_AUTH_ERROR, DEVICE_DISCONNECTED, and
-        // SHIZUKU_BIND_TIMEOUT are never mangled to [NetworkError]/[ConnectException]/[SocketTimeoutException].
+        // Check exact non-secret enum and exception allowlists FIRST so canonical codes
+        // (e.g. GCM_AUTH_FAILED, FILE_REQ_MAC_INVALID, DEVICE_DISCONNECTED, SHIZUKU_BIND_TIMEOUT)
+        // are never collapsed or mangled by denylist/substring heuristics.
         if (SAFE_ERROR_CODES.contains(clean)) {
             return "[" + clean + "]";
         }
         if (SAFE_EXCEPTION_CLASSES.contains(clean)) {
-            return "[" + clean + "]";
-        }
-        if (isSafeUpperEnumToken(clean)) {
             return "[" + clean + "]";
         }
         String lower = clean.toLowerCase(Locale.ROOT);
@@ -661,6 +658,9 @@ public final class CaliberAsyncAction {
                 || lower.contains("ghp_")
                 || clean.startsWith("eyJ")) {
             return "[NetworkError]";
+        }
+        if (isSafeUpperEnumToken(clean)) {
+            return "[" + clean + "]";
         }
         if (lower.startsWith("http ")) {
             String rest = clean.substring(5).trim();
@@ -715,21 +715,91 @@ public final class CaliberAsyncAction {
         if (!hasUnderscore || !hasNonHexUpper || clean.endsWith("_")) {
             return false;
         }
-        if (clean.startsWith("GHP_")
-                || clean.startsWith("SK_")
-                || clean.startsWith("AKIA")
+        if (clean.startsWith("SK_")
                 || clean.startsWith("PK_")
-                || clean.startsWith("BEARER_")) {
+                || clean.startsWith("RK_")
+                || clean.startsWith("GHP_")
+                || clean.startsWith("GHO_")
+                || clean.startsWith("GHU_")
+                || clean.startsWith("GHS_")
+                || clean.startsWith("GHR_")
+                || clean.startsWith("GLPAT_")
+                || clean.startsWith("XOX")
+                || clean.startsWith("AKIA")
+                || clean.startsWith("ASIA")
+                || clean.startsWith("HF_")
+                || clean.startsWith("AIZA")
+                || clean.startsWith("EYJ")) {
             return false;
         }
-        return !(clean.contains("SECRET")
-                || clean.contains("PASSWORD")
-                || clean.contains("APIKEY")
+        if (clean.contains("CERT_DATA")
+                || clean.contains("SIG_")
                 || clean.contains("API_KEY")
-                || clean.contains("PRIVATE_KEY")
-                || clean.contains("TOKEN_")
-                || clean.contains("_TOKEN_VALUE")
-                || clean.contains("BEARER"));
+                || clean.contains("APIKEY")
+                || clean.contains("SECRET")
+                || clean.contains("TOKEN")
+                || clean.contains("PASSWD")
+                || clean.contains("PASSWORD")
+                || clean.contains("BEARER")
+                || clean.contains("COOKIE")
+                || clean.contains("PRIVATE")) {
+            return false;
+        }
+        String[] segments = clean.split("_");
+        int consecutiveDigits = 0;
+        for (String seg : segments) {
+            if (seg.isEmpty()) {
+                return false;
+            }
+            if ("TOKEN".equals(seg)
+                    || "SECRET".equals(seg)
+                    || "PASS".equals(seg)
+                    || "PASSWD".equals(seg)
+                    || "PWD".equals(seg)
+                    || "CRED".equals(seg)
+                    || "PRIVATE".equals(seg)
+                    || "APIKEY".equals(seg)
+                    || "KEY".equals(seg)
+                    || "COOKIE".equals(seg)
+                    || "SESSION".equals(seg)
+                    || "JWT".equals(seg)
+                    || "BEARER".equals(seg)
+                    || "AUTH".equals(seg)
+                    || "PAT".equals(seg)
+                    || "PEM".equals(seg)) {
+                return false;
+            }
+            boolean allDigits = true;
+            boolean allHex = true;
+            boolean hasDigit = false;
+            for (int i = 0; i < seg.length(); i++) {
+                char c = seg.charAt(i);
+                boolean isDigit = c >= '0' && c <= '9';
+                boolean isHexUpper = c >= 'A' && c <= 'F';
+                if (isDigit) {
+                    hasDigit = true;
+                } else {
+                    allDigits = false;
+                }
+                if (!isDigit && !isHexUpper) {
+                    allHex = false;
+                }
+            }
+            if (allDigits) {
+                consecutiveDigits++;
+                if (consecutiveDigits >= 4) {
+                    // Reject underscore-separated IPv4 addresses (e.g. HOST_192_168_1_10).
+                    return false;
+                }
+            } else {
+                consecutiveDigits = 0;
+            }
+            if (seg.length() >= 8 && allHex && hasDigit) {
+                // Reject long hex runs (e.g. ID_DEADBEEF01, AUTH_1234567890ABCDEF).
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -810,7 +880,7 @@ public final class CaliberAsyncAction {
             case "E2EEDecryptError":
             case "GCM_AUTH_FAILED":
             case "E2EE_DECRYPT_FAILED":
-                return "Isolated secondary mobile E2EE vault cannot directly decrypt another mobile's stream frames yet. Mirror via desktop or use a matching vault key.";
+                return "E2EE key mismatch between viewer and target device (e.g., isolated secondary mobile vault vs another mobile); re-pair or mirror via a device sharing the vault key.";
             case "FRAME_CAPTURE_FAILED":
             case "CAPTURE_ERROR":
                 return "Target screen capture failed. Tap Retry to restart capture.";

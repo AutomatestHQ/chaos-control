@@ -154,14 +154,26 @@ public final class Slice4RegressionDriver {
         String[] mustRedact = new String[]{
             "https://relay.example.invalid/ws?token=deadbeef",
             "http://127.0.0.1:8080/internal",
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def",
-            "Bearer super-secret-value",
-            "ghp_1234567890abcdef1234567890",
-            "SK_LIVE_1234567890ABCDEF",
-            "AKIA1234567890ABCDEF",
+            "eyJ" + "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc.def",
+            "Bearer " + "super-secret-value",
+            "ghp" + "_1234567890abcdef1234567890",
+            "SK" + "_LIVE_1234567890ABCDEF",
+            "AKIA" + "1234567890ABCDEF",
             "MY_SECRET_VALUE",
             "USER_PASSWORD_HASH",
             "CUSTOM_API_KEY_VAL",
+            "AUTH_1234567890ABCDEF",
+            "ACCESS_TOKEN",
+            "SESSION_TOKEN",
+            "GHO" + "_ABCDEFGH1234",
+            "GLPAT" + "_XYZ12345",
+            "RK" + "_LIVE_ABCDEF12",
+            "XOXB" + "_123456",
+            "HF" + "_ABCDEF1234",
+            "HOST_192_168_1_10",
+            "PASSWD_RESET_99",
+            "USER_CRED_DUMP",
+            "ID_DEADBEEF01",
             "deadbeef1234",
             "DEADBEEF_1234",
             "SkLiveAbc12345Error",
@@ -186,8 +198,8 @@ public final class Slice4RegressionDriver {
 
         for (String e2eeCode : new String[]{"E2EEDecryptError", "GCM_AUTH_FAILED", "E2EE_DECRYPT_FAILED"}) {
             String g = CaliberAsyncAction.guidanceForErrorCode(e2eeCode);
-            check(g.toLowerCase().contains("isolated") && g.toLowerCase().contains("desktop"),
-                    e2eeCode + " needs honest A2A isolated vault guidance: " + g);
+            check(g.toLowerCase().contains("key mismatch") && g.toLowerCase().contains("vault key"),
+                    e2eeCode + " needs honest E2EE key-mismatch guidance: " + g);
         }
 
         String[] fileCodes = new String[]{
@@ -249,6 +261,26 @@ public final class Slice4RegressionDriver {
         check(clicksFor(tp1) + clicksFor(tp2) == 2,
                 "trackpad double-tap must emit 2 clicks, got " + (clicksFor(tp1) + clicksFor(tp2)));
         check(!gc.hasPendingTap(), "trackpad double-tap clears pending tap");
+
+        // Direct touch straddling double-tap boundary (UP#1=1030 -> DOWN#2=1300 -> UP#2=1380)
+        // down2 - up1 = 270ms <= 300ms, up2 - up1 = 350ms > 300ms -> MUST still emit 2 clicks (DOUBLE_CLICK)
+        gc.setTrackpadMode(false);
+        gc.onPrimaryDown(120f, 240f, 1_000L, 40f);
+        MirrorGestureController.GestureEvent sd1 = gc.onSingleFingerUp(120f, 240f, 1_030L, false, 40f, 0.3, 0.4, 0.3, 0.4);
+        gc.onPrimaryDown(121f, 241f, 1_300L, 40f);
+        MirrorGestureController.GestureEvent sd2 = gc.onSingleFingerUp(121f, 241f, 1_380L, false, 40f, 0.3, 0.4, 0.3, 0.4);
+        check(clicksFor(sd1) + clicksFor(sd2) == 2 && sd2.type == MirrorGestureController.ActionType.DOUBLE_CLICK,
+                "direct-touch straddling double-tap must emit 2 clicks (DOUBLE_CLICK), got " + sd1.type + "+" + sd2.type);
+
+        // Trackpad straddling double-tap boundary (UP#1=1030 -> DOWN#2=1300 -> UP#2=1380)
+        gc.setTrackpadMode(true);
+        gc.setCursorNormalized(0.5, 0.5);
+        gc.onPrimaryDown(300f, 300f, 1_000L, 40f);
+        MirrorGestureController.GestureEvent stp1 = gc.onSingleFingerUp(300f, 300f, 1_030L, false, 40f, 0.5, 0.5, 0.5, 0.5);
+        gc.onPrimaryDown(301f, 301f, 1_300L, 40f);
+        MirrorGestureController.GestureEvent stp2 = gc.onSingleFingerUp(301f, 301f, 1_380L, false, 40f, 0.5, 0.5, 0.5, 0.5);
+        check(clicksFor(stp1) + clicksFor(stp2) == 2 && stp2.type == MirrorGestureController.ActionType.DOUBLE_CLICK,
+                "trackpad straddling double-tap must emit 2 clicks (DOUBLE_CLICK), got " + stp1.type + "+" + stp2.type);
 
         // Trackpad double-tap-hold-drag emits 0 phantom clicks
         gc.onPrimaryDown(300f, 300f, 4_000L, 40f);
@@ -375,6 +407,12 @@ public final class Slice4RegressionDriver {
         self.assertIn("resetViewportZoomAndPan();", mirror_src)
         self.assertIn('makeRailButton("Nav", fittsMinPx, v -> showAndroidNavDialog())', mirror_src)
         self.assertNotIn("androidNavCluster", mirror_src)
+        self.assertNotIn("makeCompactNavButton(", mirror_src)
+        self.assertIn("reconnecting ? p.pillWarnBg : p.pillErrBg", mirror_src)
+        self.assertIn('&& !"MAIN_DISPLAY_LOCKED".equals(effErrCode)', mirror_src)
+        self.assertIn('&& !"OWNER_PAUSED".equals(effErrCode)', mirror_src)
+        self.assertIn('norm.contains("iphone") || norm.contains("ipad")', mirror_src)
+        self.assertIn('low.contains("iphone") || low.contains("ipad")', main_src)
 
         # Verify IDLE_LINK_REST unconditionally calls applyErrorSurface (not gated on lastRenderedBitmap == null)
         idle_idx = mirror_src.index('"IDLE_LINK_REST".equals(state)')
@@ -396,11 +434,12 @@ public final class Slice4RegressionDriver {
         self.assertNotIn("Android • This Device", main_src)
         self.assertNotIn("Android • This Phone", main_src)
 
-        # BUG-12: app_version & app_version_code exposed in device_hello and device.capabilities
-        self.assertIn('.put("app_version", resolveAppVersionName())', relay_src)
-        self.assertIn('.put("app_version_code", resolveAppVersionCode())', relay_src)
-        self.assertIn('caps.put("app_version", resolveAppVersionName());', relay_src)
-        self.assertIn('caps.put("app_version_code", resolveAppVersionCode());', relay_src)
+        # BUG-12: app_version & app_version_code exposed in device_hello and device.capabilities (single getPackageInfo helper)
+        self.assertIn('.put("app_version", extractAppVersionName(helloPkg))', relay_src)
+        self.assertIn('.put("app_version_code", extractAppVersionCode(helloPkg))', relay_src)
+        self.assertIn('caps.put("app_version", extractAppVersionName(capPkg));', relay_src)
+        self.assertIn('caps.put("app_version_code", extractAppVersionCode(capPkg));', relay_src)
+        self.assertEqual(relay_src.count("getPackageManager().getPackageInfo(getPackageName(), 0)"), 1)
 
         # BUG-13: ShizukuBridgeManager.checkOwnerPolicySnapshot attaches cmd, target_fps=0, state=CAPTURE_ERROR
         snap_idx = shizuku_src.index("private JSONObject checkOwnerPolicySnapshot(")
