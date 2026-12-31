@@ -1565,6 +1565,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
 
             case "ui.if_present_tap": {
                 final String selText, selTarget, selDesc, selResId, selRef;
+                final boolean exactMatch;
                 final Set<String> excludedPkgs;
                 try {
                     selText = optStrictString(req, "text");
@@ -1572,6 +1573,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     selDesc = optStrictString(req, "content_desc");
                     selResId = optStrictString(req, "resource_id");
                     selRef = optStrictString(req, "node_ref");
+                    exactMatch = req.optBoolean("exact", false);
                     excludedPkgs = ownerPolicy.effectiveExcludedPackages(extractExcludedPackages(req));
                 } catch (IllegalArgumentException iae) {
                     String msg = String.valueOf(iae.getMessage());
@@ -1584,7 +1586,7 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 int displayId = resolveTargetDisplayId(req);
                 int maxNodes = Math.max(10, Math.min(250, req.optInt("max_nodes", 80)));
                 List<Map<String, Object>> nodes = querySafeNodes(displayId, maxNodes, excludedPkgs);
-                Map<String, Object> matched = refineSpatialMatch(req, nodes, findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef, true), true);
+                Map<String, Object> matched = refineSpatialMatch(req, nodes, findMatchingNode(nodes, selText, selTarget, selDesc, selResId, selRef, true, exactMatch), true);
                 int[] center = matched == null ? null : extractCenterFromBounds(matched);
                 if (matched == null || center == null) {
                     return new JSONObject()
@@ -2862,6 +2864,18 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             String resourceId,
             String nodeRef,
             boolean forTap) {
+        return findMatchingNode(nodes, text, target, contentDesc, resourceId, nodeRef, forTap, false);
+    }
+
+    static Map<String, Object> findMatchingNode(
+            List<Map<String, Object>> nodes,
+            String text,
+            String target,
+            String contentDesc,
+            String resourceId,
+            String nodeRef,
+            boolean forTap,
+            boolean exactMatch) {
         String wantTextLow = safeTrim(text).toLowerCase(Locale.ROOT);
         String wantTarget = safeTrim(target);
         String wantTargetLow = wantTarget.toLowerCase(Locale.ROOT);
@@ -2872,6 +2886,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 && wantDescLow.isEmpty() && wantRes.isEmpty() && wantRef.isEmpty())) {
             return null;
         }
+        Map<String, Object> best = null;
+        int bestScore = -1;
         for (Map<String, Object> n : nodes) {
             if (n == null || Boolean.TRUE.equals(n.get("masked"))) continue;
             boolean isPw = Boolean.TRUE.equals(n.get("password"))
@@ -2897,18 +2913,47 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                     continue;
                 }
             }
-            if (!wantDescLow.isEmpty() && !nDescLow.contains(wantDescLow)) continue;
-            if (!wantTextLow.isEmpty() && !nTextLow.contains(wantTextLow)) continue;
-            if (!wantTarget.isEmpty() && !(nTextLow.contains(wantTargetLow)
-                    || nDescLow.contains(wantTargetLow)
-                    || nId.toLowerCase(Locale.ROOT).contains(wantTargetLow)
-                    || nResId.toLowerCase(Locale.ROOT).contains(wantTargetLow)
-                    || nRef.equals(wantTarget))) {
-                continue;
+            if (!wantDescLow.isEmpty()) {
+                boolean descMatched = exactMatch ? nDescLow.equals(wantDescLow) : nDescLow.contains(wantDescLow);
+                if (!descMatched) continue;
             }
-            return n;
+            if (!wantTextLow.isEmpty()) {
+                boolean textMatched = exactMatch ? nTextLow.equals(wantTextLow) : nTextLow.contains(wantTextLow);
+                if (!textMatched) continue;
+            }
+            if (!wantTarget.isEmpty()) {
+                boolean tgtMatched = exactMatch
+                        ? (nTextLow.equals(wantTargetLow)
+                            || nDescLow.equals(wantTargetLow)
+                            || nId.equalsIgnoreCase(wantTarget)
+                            || nResId.equalsIgnoreCase(wantTarget)
+                            || nRef.equals(wantTarget))
+                        : (nTextLow.contains(wantTargetLow)
+                            || nDescLow.contains(wantTargetLow)
+                            || nId.toLowerCase(Locale.ROOT).contains(wantTargetLow)
+                            || nResId.toLowerCase(Locale.ROOT).contains(wantTargetLow)
+                            || nRef.equals(wantTarget));
+                if (!tgtMatched) {
+                    continue;
+                }
+            }
+            if (!forTap && !exactMatch) {
+                return n;
+            }
+            boolean isExact = (!wantTextLow.isEmpty() && nTextLow.equals(wantTextLow))
+                    || (!wantDescLow.isEmpty() && nDescLow.equals(wantDescLow))
+                    || (!wantTargetLow.isEmpty() && (nTextLow.equals(wantTargetLow) || nDescLow.equals(wantTargetLow)));
+            boolean isClickable = Boolean.TRUE.equals(n.get("clickable"));
+            int score = (isExact ? 2 : 0) + (isClickable ? 1 : 0);
+            if (score > bestScore) {
+                bestScore = score;
+                best = n;
+                if (bestScore == 3) {
+                    return best;
+                }
+            }
         }
-        return null;
+        return best;
     }
 
     static List<Map<String, Object>> findAllMatchingNodes(

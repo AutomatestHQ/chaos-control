@@ -3753,7 +3753,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private void openBatteryExemptionSettings() {
         boolean ignoring = isIgnoringBatteryOptimizations();
         boolean oemFrozen = ShizukuBridgeManager.get(this).hasOemFreezeDetected();
-        if (oemFrozen) {
+        boolean isOxygenOrColorOs = DozeExemptionPolicy.detectOemFamily(Build.MANUFACTURER)
+                == DozeExemptionPolicy.OemFamily.OXYGEN_COLOR_OS;
+        if (oemFrozen || (!ignoring && isOxygenOrColorOs)) {
             for (DozeExemptionPolicy.DeepLinkTarget target : DozeExemptionPolicy.oemDeepLinkTargets(Build.MANUFACTURER)) {
                 try {
                     Intent oemIntent = new Intent();

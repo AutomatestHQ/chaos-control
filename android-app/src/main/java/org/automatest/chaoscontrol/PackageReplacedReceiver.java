@@ -137,8 +137,11 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
                 .setAction(ChaosRelayService.ACTION_START);
         try {
             context.startForegroundService(svc);
+            cfg.clearPostUpdateRecoveryPending();
         } catch (RuntimeException exc) {
             Log.w(TAG, "Relay auto-restart skipped: " + exc.getClass().getSimpleName());
+            cfg.markPostUpdateRecoveryPending(System.currentTimeMillis());
+            ChaosRelayService.notifyPostUpdateRecovery(context, action);
         }
     }
 }

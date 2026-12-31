@@ -149,9 +149,11 @@ STUB_FILES: dict[str, str] = {
     ),
     "org/automatest/chaoscontrol/ChaosRelayService.java": (
         "package org.automatest.chaoscontrol;\n"
+        "import android.content.Context;\n"
         "public final class ChaosRelayService {\n"
         "    static final String ACTION_START = \"org.automatest.chaoscontrol.START_RELAY\";\n"
         "    static final String ACTION_RETRY_NOW = \"org.automatest.chaoscontrol.RETRY_NOW\";\n"
+        "    static void notifyPostUpdateRecovery(Context context, String action) {}\n"
         "}\n"
     ),
 }

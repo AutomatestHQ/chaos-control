@@ -55,6 +55,8 @@ final class ChaosConfigStore {
     static final String KEY_WAKE_SCREEN_FOR_SESSION = "wake_screen_for_active_session_and_restore";
     static final boolean DEFAULT_WAKE_SCREEN_FOR_SESSION = true;
     static final String KEY_CACHED_PEERS_JSON = "cached_peers_json";
+    static final String KEY_POST_UPDATE_RECOVERY_PENDING = "post_update_recovery_pending";
+    static final String KEY_POST_UPDATE_RECOVERY_TS_MS = "post_update_recovery_ts_ms";
     static final int MAX_CACHED_PEERS_JSON_BYTES = 32 * 1024;
     static final int MIN_RELAY_SECRET_HEX_LENGTH = 32;
     static final String THEME_SYSTEM = "system";
@@ -1183,6 +1185,25 @@ final class ChaosConfigStore {
             return true;
         } catch (Exception e) {
             return false;
+        }
+    }
+
+    boolean isPostUpdateRecoveryPending() {
+        return prefs.getBoolean(KEY_POST_UPDATE_RECOVERY_PENDING, false);
+    }
+
+    void markPostUpdateRecoveryPending(long tsMs) {
+        synchronized (WRITE_LOCK) {
+            flushDurable(prefs.edit()
+                    .putBoolean(KEY_POST_UPDATE_RECOVERY_PENDING, true)
+                    .putLong(KEY_POST_UPDATE_RECOVERY_TS_MS, Math.max(0L, tsMs)));
+        }
+    }
+
+    void clearPostUpdateRecoveryPending() {
+        synchronized (WRITE_LOCK) {
+            flushDurable(prefs.edit()
+                    .putBoolean(KEY_POST_UPDATE_RECOVERY_PENDING, false));
         }
     }
 }

@@ -580,6 +580,29 @@ def _sanitize_wda_cert_days_remaining(raw: Any) -> int | float | None:
     return raw
 
 
+def _sanitize_app_version(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or len(val) > 64:
+        return None
+    if any(not (0x20 <= ord(ch) <= 0x7E) for ch in val):
+        return None
+    return val
+
+
+def _sanitize_app_version_code(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        val = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+    else:
+        return None
+    return val if 1 <= val <= 2_147_483_647 else None
+
+
 def _attach_optional_device_fields(dst: dict[str, Any], src: dict[str, Any], slot: str) -> None:
     plat_raw = dst.get("platform") or src.get("platform")
     plat = plat_raw.strip().lower() if isinstance(plat_raw, str) else ""
@@ -595,6 +618,12 @@ def _attach_optional_device_fields(dst: dict[str, Any], src: dict[str, Any], slo
     hw_model = str(src.get("hardware_model") or "").strip()[:128]
     if hw_model:
         dst["hardware_model"] = hw_model
+    app_ver = _sanitize_app_version(src.get("app_version"))
+    if app_ver is not None:
+        dst["app_version"] = app_ver
+    app_ver_code = _sanitize_app_version_code(src.get("app_version_code"))
+    if app_ver_code is not None:
+        dst["app_version_code"] = app_ver_code
 DEFAULT_MOBILE_CAPABILITIES = [
     "android-ui",
     "virtual-display",
@@ -3908,7 +3937,7 @@ class RelayState:
             sess = self.mobile_sessions[nick]
             seen.add(nick)
             is_up = nick in online_map
-            out.append({
+            entry: dict[str, Any] = {
                 "nickname": nick,
                 "device_id": str(sess.get("device_id") or ""),
                 "hardware_model": str(sess.get("hardware_model") or ""),
@@ -3923,13 +3952,20 @@ class RelayState:
                 "disconnect_epoch": int(sess.get("disconnect_epoch", 0) or 0),
                 "takeover_epoch": int(sess.get("takeover_epoch", 1) or 1),
                 "last_seen_ms": int(sess.get("last_seen_ms", 0) or 0),
-            })
+            }
+            s_ver = _sanitize_app_version(sess.get("app_version"))
+            if s_ver is not None:
+                entry["app_version"] = s_ver
+            s_vcode = _sanitize_app_version_code(sess.get("app_version_code"))
+            if s_vcode is not None:
+                entry["app_version_code"] = s_vcode
+            out.append(entry)
         prim_nick = self.primary_mobile_nickname()
         if prim_nick not in seen:
             mob = self.devices["mobile"]
             is_up = prim_nick in online_map
             if is_up or mob.get("device_id") or mob.get("disconnected_by_user") or not out:
-                out.append({
+                p_entry: dict[str, Any] = {
                     "nickname": prim_nick,
                     "device_id": str(mob.get("device_id") or ""),
                     "subslot_device_id": str(mob.get("subslot_device_id") or ""),
@@ -3943,7 +3979,14 @@ class RelayState:
                     "disconnect_epoch": int(self._disconnect_epoch.get("mobile", 0) or 0),
                     "takeover_epoch": int(self._takeover_epoch),
                     "last_seen_ms": int(mob.get("last_seen_ms", 0) or 0),
-                })
+                }
+                m_ver = _sanitize_app_version(mob.get("app_version"))
+                if m_ver is not None:
+                    p_entry["app_version"] = m_ver
+                m_vcode = _sanitize_app_version_code(mob.get("app_version_code"))
+                if m_vcode is not None:
+                    p_entry["app_version_code"] = m_vcode
+                out.append(p_entry)
         out.sort(key=lambda d: str(d.get("nickname") or ""))
         return out
 
@@ -4013,6 +4056,14 @@ class RelayState:
             mob_hw = str((mob_sess or {}).get("hardware_model") or "").strip()[:128]
             if mob_hw:
                 mob_entry["hardware_model"] = mob_hw
+        if "app_version" not in mob_entry:
+            mob_ver = _sanitize_app_version((mob_sess or {}).get("app_version"))
+            if mob_ver is not None:
+                mob_entry["app_version"] = mob_ver
+        if "app_version_code" not in mob_entry:
+            mob_vcode = _sanitize_app_version_code((mob_sess or {}).get("app_version_code"))
+            if mob_vcode is not None:
+                mob_entry["app_version_code"] = mob_vcode
         mob_spki = str((mob_sess or {}).get("device_spki_sha256") or mob.get("device_spki_sha256") or "").strip().lower()
         if mob_spki:
             mob_entry["device_spki_sha256"] = mob_spki
@@ -4112,9 +4163,23 @@ class RelayState:
                 if mw2 is not None and not mw2.is_closing() and not msess.get("disconnected_by_user", False):
                     return mw2
         if key == "mobile" or (self.devices["mobile"].get("device_id") and key == self.devices["mobile"].get("device_id")):
-            return self.phone_writer
+            prim_nick = self.primary_mobile_nickname()
+            prim_sess = self.mobile_sessions.get(prim_nick)
+            prim_disc = bool(
+                self.devices["mobile"].get("disconnected_by_user", False)
+                or (isinstance(prim_sess, dict) and prim_sess.get("disconnected_by_user", False))
+            )
+            if self.phone_writer is not None and not self.phone_writer.is_closing() and not prim_disc:
+                return self.phone_writer
+            return None
         if key == "desktop" or (self.devices["desktop"].get("device_id") and key == self.devices["desktop"].get("device_id")):
-            return self.desktop_writer
+            if (
+                self.desktop_writer is not None
+                and not self.desktop_writer.is_closing()
+                and not self.devices["desktop"].get("disconnected_by_user", False)
+            ):
+                return self.desktop_writer
+            return None
         for pid, peer in self.fleet_peers.items():
             if peer.get("nickname") == key:
                 pw = self.fleet_writers.get(pid)
@@ -4312,6 +4377,10 @@ class RelayState:
                 "spki_sha256": str(entry.get("spki_sha256") or ""),
                 "hardware_model": str(entry.get("hardware_model") or ""),
             }
+            if entry.get("app_version"):
+                peers_by_id[did]["app_version"] = str(entry["app_version"])
+            if entry.get("app_version_code") is not None:
+                peers_by_id[did]["app_version_code"] = int(entry["app_version_code"])
 
         for did, peer in sorted(self.fleet_peers.items()):
             w = self.fleet_writers.get(did)
@@ -4338,6 +4407,12 @@ class RelayState:
                 "spki_sha256": str(peer.get("spki_sha256") or merged.get("spki_sha256") or ""),
                 "hardware_model": str(peer.get("hardware_model") or merged.get("hardware_model") or ""),
             })
+            p_ver = _sanitize_app_version(peer.get("app_version"))
+            if p_ver is not None:
+                merged["app_version"] = p_ver
+            p_vcode = _sanitize_app_version_code(peer.get("app_version_code"))
+            if p_vcode is not None:
+                merged["app_version_code"] = p_vcode
             peers_by_id[did] = merged
 
         for mnick, msess in sorted(self.mobile_sessions.items()):
@@ -4363,6 +4438,12 @@ class RelayState:
                 "spki_sha256": str(msess.get("device_spki_sha256") or merged.get("spki_sha256") or ""),
                 "hardware_model": str(msess.get("hardware_model") or merged.get("hardware_model") or ""),
             })
+            m_ver = _sanitize_app_version(msess.get("app_version"))
+            if m_ver is not None:
+                merged["app_version"] = m_ver
+            m_vcode = _sanitize_app_version_code(msess.get("app_version_code"))
+            if m_vcode is not None:
+                merged["app_version_code"] = m_vcode
             peers_by_id[mdid] = merged
 
         # Deduplicate stale synthetic fallback ghost peers (`slot:<slot>:<nickname>`) when a real
@@ -7303,13 +7384,32 @@ def _rekey_fleet_peer_locked(
             migrated = dict(old_peer)
             migrated["device_id"] = new_did
             state.fleet_peers[new_did] = migrated
-        # Migrate or prune any stream_sessions / _stream_host_locks entry from old_did.
+        # Migrate or prune any stream_sessions / _stream_host_locks / fleet_connections entry from old_did.
         if old_did in state.stream_sessions:
             old_sess = state.stream_sessions.pop(old_did)
             if new_did not in state.stream_sessions:
                 old_sess["host_device_id"] = new_did
                 state.stream_sessions[new_did] = old_sess
             state._stream_host_locks.pop(old_did, None)
+        for cid in list(state.fleet_connections.keys()):
+            conn = state.fleet_connections.get(cid)
+            if not isinstance(conn, dict):
+                continue
+            src_id = str(conn.get("src_device_id") or "")
+            dst_id = str(conn.get("dst_device_id") or "")
+            if src_id != old_did and dst_id != old_did:
+                continue
+            state.fleet_connections.pop(cid, None)
+            new_src = new_did if src_id == old_did else src_id
+            new_dst = new_did if dst_id == old_did else dst_id
+            mode_val = str(conn.get("mode") or "mirror")
+            new_cid = f"conn:{new_src}->{new_dst}:{mode_val}"
+            migrated_conn = dict(conn)
+            migrated_conn["connection_id"] = new_cid
+            migrated_conn["src_device_id"] = new_src
+            migrated_conn["dst_device_id"] = new_dst
+            if new_cid not in state.fleet_connections:
+                state.fleet_connections[new_cid] = migrated_conn
     # Also sweep any provisional `slot:<slot>:<nickname>` ghost pointing to this writer (or unowned & unpinned/matching SPKI).
     if slot and nickname:
         ghost_did = f"slot:{slot}:{nickname.strip().lower()}"
@@ -7536,6 +7636,8 @@ def _apply_ws_device_metadata(
     subslot_device_id: Any = None,
     wda_cert_days_remaining: Any = None,
     hardware_model: str = "",
+    app_version: Any = None,
+    app_version_code: Any = None,
     devices: dict[str, dict[str, Any]] | None = None,
 ) -> str:
     dev_map = state.devices if devices is None else devices
@@ -7574,6 +7676,12 @@ def _apply_ws_device_metadata(
     clean_hw = str(hardware_model or "").strip()[:128]
     if clean_hw:
         rec["hardware_model"] = clean_hw
+    san_app_ver = _sanitize_app_version(app_version)
+    if san_app_ver is not None:
+        rec["app_version"] = san_app_ver
+    san_app_vcode = _sanitize_app_version_code(app_version_code)
+    if san_app_vcode is not None:
+        rec["app_version_code"] = san_app_vcode
     if device_id and _WS_DEVICE_ID_RE.fullmatch(device_id):
         rec["device_id"] = device_id[:128]
     elif device_id and not rec.get("hardware_model"):
@@ -8615,6 +8723,10 @@ async def _handle_ws(
                 raw_profile = msg.get("device_profile")
                 raw_subslot = msg.get("subslot_device_id")
                 raw_wda_days = msg.get("wda_cert_days_remaining")
+                raw_app_ver = msg.get("app_version")
+                raw_app_ver_code = msg.get("app_version_code")
+                hello_app_ver = _sanitize_app_version(raw_app_ver)
+                hello_app_vcode = _sanitize_app_version_code(raw_app_ver_code)
                 hello_hw_model = _extract_hardware_model(msg)
                 raw_hello_dev_str = str(msg.get("device") or "").strip()
                 explicit_ws_dev_id = str(msg.get("device_id") or qs.get("device_id", [""])[0] or "").strip()
@@ -8694,6 +8806,10 @@ async def _handle_ws(
                             mob_sess["wda_cert_days_remaining"] = san_wda
                         if hello_hw_model:
                             mob_sess["hardware_model"] = hello_hw_model
+                        if hello_app_ver is not None:
+                            mob_sess["app_version"] = hello_app_ver
+                        if hello_app_vcode is not None:
+                            mob_sess["app_version_code"] = hello_app_vcode
                         clean_cand = cand_nick.strip().lower()
                         eff_nick = cur_mnick
                         if clean_cand and DEVICE_NICKNAME_RE.fullmatch(clean_cand) and clean_cand != cur_mnick:
@@ -8774,6 +8890,11 @@ async def _handle_ws(
                                 now_ms=now_h_ms,
                             )
                             ws_device_id = cand_new_did
+                            if ws_device_id in state.fleet_peers:
+                                if hello_app_ver is not None:
+                                    state.fleet_peers[ws_device_id]["app_version"] = hello_app_ver
+                                if hello_app_vcode is not None:
+                                    state.fleet_peers[ws_device_id]["app_version_code"] = hello_app_vcode
                         else:
                             if not mob_sess.get("device_id") or not _WS_DEVICE_ID_RE.fullmatch(str(mob_sess.get("device_id") or "")):
                                 mob_sess["device_id"] = ws_device_id
@@ -8783,6 +8904,10 @@ async def _handle_ws(
                                 state.fleet_peers[ws_device_id]["last_seen_ms"] = now_h_ms
                                 if mob_sess.get("hardware_model"):
                                     state.fleet_peers[ws_device_id]["hardware_model"] = str(mob_sess["hardware_model"])
+                                if hello_app_ver is not None:
+                                    state.fleet_peers[ws_device_id]["app_version"] = hello_app_ver
+                                if hello_app_vcode is not None:
+                                    state.fleet_peers[ws_device_id]["app_version_code"] = hello_app_vcode
                                 if caps is not None:
                                     state.fleet_peers[ws_device_id]["capabilities"] = [str(c)[:64] for c in caps if str(c).strip()][:32]
                     else:
@@ -8812,6 +8937,8 @@ async def _handle_ws(
                             subslot_device_id=raw_subslot,
                             wda_cert_days_remaining=raw_wda_days,
                             hardware_model=hello_hw_model,
+                            app_version=hello_app_ver,
+                            app_version_code=hello_app_vcode,
                         )
                         now_h_ms = state.now_ms()
                         if hello_slot == "mobile":
@@ -8831,6 +8958,10 @@ async def _handle_ws(
                             mob_sess["subslot_device_id"] = str(state.devices["mobile"].get("subslot_device_id") or "")
                             if state.devices["mobile"].get("hardware_model"):
                                 mob_sess["hardware_model"] = str(state.devices["mobile"]["hardware_model"])
+                            if hello_app_ver is not None:
+                                mob_sess["app_version"] = hello_app_ver
+                            if hello_app_vcode is not None:
+                                mob_sess["app_version_code"] = hello_app_vcode
                             if cand_primary_did:
                                 mob_sess["device_id"] = cand_primary_did
                             elif not mob_sess.get("device_id") or not _WS_DEVICE_ID_RE.fullmatch(str(mob_sess.get("device_id") or "")):
@@ -8857,12 +8988,21 @@ async def _handle_ws(
                                 now_ms=now_h_ms,
                             )
                             ws_device_id = cand_primary_did
+                            if ws_device_id in state.fleet_peers:
+                                if hello_app_ver is not None:
+                                    state.fleet_peers[ws_device_id]["app_version"] = hello_app_ver
+                                if hello_app_vcode is not None:
+                                    state.fleet_peers[ws_device_id]["app_version_code"] = hello_app_vcode
                         elif ws_device_id in state.fleet_peers:
                             state.fleet_peers[ws_device_id]["nickname"] = ws_nickname if hello_slot == "mobile" else eff_nick
                             state.fleet_peers[ws_device_id]["platform"] = str(state.devices[hello_slot].get("platform") or ("android" if hello_slot == "mobile" else "linux"))
                             state.fleet_peers[ws_device_id]["last_seen_ms"] = now_h_ms
                             if state.devices[hello_slot].get("hardware_model"):
                                 state.fleet_peers[ws_device_id]["hardware_model"] = str(state.devices[hello_slot]["hardware_model"])
+                            if hello_app_ver is not None:
+                                state.fleet_peers[ws_device_id]["app_version"] = hello_app_ver
+                            if hello_app_vcode is not None:
+                                state.fleet_peers[ws_device_id]["app_version_code"] = hello_app_vcode
                             if caps is not None:
                                 state.fleet_peers[ws_device_id]["capabilities"] = [str(c)[:64] for c in caps if str(c).strip()][:32]
                     hello_save = state._snapshot_devices_state_bytes()
@@ -11380,10 +11520,43 @@ async def _handle_devices_rename(
                 await _send_http_json(writer, 409, "Conflict", {"ok": False, "error": f"Nickname '{new_nick}' is already assigned to primary mobile device."})
                 return
         peer["nickname"] = new_nick
+        synth_old_did = f"slot:{slot_name}:{old_nick}"
+        synth_new_did = f"slot:{slot_name}:{new_nick}"
+        effective_dev_id = req_dev_id
+        if req_dev_id == synth_old_did and new_nick != old_nick and synth_new_did not in state.fleet_peers:
+            state.fleet_peers.pop(synth_old_did, None)
+            peer["device_id"] = synth_new_did
+            state.fleet_peers[synth_new_did] = peer
+            if synth_old_did in state.fleet_writers:
+                state.fleet_writers[synth_new_did] = state.fleet_writers.pop(synth_old_did)
+            if synth_old_did in state.fleet_writer_identities:
+                state.fleet_writer_identities[synth_new_did] = state.fleet_writer_identities.pop(synth_old_did)
+            if synth_old_did in state.stream_sessions:
+                old_ss = state.stream_sessions.pop(synth_old_did)
+                old_ss["host_device_id"] = synth_new_did
+                state.stream_sessions[synth_new_did] = old_ss
+                state._stream_host_locks.pop(synth_old_did, None)
+            for cid in list(state.fleet_connections.keys()):
+                conn = state.fleet_connections.get(cid)
+                if not isinstance(conn, dict):
+                    continue
+                if conn.get("src_device_id") == synth_old_did or conn.get("dst_device_id") == synth_old_did:
+                    state.fleet_connections.pop(cid, None)
+                    ns = synth_new_did if conn.get("src_device_id") == synth_old_did else str(conn.get("src_device_id") or "")
+                    nd = synth_new_did if conn.get("dst_device_id") == synth_old_did else str(conn.get("dst_device_id") or "")
+                    ncid = f"conn:{ns}->{nd}:{conn.get('mode', 'mirror')}"
+                    mc = dict(conn)
+                    mc["connection_id"] = ncid
+                    mc["src_device_id"] = ns
+                    mc["dst_device_id"] = nd
+                    state.fleet_connections[ncid] = mc
+            effective_dev_id = synth_new_did
         if slot_name == "mobile" and old_nick in state.mobile_sessions:
             sess = state.mobile_sessions.pop(old_nick)
             sess["nickname"] = new_nick
             sess["renamed_on_server"] = True
+            if str(sess.get("device_id") or "") == synth_old_did and effective_dev_id == synth_new_did:
+                sess["device_id"] = synth_new_did
             state.mobile_sessions[new_nick] = sess
             mw = state.mobile_writers.pop(old_nick, None)
             if mw is not None:
@@ -11393,19 +11566,21 @@ async def _handle_devices_rename(
         if state.devices[slot_name].get("device_id") == req_dev_id or (slot_name == "mobile" and old_nick == state.primary_mobile_nickname()):
             state.devices[slot_name]["nickname"] = new_nick
             state.devices[slot_name]["renamed_on_server"] = True
+            if state.devices[slot_name].get("device_id") == synth_old_did and effective_dev_id == synth_new_did:
+                state.devices[slot_name]["device_id"] = synth_new_did
             if slot_name == "mobile" and isinstance(state.phone_meta, dict):
                 state.phone_meta["nickname"] = new_nick
         await state.save_devices_state_async()
-        target_w = state.fleet_writers.get(req_dev_id) or (state.mobile_writers.get(new_nick) if slot_name == "mobile" else None)
+        target_w = state.fleet_writers.get(effective_dev_id) or (state.mobile_writers.get(new_nick) if slot_name == "mobile" else None)
         if target_w is not None:
             try:
-                await _send_ws_frame_locked(state, target_w, 0x1, json.dumps({"event": "device_renamed", "device_id": req_dev_id, "slot": slot_name, "nickname": new_nick}).encode("utf-8"))
+                await _send_ws_frame_locked(state, target_w, 0x1, json.dumps({"event": "device_renamed", "device_id": effective_dev_id, "slot": slot_name, "nickname": new_nick}).encode("utf-8"))
             except Exception:
                 pass
         now_ms = state.now_ms()
         await _send_http_json(writer, 200, "OK", {
             "ok": True,
-            "device_id": req_dev_id,
+            "device_id": effective_dev_id,
             "slot": slot_name,
             "nickname": new_nick,
             "relay_version": RELAY_VERSION,
@@ -11459,7 +11634,20 @@ async def _handle_devices_rename(
             if req_target_nick in state._mobile_disconnect_epoch:
                 state._mobile_disconnect_epoch[new_nick] = state._mobile_disconnect_epoch.pop(req_target_nick)
             sess_did = str(sess.get("device_id") or "")
-            if sess_did and sess_did in state.fleet_peers:
+            synth_old = f"slot:mobile:{req_target_nick}"
+            synth_new = f"slot:mobile:{new_nick}"
+            if synth_old in state.fleet_peers and new_nick != req_target_nick and synth_new not in state.fleet_peers:
+                fp = state.fleet_peers.pop(synth_old)
+                fp["device_id"] = synth_new
+                fp["nickname"] = new_nick
+                state.fleet_peers[synth_new] = fp
+                if synth_old in state.fleet_writers:
+                    state.fleet_writers[synth_new] = state.fleet_writers.pop(synth_old)
+                if synth_old in state.fleet_writer_identities:
+                    state.fleet_writer_identities[synth_new] = state.fleet_writer_identities.pop(synth_old)
+                if sess_did == synth_old:
+                    sess["device_id"] = synth_new
+            elif sess_did and sess_did in state.fleet_peers:
                 state.fleet_peers[sess_did]["nickname"] = new_nick
             if req_target_nick == prim_nick or (target_w is not None and target_w is state.phone_writer):
                 state.devices["mobile"]["nickname"] = new_nick

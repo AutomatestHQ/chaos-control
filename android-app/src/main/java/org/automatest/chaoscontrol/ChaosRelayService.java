@@ -6,6 +6,9 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
@@ -73,6 +76,8 @@ public final class ChaosRelayService extends Service {
     private static final String CHANNEL_ID = "chaos_control_bridge_v2";
     private static final String LEGACY_CHANNEL_ID = "chaos_control_bridge";
     private static final int NOTIF_ID = 7101;
+    static final int RECOVERY_NOTIF_ID = 7102;
+    static final int RECOVERY_JOB_ID = 7102;
     private static final Set<String> CANONICAL_RELAY_QUERY_KEYS = new HashSet<>(
             Arrays.asList("role", "slot", "nickname", "platform", "reconnect", "subslot_device_id"));
 
@@ -450,8 +455,12 @@ public final class ChaosRelayService extends Service {
     }
 
     static boolean requestPeerStreamCertIfNeeded(Context ctx, String targetHost) {
+        return !requestPeerStreamCertIfNeededWithId(ctx, targetHost).isEmpty();
+    }
+
+    static String requestPeerStreamCertIfNeededWithId(Context ctx, String targetHost) {
         if (ctx == null || activeSocketRef == null) {
-            return false;
+            return "";
         }
         final String canonicalTargetHost = (targetHost == null || targetHost.trim().isEmpty())
                 ? ""
@@ -459,7 +468,7 @@ public final class ChaosRelayService extends Service {
         try {
             if (hasValidPeerStreamCert(ctx, canonicalTargetHost)
                     && certGrantsFileTransfer(getStoredPeerStreamCert(ctx))) {
-                return false;
+                return "";
             }
             ChaosConfigStore cfg = ChaosConfigStore.get(ctx);
             byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
@@ -469,7 +478,7 @@ public final class ChaosRelayService extends Service {
                         AuditLogBuffer.Category.SECURITY,
                         AuditLogBuffer.Level.ERROR,
                         "Stream cert request failed: E2EE master key unavailable.");
-                return false;
+                return "";
             }
             KeyPair kp = getOrCreateDeviceStreamKeyPair();
             byte[] nonceBytes = new byte[16];
@@ -484,7 +493,7 @@ public final class ChaosRelayService extends Service {
                     reqId,
                     nonceHex,
                     System.currentTimeMillis());
-            return sendStreamMessageAsync(req);
+            return sendStreamMessageAsync(req) ? reqId : "";
         } catch (Throwable t) {
             Log.w(LOG_TAG, "Failed requesting peer_stream_cert: " + t.getClass().getSimpleName());
             ShizukuBridgeManager.get(ctx).appendLog(
@@ -492,7 +501,7 @@ public final class ChaosRelayService extends Service {
                     AuditLogBuffer.Level.ERROR,
                     "Stream cert request error: "
                             + MultiTransportFailover.redactSensitive(AuditLogBuffer.formatRedactedThrowable(t)));
-            return false;
+            return "";
         }
     }
 
@@ -1237,6 +1246,7 @@ public final class ChaosRelayService extends Service {
         }
 
         promoteToForeground("Connecting outbound WSS to Agent Relay...");
+        clearPostUpdateRecovery(this);
         boolean explicitStart = intent != null && (ACTION_START.equals(action) || isRetryNow);
         RelayReconnectStateMachine.StartDecision decision =
                 reconnectState.onActionStart(explicitStart, startId);
@@ -1872,6 +1882,7 @@ public final class ChaosRelayService extends Service {
                         clearStoredPeerStreamCert(this);
                         JSONObject failMsg = new JSONObject()
                                 .put("type", "stream.cert_response")
+                                .put("request_id", msg.optString("request_id", ""))
                                 .put("ok", false)
                                 .put("cert_verified", false)
                                 .put("error_code", "STREAM_CERT_VERIFY_FAILED")
@@ -2842,6 +2853,91 @@ public final class ChaosRelayService extends Service {
         ch.enableVibration(false);
         ch.setShowBadge(false);
         nm.createNotificationChannel(ch);
+    }
+
+    /**
+     * Surfaces an actionable reconnect notification and schedules a JobScheduler retry nudge
+     * when Android 15+ / One UI FGS start restrictions block MY_PACKAGE_REPLACED restart (#432).
+     */
+    static void notifyPostUpdateRecovery(Context context, String action) {
+        if (context == null) {
+            return;
+        }
+        Context appCtx = context.getApplicationContext();
+        postRecoveryNotificationOnly(appCtx);
+        try {
+            JobScheduler scheduler = appCtx.getSystemService(JobScheduler.class);
+            if (scheduler != null) {
+                JobInfo job = new JobInfo.Builder(
+                        RECOVERY_JOB_ID,
+                        new ComponentName(appCtx, PostUpdateReconnectJobService.class))
+                        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                        .setMinimumLatency(15_000L)
+                        .setOverrideDeadline(120_000L)
+                        .setPersisted(false)
+                        .build();
+                scheduler.schedule(job);
+            }
+        } catch (RuntimeException exc) {
+            Log.w(LOG_TAG, "Post-update reconnect job scheduling skipped: " + exc.getClass().getSimpleName());
+        }
+    }
+
+    static void postRecoveryNotificationOnly(Context context) {
+        if (context == null) {
+            return;
+        }
+        Context appCtx = context.getApplicationContext();
+        if (!ChaosConfigStore.get(appCtx).notificationsEnabled()) {
+            return;
+        }
+        try {
+            NotificationManager nm = appCtx.getSystemService(NotificationManager.class);
+            if (nm == null) {
+                return;
+            }
+            NotificationChannel ch = new NotificationChannel(
+                    CHANNEL_ID, "ChaosControl Background Relay", NotificationManager.IMPORTANCE_DEFAULT);
+            ch.setDescription("Keeps the remote control & virtual display bridge reachable while screen sleeps.");
+            nm.createNotificationChannel(ch);
+            Intent openIntent = new Intent(appCtx, MainActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent openPi = PendingIntent.getActivity(
+                    appCtx, RECOVERY_NOTIF_ID, openIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification notif = new Notification.Builder(appCtx, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_stat_chaoscontrol)
+                    .setContentTitle("Chaos Control updated")
+                    .setContentText("Tap to resume background relay after update.")
+                    .setContentIntent(openPi)
+                    .setAutoCancel(true)
+                    .build();
+            nm.notify(RECOVERY_NOTIF_ID, notif);
+        } catch (RuntimeException exc) {
+            Log.w(LOG_TAG, "Post-update recovery notification skipped: " + exc.getClass().getSimpleName());
+        }
+    }
+
+    static void clearPostUpdateRecovery(Context context) {
+        if (context == null) {
+            return;
+        }
+        Context appCtx = context.getApplicationContext();
+        ChaosConfigStore.get(appCtx).clearPostUpdateRecoveryPending();
+        try {
+            NotificationManager nm = appCtx.getSystemService(NotificationManager.class);
+            if (nm != null) {
+                nm.cancel(RECOVERY_NOTIF_ID);
+            }
+        } catch (RuntimeException ignored) {
+        }
+        try {
+            JobScheduler scheduler = appCtx.getSystemService(JobScheduler.class);
+            if (scheduler != null) {
+                scheduler.cancel(RECOVERY_JOB_ID);
+            }
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private void acquireWakeLock() {
