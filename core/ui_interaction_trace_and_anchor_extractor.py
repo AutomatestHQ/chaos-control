@@ -22,7 +22,7 @@ _SECRET_HINT_RE = re.compile(
     re.IGNORECASE,
 )
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_PHONE_RE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{8,}\d)(?!\w)")
+_PHONE_RE = re.compile(r"(?<!\w)(?!\d{4}-\d{2}-\d{2}\b)(?:\+\d[\d\s().-]{7,}\d|\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}|\d{3}[\s.-]\d{3}[\s.-]\d{4})(?!\w)")
 
 
 def _scrub_label(raw: str) -> str:
@@ -122,9 +122,9 @@ def validate_phase0_gesture_probe(
     violations: list[str] = []
     if isinstance(approvals_requested, bool) or not isinstance(approvals_requested, int) or approvals_requested > MAX_APPROVALS or approvals_requested < 0:
         violations.append("APPROVAL_BUDGET_EXCEEDED")
-    if "openui.lol" in remote_mcp_host.lower():
+    if "openui.lol" in str(remote_mcp_host or "").lower():
         violations.append("UNVERIFIED_REMOTE_MCP_LOGIN_BLOCKED")
-    if gesture_kind.strip().lower() in {"swipe", "scroll", "drag"}:
+    if str(gesture_kind or "").strip().lower() in {"swipe", "scroll", "drag"}:
         if (
             isinstance(distance_px, bool)
             or not isinstance(distance_px, (int, float))
@@ -144,6 +144,8 @@ def synthesize_first_party_design_md(
     settle_ms: int,
 ) -> str:
     """Emit a PII-scrubbed < 5,000-token first-party DESIGN.md behavioral spec."""
+    if isinstance(settle_ms, bool) or not isinstance(settle_ms, int) or settle_ms < 0:
+        raise ValueError("settle_ms must be a non-negative integer")
     raw_anchors = diff_report.get("anchored_invariants") or ["none"]
     anchors = ", ".join(_scrub_label(str(a)) for a in raw_anchors)
     movers = ", ".join(
