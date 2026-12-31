@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import os
 import re
 import secrets
@@ -172,9 +173,9 @@ def _split_raw_segments(raw_path: str) -> list[str]:
 
 
 def is_secret_path(path_str: str | Path) -> bool:
-    """Return True if any segment or basename matches the secret/credential firewall."""
+    """Return True if any segment or basename matches the secret/credential firewall (trailing-dot hardened)."""
     s = str(path_str or "").replace("\\", "/")
-    segments = [seg.strip().lower() for seg in s.split("/") if seg.strip()]
+    segments = [seg.strip().rstrip(". ").lower() for seg in s.split("/") if seg.strip()]
     if not segments:
         return False
     for idx, seg in enumerate(segments):
@@ -185,11 +186,15 @@ def is_secret_path(path_str: str | Path) -> bool:
                 return True
             if seg.startswith(".env.") or seg == ".env":
                 return True
-            if seg.startswith("id_rsa") or seg.startswith("id_ed25519") or seg.startswith("id_ecdsa"):
+            if (
+                seg.startswith("id_rsa")
+                or seg.startswith("id_dsa")
+                or seg.startswith("id_ed25519")
+                or seg.startswith("id_ecdsa")
+            ):
                 return True
             if any(seg.endswith(ext) for ext in _SECRET_EXTENSIONS):
                 return True
-        # Also block nested ~/.chaos-control/secrets regardless of segment depth
         if seg == "secrets" and idx > 0 and "chaos" in segments[idx - 1]:
             return True
     return False
@@ -317,9 +322,14 @@ def resolve_confined_path(
 
 
 def open_regular_nofollow_read(path: Path, approved_roots: Iterable[Path | str]) -> tuple[int, os.stat_result]:
-    """Open an existing confined regular file with O_NOFOLLOW + S_ISREG verification."""
+    """Open an existing confined regular file with O_NOFOLLOW + O_NONBLOCK + S_ISREG verification (blocks FIFO DoS)."""
     resolved = resolve_confined_path(str(path), approved_roots, allow_create=False)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(str(resolved), flags)
     except OSError as exc:
@@ -338,6 +348,81 @@ def open_regular_nofollow_read(path: Path, approved_roots: Iterable[Path | str])
         except OSError:
             pass
         raise
+
+
+def write_all(fd: int, data: bytes | memoryview) -> None:
+    """Loop os.write until the entire buffer is written (prevents silent short-write corruption)."""
+    view = memoryview(data)
+    total = 0
+    length = len(view)
+    while total < length:
+        written = os.write(fd, view[total:])
+        if written <= 0:
+            raise OSError("Short write returned 0 bytes")
+        total += written
+
+
+def fsync_dir(dir_path: Path) -> None:
+    """Best-effort directory fsync for durable atomic rename on POSIX filesystems."""
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        dfd = os.open(str(dir_path), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+def compute_file_request_mac(
+    e2ee_key: bytes,
+    *,
+    verb: str,
+    target_host: str,
+    viewer_spki_sha256: str,
+    request_id: str = "",
+    transfer_id: str = "",
+    seq: Any = "",
+    path: str = "",
+    filename: str = "",
+    size: Any = "",
+    sha256: str = "",
+    chunk_sha256: str = "",
+) -> str:
+    """Domain-separated HMAC-SHA256 binding a `file.*` request's verb, target, viewer SPKI, and fields."""
+    if not isinstance(e2ee_key, (bytes, bytearray)) or len(e2ee_key) != 32:
+        raise FileTransferPolicyError(ERR_E2EE_REQUIRED, "32-byte E2EE key required for request MAC")
+    mac_key = hmac.new(bytes(e2ee_key), b"chaos-file-req-mac/v1", hashlib.sha256).digest()
+    canonical = "|".join(
+        (
+            "file.req",
+            str(verb or "").strip().lower(),
+            str(target_host or "").strip(),
+            str(viewer_spki_sha256 or "").strip().lower(),
+            str(request_id or "").strip(),
+            str(transfer_id or "").strip(),
+            "" if seq is None else str(seq),
+            str(path or "").strip(),
+            str(filename or "").strip(),
+            "" if size is None else str(size),
+            str(sha256 or "").strip().lower(),
+            str(chunk_sha256 or "").strip().lower(),
+        )
+    )
+    return hmac.new(mac_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def verify_file_request_mac(
+    e2ee_key: bytes,
+    provided_mac: Any,
+    **kwargs: Any,
+) -> bool:
+    if not isinstance(provided_mac, str) or len(provided_mac.strip()) != 64:
+        return False
+    expected = compute_file_request_mac(e2ee_key, **kwargs)
+    return hmac.compare_digest(expected, provided_mac.strip().lower())
 
 
 def build_chunk_aad(transfer_id: str, seq: int) -> bytes:
@@ -399,7 +484,7 @@ def decrypt_file_chunk(
     if expected_chunk_sha256:
         expected_clean = validate_sha256_hex(expected_chunk_sha256)
         actual = hashlib.sha256(raw).hexdigest()
-        if actual != expected_clean:
+        if not hmac.compare_digest(actual, expected_clean):
             raise FileTransferPolicyError(ERR_HASH_MISMATCH, "Chunk SHA-256 mismatch")
     return raw
 

@@ -514,10 +514,33 @@ public final class ChaosRelayService extends Service {
             String requestId,
             JSONObject body
     ) throws Exception {
-        JSONObject msg = buildAuthenticatedStreamPayload(ctx, "stream.input", targetHost, generationEpoch, body);
+        String canonicalHost = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(targetHost, "");
+        KeyPair kp = getOrCreateDeviceStreamKeyPair();
+        String viewerSpkiSha = ChaosEnvelopeVerifier.sha256Hex(kp.getPublic().getEncoded());
+        byte[] e2eeKey = ChaosConfigStore.get(ctx).e2eeKeyBytesOrNull();
+        JSONObject msg = buildAuthenticatedStreamPayload(ctx, "stream.input", canonicalHost, generationEpoch, body);
+        String cleanReqId = requestId == null ? "" : requestId.trim();
         msg.put("type", fileVerb);
         msg.put("cmd", fileVerb);
-        msg.put("request_id", requestId == null ? "" : requestId);
+        msg.put("request_id", cleanReqId);
+        if (e2eeKey != null && e2eeKey.length == 32) {
+            String seqStr = (body != null && body.has("seq") && !body.isNull("seq")) ? String.valueOf(body.opt("seq")) : "";
+            String sizeStr = (body != null && body.has("size") && !body.isNull("size")) ? String.valueOf(body.opt("size")) : "";
+            String mac = FileTransferClient.computeFileRequestMac(
+                    e2eeKey,
+                    fileVerb,
+                    canonicalHost,
+                    viewerSpkiSha,
+                    cleanReqId,
+                    body == null ? "" : body.optString("transfer_id", ""),
+                    seqStr,
+                    body == null ? "" : body.optString("path", ""),
+                    body == null ? "" : body.optString("filename", ""),
+                    sizeStr,
+                    body == null ? "" : body.optString("sha256", ""),
+                    body == null ? "" : body.optString("chunk_sha256", ""));
+            msg.put("file_req_mac", mac);
+        }
         return msg;
     }
 

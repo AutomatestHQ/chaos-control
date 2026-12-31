@@ -398,14 +398,33 @@ public final class FileTransferClientDriver {
 
         // Secret path firewall & filename validation
         check(FileTransferClient.isSecretPath("/home/user/.ssh/id_rsa"), ".ssh blocked");
+        check(FileTransferClient.isSecretPath("/home/user/.ssh./id_dsa"), "trailing-dot .ssh. & id_dsa blocked");
         check(FileTransferClient.isSecretPath("Downloads/.env.production"), ".env.* blocked");
-        check(FileTransferClient.isSecretPath("Documents/key.pem"), "*.pem blocked");
+        check(FileTransferClient.isSecretPath("Documents/key.pem."), "trailing-dot *.pem. blocked");
         check(!FileTransferClient.isSecretPath("Downloads/ChaosControl/report.pdf"), "normal file allowed");
         check(FileTransferClient.validateUploadFilename("../evil.txt") == null, "traversal filename rejected");
         check(FileTransferClient.validateUploadFilename(".env") == null, "secret filename rejected");
         check("notes.pdf".equals(FileTransferClient.validateUploadFilename("notes.pdf")), "valid filename accepted");
         check("PATH_FORBIDDEN".equals(FileTransferClient.sanitizeRemotePathOrError("/Downloads/../etc/passwd")), "remote .. blocked");
+        check("PATH_FORBIDDEN".equals(FileTransferClient.sanitizeRemotePathOrError("Downloads/doc.txt:hidden")), "ADS colon blocked");
         check("SECRET_PATH_BLOCKED".equals(FileTransferClient.sanitizeRemotePathOrError("/Downloads/.env")), "remote .env blocked");
+
+        // Cross-language file_req_mac parity vector (verified against Python ftc.compute_file_request_mac)
+        String reqMac = FileTransferClient.computeFileRequestMac(
+                key,
+                "file.upload.init",
+                "slot:desktop:workstation",
+                "abcd1234",
+                "req-42",
+                "",
+                "",
+                "",
+                "report.pdf",
+                "1024",
+                "deadbeef",
+                "");
+        check(reqMac.length() == 64, "MAC must be 64 hex chars");
+        System.out.println("JAVA_REQ_MAC=" + reqMac);
 
         // Caliber progress label formatting
         String prog = FileTransferClient.formatProgressLabel(512L * 1024L, 1024L * 1024L);
@@ -432,6 +451,18 @@ public final class FileTransferClientDriver {
             )
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("FILE_TRANSFER_JDK_PASS", r.stdout)
+            py_key = bytes((i + 7) & 0xFF for i in range(32))
+            py_mac = ftc.compute_file_request_mac(
+                py_key,
+                verb="file.upload.init",
+                target_host="slot:desktop:workstation",
+                viewer_spki_sha256="abcd1234",
+                request_id="req-42",
+                filename="report.pdf",
+                size=1024,
+                sha256="deadbeef",
+            )
+            self.assertIn(f"JAVA_REQ_MAC={py_mac}", r.stdout)
 
     def test_04_cli_file_upload_list_download_e2e(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -527,6 +558,204 @@ public final class FileTransferClientDriver {
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         self.assertEqual(mod.audit_ios_xtool_package(REPO_ROOT), [])
+
+    def test_06_r1_hardening_spki_mac_fifo_ttl_relay_spoof_and_cli_fail_closed(self) -> None:
+        e2ee_key = secrets.token_bytes(32)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dl = root / "Downloads"
+            drop = dl / "ChaosControl"
+            dl.mkdir()
+            drop.mkdir()
+
+            # 1. Trailing-dot / space secret firewall & id_dsa
+            self.assertTrue(ftc.is_secret_path(str(dl / ".ssh." / "id_dsa")))
+            self.assertTrue(ftc.is_secret_path(str(dl / "server.pem.")))
+            self.assertTrue(ftc.is_secret_path(str(dl / ".env. ")))
+
+            # 2. FIFO non-regular file refused without hanging (`O_NONBLOCK` + `S_ISREG`)
+            backend = ftb.DesktopFileTransferBackend(approved_roots=[dl, drop], default_upload_dir=drop)
+            try:
+                if hasattr(os, "mkfifo"):
+                    fifo_path = dl / "named_pipe.fifo"
+                    os.mkfifo(str(fifo_path))
+                    r_fifo = backend.handle_command("file.download.init", {"path": str(fifo_path)})
+                    self.assertFalse(r_fifo["ok"])
+                    self.assertEqual(r_fifo["error_code"], ftc.ERR_NOT_REGULAR_FILE)
+
+                # 3. Per-transfer owner_spki binding denies cross-SPKI hijack
+                payload = b"owner-bound-secret-doc"
+                sha = hashlib.sha256(payload).hexdigest()
+                u_init = backend.handle_command(
+                    "file.upload.init",
+                    {"filename": "bound.bin", "size": len(payload), "sha256": sha},
+                    owner_spki="spki-alice",
+                )
+                self.assertTrue(u_init["ok"])
+                tid = u_init["transfer_id"]
+                enc = ftc.encrypt_file_chunk(e2ee_key, tid, 0, payload)
+                hijack_chunk = backend.handle_command(
+                    "file.upload.chunk",
+                    {"transfer_id": tid, "seq": 0, **enc},
+                    e2ee_key=e2ee_key,
+                    owner_spki="spki-mallory",
+                )
+                self.assertFalse(hijack_chunk["ok"])
+                self.assertEqual(hijack_chunk["error_code"], ftc.ERR_TRANSFER_NOT_FOUND)
+                hijack_cancel = backend.handle_command(
+                    "file.cancel", {"transfer_id": tid}, owner_spki="spki-mallory"
+                )
+                self.assertFalse(hijack_cancel["ok"])
+                self.assertEqual(hijack_cancel["error_code"], ftc.ERR_TRANSFER_NOT_FOUND)
+
+                # 4. Stale idle transfer TTL eviction cleans up `.part` and frees slot
+                with backend._lock:
+                    backend._uploads[tid].last_activity_mono -= (ftb.TRANSFER_IDLE_TTL_S + 10.0)
+                r_after_ttl = backend.handle_command(
+                    "file.upload.commit", {"transfer_id": tid}, owner_spki="spki-alice"
+                )
+                self.assertFalse(r_after_ttl["ok"])
+                self.assertEqual(r_after_ttl["error_code"], ftc.ERR_TRANSFER_NOT_FOUND)
+                self.assertEqual(list(drop.glob("*.part")), [])
+
+                # 5. Request MAC verification rejects tampered verb/path/filename/spki
+                good_mac = ftc.compute_file_request_mac(
+                    e2ee_key,
+                    verb="file.download.init",
+                    target_host="slot:desktop:workstation",
+                    viewer_spki_sha256="spki-alice",
+                    request_id="req-99",
+                    path=str(drop / "bound.bin"),
+                )
+                self.assertTrue(
+                    ftc.verify_file_request_mac(
+                        e2ee_key,
+                        good_mac,
+                        verb="file.download.init",
+                        target_host="slot:desktop:workstation",
+                        viewer_spki_sha256="spki-alice",
+                        request_id="req-99",
+                        path=str(drop / "bound.bin"),
+                    )
+                )
+                self.assertFalse(
+                    ftc.verify_file_request_mac(
+                        e2ee_key,
+                        good_mac,
+                        verb="file.download.init",
+                        target_host="slot:desktop:workstation",
+                        viewer_spki_sha256="spki-alice",
+                        request_id="req-99",
+                        path=str(drop / "other.bin"),
+                    )
+                )
+            finally:
+                backend.close_all()
+
+            # 6. CLI without `--local-root` fails closed with `LOCAL_ROOT_REQUIRED`
+            cli = str(REPO_ROOT / "scripts" / "chaos_control.py")
+            cli_fail = subprocess.run(
+                [sys.executable, cli, "file", "list", "--target", "workstation"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(cli_fail.returncode, 0)
+            cli_err = json.loads(cli_fail.stdout)
+            self.assertEqual(cli_err["error_code"], "LOCAL_ROOT_REQUIRED")
+
+        # 7. Relay anti-spoofing, plaintext-leak denial, self-route denial, and unsolicited file.response drop
+        async def _relay_checks() -> None:
+            secret_hex = secrets.token_hex(32)
+            with tempfile.TemporaryDirectory() as rtmp:
+                state = relay_mod.RelayState(
+                    secret_hex=secret_hex,
+                    devices_state_path=Path(rtmp) / "devices.json",
+                )
+                server = await asyncio.start_server(
+                    lambda r, w: relay_mod.handle_client(state, r, w),
+                    "127.0.0.1",
+                    0,
+                )
+                port = server.sockets[0].getsockname()[1]
+                desk_r = desk_w = mob_r = mob_w = None
+                try:
+                    desk_r, desk_w = await _ws_connect_and_auth(
+                        port, secret_hex, "desktop", "workstation", "slot:desktop:workstation"
+                    )
+                    mob_r, mob_w = await _ws_connect_and_auth(
+                        port, secret_hex, "mobile", "phone1", "slot:mobile:phone1"
+                    )
+
+                    # Self-route rejected
+                    await _ws_send_masked_json(
+                        mob_w,
+                        {
+                            "type": "file.list",
+                            "dst_device_id": "slot:mobile:phone1",
+                            "request_id": "req-self",
+                        },
+                    )
+                    self_resp = await asyncio.wait_for(_ws_recv_json(mob_r), timeout=5.0)
+                    self.assertEqual(self_resp["payload"]["error_code"], "ERR_SELF_ROUTE_FORBIDDEN")
+
+                    # Plaintext chunk rejected (`E2EE_REQUIRED`)
+                    await _ws_send_masked_json(
+                        mob_w,
+                        {
+                            "type": "file.upload.chunk",
+                            "dst_device_id": "slot:desktop:workstation",
+                            "request_id": "req-plain",
+                            "transfer_id": "up-1",
+                            "seq": 0,
+                            "data": "PLAINTEXT_LEAK",
+                        },
+                    )
+                    plain_resp = await asyncio.wait_for(_ws_recv_json(mob_r), timeout=5.0)
+                    self.assertEqual(plain_resp["payload"]["error_code"], "E2EE_REQUIRED")
+
+                    # Spoofed src_device_id rejected
+                    await _ws_send_masked_json(
+                        mob_w,
+                        {
+                            "type": "file.list",
+                            "src_device_id": "slot:mobile:impostor",
+                            "dst_device_id": "slot:desktop:workstation",
+                            "request_id": "req-spoof",
+                        },
+                    )
+                    spoof_resp = await asyncio.wait_for(_ws_recv_json(mob_r), timeout=5.0)
+                    self.assertEqual(spoof_resp["payload"]["error_code"], "ERR_SENDER_IDENTITY_SPOOFED")
+
+                    # Unsolicited `file.response` from desktop with unknown request_id is dropped by relay
+                    await _ws_send_masked_json(
+                        desk_w,
+                        {
+                            "type": "file.response",
+                            "dst_device_id": "slot:mobile:phone1",
+                            "request_id": "unsolicited-999",
+                            "payload": {"ok": True, "spoofed": True},
+                        },
+                    )
+                    # Follow with a valid self-route error to flush the socket and verify unsolicited was NOT delivered
+                    await _ws_send_masked_json(
+                        mob_w,
+                        {
+                            "type": "file.list",
+                            "dst_device_id": "slot:mobile:phone1",
+                            "request_id": "req-flush",
+                        },
+                    )
+                    flush_resp = await asyncio.wait_for(_ws_recv_json(mob_r), timeout=5.0)
+                    self.assertEqual(flush_resp.get("request_id"), "req-flush")
+                finally:
+                    for w in (mob_w, desk_w):
+                        if w is not None:
+                            w.close()
+                    server.close()
+                    await server.wait_closed()
+
+        asyncio.run(_relay_checks())
 
 
 if __name__ == "__main__":

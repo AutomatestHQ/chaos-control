@@ -144,6 +144,60 @@ final class FileTransferClient {
         return raw;
     }
 
+    static String computeFileRequestMac(
+            byte[] e2eeKey,
+            String verb,
+            String targetHost,
+            String viewerSpkiSha256,
+            String requestId,
+            String transferId,
+            String seq,
+            String path,
+            String filename,
+            String size,
+            String sha256,
+            String chunkSha256
+    ) throws Exception {
+        if (e2eeKey == null || e2eeKey.length != 32) {
+            throw new SecurityException("E2EE_REQUIRED: 32-byte key required for file request MAC");
+        }
+        javax.crypto.Mac kdf = javax.crypto.Mac.getInstance("HmacSHA256");
+        kdf.init(new SecretKeySpec(e2eeKey, "HmacSHA256"));
+        byte[] macKey = kdf.doFinal("chaos-file-req-mac/v1".getBytes(StandardCharsets.UTF_8));
+        String canonical = "file.req"
+                + "|" + safeTrim(verb).toLowerCase(Locale.ROOT)
+                + "|" + safeTrim(targetHost)
+                + "|" + safeTrim(viewerSpkiSha256).toLowerCase(Locale.ROOT)
+                + "|" + safeTrim(requestId)
+                + "|" + safeTrim(transferId)
+                + "|" + safeTrim(seq)
+                + "|" + safeTrim(path)
+                + "|" + safeTrim(filename)
+                + "|" + safeTrim(size)
+                + "|" + safeTrim(sha256).toLowerCase(Locale.ROOT)
+                + "|" + safeTrim(chunkSha256).toLowerCase(Locale.ROOT);
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(macKey, "HmacSHA256"));
+        byte[] dig = mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(64);
+        for (byte b : dig) {
+            sb.append(String.format(Locale.US, "%02x", b & 0xFF));
+        }
+        return sb.toString();
+    }
+
+    private static String safeTrim(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    private static String stripTrailingDotsAndSpaces(String seg) {
+        int end = seg.length();
+        while (end > 0 && (seg.charAt(end - 1) == '.' || seg.charAt(end - 1) == ' ')) {
+            end--;
+        }
+        return seg.substring(0, end);
+    }
+
     static boolean isSecretPath(String rawPath) {
         if (rawPath == null || rawPath.trim().isEmpty()) {
             return false;
@@ -158,7 +212,7 @@ final class FileTransferClient {
             }
         }
         for (int i = 0; i < parts.length; i++) {
-            String seg = parts[i].trim().toLowerCase(Locale.ROOT);
+            String seg = stripTrailingDotsAndSpaces(parts[i].trim()).toLowerCase(Locale.ROOT);
             if (seg.isEmpty()) {
                 continue;
             }
@@ -172,6 +226,7 @@ final class FileTransferClient {
                 if (SECRET_FILE_NAMES.contains(seg)
                         || seg.startsWith(".env.")
                         || seg.startsWith("id_rsa")
+                        || seg.startsWith("id_dsa")
                         || seg.startsWith("id_ed25519")
                         || seg.startsWith("id_ecdsa")) {
                     return true;
@@ -220,6 +275,12 @@ final class FileTransferClient {
             if (c < 32 || c == 127) {
                 return ERR_PATH_FORBIDDEN;
             }
+        }
+        String colonCheck = (s.length() >= 2 && Character.isLetter(s.charAt(0)) && s.charAt(1) == ':')
+                ? s.substring(2)
+                : s;
+        if (colonCheck.indexOf(':') >= 0) {
+            return ERR_PATH_FORBIDDEN;
         }
         String norm = s.replace('\\', '/');
         for (String seg : norm.split("/")) {

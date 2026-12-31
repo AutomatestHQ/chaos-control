@@ -3,15 +3,17 @@
 
 Implements `file.list`, `file.upload.init`, `file.upload.chunk`, `file.upload.commit`,
 `file.download.init`, `file.download.chunk`, `file.download.verify`, and `file.cancel`
-with canonical path confinement, `O_NOFOLLOW` + `S_ISREG` checks, secret-path firewall,
-bounded E2EE chunks (`<= 256 KiB`), atomic SHA-256 commit (`os.replace`), and clean
-cancellation leaving zero corrupt target files.
+with canonical path confinement, `O_NOFOLLOW` + `O_NONBLOCK` + `S_ISREG` checks,
+secret-path firewall, per-peer SPKI ownership binding, stale transfer TTL eviction,
+bounded E2EE chunks (`<= 256 KiB`), atomic SHA-256 commit (`os.replace` + dir fsync),
+and clean cancellation leaving zero corrupt target files.
 """
 
 from __future__ import annotations
 
 import collections
 import hashlib
+import hmac
 import os
 import secrets
 import stat
@@ -29,10 +31,13 @@ if str(_REPO_ROOT) not in sys.path:
 
 from core import file_transfer_contract as ftc  # noqa: E402
 
+TRANSFER_IDLE_TTL_S: float = 300.0
+
 
 @dataclass
 class _UploadSession:
     transfer_id: str
+    owner_spki: str
     target_path: Path
     tmp_path: Path
     fd: int
@@ -41,20 +46,21 @@ class _UploadSession:
     hasher: Any = field(default_factory=hashlib.sha256)
     received_bytes: int = 0
     next_seq: int = 0
-    created_mono: float = field(default_factory=time.monotonic)
+    last_activity_mono: float = field(default_factory=time.monotonic)
     cancelled: bool = False
 
 
 @dataclass
 class _DownloadSession:
     transfer_id: str
+    owner_spki: str
     source_path: Path
     fd: int
     total_size: int
     file_sha256: str
     chunk_size: int
     total_chunks: int
-    created_mono: float = field(default_factory=time.monotonic)
+    last_activity_mono: float = field(default_factory=time.monotonic)
     cancelled: bool = False
 
 
@@ -68,7 +74,7 @@ class DesktopFileTransferBackend:
         default_upload_dir: Path | str | None = None,
         max_file_size: int = ftc.DEFAULT_MAX_FILE_SIZE_BYTES,
         max_active_transfers: int = 16,
-        require_e2ee: bool = True,
+        idle_ttl_s: float = TRANSFER_IDLE_TTL_S,
     ) -> None:
         self._roots: tuple[Path, ...] = (
             tuple(Path(os.path.realpath(str(r))) for r in approved_roots)
@@ -81,7 +87,7 @@ class DesktopFileTransferBackend:
             self._default_upload_dir = ftc.default_upload_drop_dir()
         self._max_file_size = max(1, int(max_file_size))
         self._max_active_transfers = max(1, int(max_active_transfers))
-        self._require_e2ee = bool(require_e2ee)
+        self._idle_ttl_s = max(1.0, float(idle_ttl_s))
         self._lock = threading.Lock()
         self._uploads: dict[str, _UploadSession] = {}
         self._downloads: dict[str, _DownloadSession] = {}
@@ -117,6 +123,23 @@ class DesktopFileTransferBackend:
                 error_code=error_code,
             )
         )
+
+    def _evict_expired_locked(self, now_mono: float | None = None) -> None:
+        now = time.monotonic() if now_mono is None else now_mono
+        for tid, sess in list(self._uploads.items()):
+            if (now - sess.last_activity_mono) >= self._idle_ttl_s:
+                self._cleanup_upload_locked(tid)
+                self._record_audit("file.evict", tid, status="expired", error_code=ftc.ERR_CANCELLED)
+        for tid, sess in list(self._downloads.items()):
+            if (now - sess.last_activity_mono) >= self._idle_ttl_s:
+                self._cleanup_download_locked(tid)
+                self._record_audit("file.evict", tid, status="expired", error_code=ftc.ERR_CANCELLED)
+
+    @staticmethod
+    def _owner_matches(session_owner: str, caller_owner: str) -> bool:
+        if not session_owner:
+            return True
+        return bool(caller_owner) and hmac.compare_digest(session_owner, caller_owner)
 
     def close_all(self) -> None:
         with self._lock:
@@ -157,26 +180,28 @@ class DesktopFileTransferBackend:
         params: dict[str, Any] | None = None,
         *,
         e2ee_key: bytes | None = None,
+        owner_spki: str = "",
     ) -> dict[str, Any]:
         verb = str(cmd or "").strip().lower()
         step = dict(params or {})
+        clean_owner = str(owner_spki or "").strip().lower()
         try:
             if verb == "file.list":
                 return self._handle_list(step)
             if verb == "file.upload.init":
-                return self._handle_upload_init(step)
+                return self._handle_upload_init(step, owner_spki=clean_owner)
             if verb == "file.upload.chunk":
-                return self._handle_upload_chunk(step, e2ee_key=e2ee_key)
+                return self._handle_upload_chunk(step, e2ee_key=e2ee_key, owner_spki=clean_owner)
             if verb == "file.upload.commit":
-                return self._handle_upload_commit(step)
+                return self._handle_upload_commit(step, owner_spki=clean_owner)
             if verb == "file.download.init":
-                return self._handle_download_init(step)
+                return self._handle_download_init(step, owner_spki=clean_owner)
             if verb == "file.download.chunk":
-                return self._handle_download_chunk(step, e2ee_key=e2ee_key)
+                return self._handle_download_chunk(step, e2ee_key=e2ee_key, owner_spki=clean_owner)
             if verb == "file.download.verify":
-                return self._handle_download_verify(step)
+                return self._handle_download_verify(step, owner_spki=clean_owner)
             if verb == "file.cancel":
-                return self._handle_cancel(step)
+                return self._handle_cancel(step, owner_spki=clean_owner)
             return {
                 "ok": False,
                 "cmd": verb,
@@ -194,7 +219,7 @@ class DesktopFileTransferBackend:
                 "error_code": exc.error_code,
                 "error": exc.message,
             }
-        except Exception as exc:
+        except Exception:
             tid = str(step.get("transfer_id") or "")
             with self._lock:
                 self._record_audit(verb, tid, status="error", error_code="FILE_TRANSFER_ERROR")
@@ -203,7 +228,7 @@ class DesktopFileTransferBackend:
                 "cmd": verb,
                 "transfer_id": tid,
                 "error_code": "FILE_TRANSFER_ERROR",
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": "Internal file transfer error",
             }
 
     def _handle_list(self, step: dict[str, Any]) -> dict[str, Any]:
@@ -249,6 +274,7 @@ class DesktopFileTransferBackend:
                     continue
         entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
         with self._lock:
+            self._evict_expired_locked()
             self._record_audit("file.list", "", status="ok", size_bytes=len(entries))
         return {
             "ok": True,
@@ -258,7 +284,7 @@ class DesktopFileTransferBackend:
             "entries": entries,
         }
 
-    def _handle_upload_init(self, step: dict[str, Any]) -> dict[str, Any]:
+    def _handle_upload_init(self, step: dict[str, Any], *, owner_spki: str) -> dict[str, Any]:
         raw_dest = str(step.get("path") or "").strip()
         raw_name = str(step.get("filename") or "").strip()
         if not raw_dest:
@@ -295,6 +321,7 @@ class DesktopFileTransferBackend:
             pass
 
         with self._lock:
+            self._evict_expired_locked()
             if len(self._uploads) + len(self._downloads) >= self._max_active_transfers:
                 raise ftc.FileTransferPolicyError(ftc.ERR_RATE_LIMITED, "Too many concurrent file transfers")
             tid = str(step.get("transfer_id") or "").strip() or f"up-{secrets.token_hex(12)}"
@@ -309,6 +336,7 @@ class DesktopFileTransferBackend:
                 pass
             self._uploads[tid] = _UploadSession(
                 transfer_id=tid,
+                owner_spki=owner_spki,
                 target_path=target,
                 tmp_path=Path(tmp_name),
                 fd=fd,
@@ -325,7 +353,9 @@ class DesktopFileTransferBackend:
             "max_file_size": self._max_file_size,
         }
 
-    def _handle_upload_chunk(self, step: dict[str, Any], *, e2ee_key: bytes | None) -> dict[str, Any]:
+    def _handle_upload_chunk(
+        self, step: dict[str, Any], *, e2ee_key: bytes | None, owner_spki: str
+    ) -> dict[str, Any]:
         tid = ftc.validate_transfer_id(step.get("transfer_id"))
         seq = step.get("seq")
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
@@ -345,8 +375,9 @@ class DesktopFileTransferBackend:
         )
 
         with self._lock:
+            self._evict_expired_locked()
             sess = self._uploads.get(tid)
-            if sess is None or sess.cancelled:
+            if sess is None or sess.cancelled or not self._owner_matches(sess.owner_spki, owner_spki):
                 raise ftc.FileTransferPolicyError(ftc.ERR_TRANSFER_NOT_FOUND, "Unknown or cancelled upload transfer")
             if seq != sess.next_seq:
                 raise ftc.FileTransferPolicyError(
@@ -357,10 +388,11 @@ class DesktopFileTransferBackend:
                 self._cleanup_upload_locked(tid)
                 raise ftc.FileTransferPolicyError(ftc.ERR_SIZE_LIMIT_EXCEEDED, "Uploaded bytes exceed declared size")
             if raw:
-                os.write(sess.fd, raw)
+                ftc.write_all(sess.fd, raw)
                 sess.hasher.update(raw)
                 sess.received_bytes += len(raw)
             sess.next_seq += 1
+            sess.last_activity_mono = time.monotonic()
             received = sess.received_bytes
             expected = sess.expected_size
         return {
@@ -372,47 +404,61 @@ class DesktopFileTransferBackend:
             "expected_size": expected,
         }
 
-    def _handle_upload_commit(self, step: dict[str, Any]) -> dict[str, Any]:
+    def _handle_upload_commit(self, step: dict[str, Any], *, owner_spki: str) -> dict[str, Any]:
         tid = ftc.validate_transfer_id(step.get("transfer_id"))
         client_sha = step.get("sha256")
         if client_sha is not None:
             client_sha = ftc.validate_sha256_hex(client_sha)
         with self._lock:
+            self._evict_expired_locked()
             sess = self._uploads.get(tid)
-            if sess is None or sess.cancelled:
+            if sess is None or sess.cancelled or not self._owner_matches(sess.owner_spki, owner_spki):
                 raise ftc.FileTransferPolicyError(ftc.ERR_TRANSFER_NOT_FOUND, "Unknown or cancelled upload transfer")
-            actual_sha = sess.hasher.hexdigest()
-            if sess.received_bytes != sess.expected_size:
-                self._cleanup_upload_locked(tid)
-                self._record_audit("file.upload.commit", tid, status="failed", error_code=ftc.ERR_HASH_MISMATCH)
-                raise ftc.FileTransferPolicyError(
-                    ftc.ERR_HASH_MISMATCH,
-                    f"Size mismatch on commit: got {sess.received_bytes}, expected {sess.expected_size}",
-                )
-            if actual_sha != sess.expected_sha256 or (client_sha is not None and actual_sha != client_sha):
-                self._cleanup_upload_locked(tid)
-                self._record_audit("file.upload.commit", tid, status="failed", error_code=ftc.ERR_HASH_MISMATCH)
-                raise ftc.FileTransferPolicyError(ftc.ERR_HASH_MISMATCH, "SHA-256 mismatch on upload commit")
-            ftc.resolve_confined_path(str(sess.target_path), self._roots, allow_create=True)
             try:
-                os.fsync(sess.fd)
-            except OSError:
-                pass
-            os.close(sess.fd)
-            sess.fd = -1
-            os.replace(str(sess.tmp_path), str(sess.target_path))
-            self._uploads.pop(tid, None)
-            self._record_audit("file.upload.commit", tid, status="committed", size_bytes=sess.received_bytes)
-            return {
-                "ok": True,
-                "cmd": "file.upload.commit",
-                "transfer_id": tid,
-                "path": str(sess.target_path),
-                "size": sess.received_bytes,
-                "sha256": actual_sha,
-            }
+                actual_sha = sess.hasher.hexdigest()
+                if sess.received_bytes != sess.expected_size:
+                    self._record_audit("file.upload.commit", tid, status="failed", error_code=ftc.ERR_HASH_MISMATCH)
+                    raise ftc.FileTransferPolicyError(
+                        ftc.ERR_HASH_MISMATCH,
+                        f"Size mismatch on commit: got {sess.received_bytes}, expected {sess.expected_size}",
+                    )
+                if not hmac.compare_digest(actual_sha, sess.expected_sha256) or (
+                    client_sha is not None and not hmac.compare_digest(actual_sha, client_sha)
+                ):
+                    self._record_audit("file.upload.commit", tid, status="failed", error_code=ftc.ERR_HASH_MISMATCH)
+                    raise ftc.FileTransferPolicyError(ftc.ERR_HASH_MISMATCH, "SHA-256 mismatch on upload commit")
+                ftc.resolve_confined_path(str(sess.target_path), self._roots, allow_create=True)
+                try:
+                    st_dst = os.lstat(str(sess.target_path))
+                    if stat.S_ISLNK(st_dst.st_mode):
+                        raise ftc.FileTransferPolicyError(ftc.ERR_SYMLINK_REFUSED, "Refusing commit over symlink")
+                    if stat.S_ISDIR(st_dst.st_mode):
+                        raise ftc.FileTransferPolicyError(ftc.ERR_NOT_REGULAR_FILE, "Refusing commit over directory")
+                except FileNotFoundError:
+                    pass
+                try:
+                    os.fsync(sess.fd)
+                except OSError:
+                    pass
+                os.close(sess.fd)
+                sess.fd = -1
+                os.replace(str(sess.tmp_path), str(sess.target_path))
+                ftc.fsync_dir(sess.target_path.parent)
+                self._uploads.pop(tid, None)
+                self._record_audit("file.upload.commit", tid, status="committed", size_bytes=sess.received_bytes)
+                return {
+                    "ok": True,
+                    "cmd": "file.upload.commit",
+                    "transfer_id": tid,
+                    "path": str(sess.target_path),
+                    "size": sess.received_bytes,
+                    "sha256": actual_sha,
+                }
+            except Exception:
+                self._cleanup_upload_locked(tid)
+                raise
 
-    def _handle_download_init(self, step: dict[str, Any]) -> dict[str, Any]:
+    def _handle_download_init(self, step: dict[str, Any], *, owner_spki: str) -> dict[str, Any]:
         raw_path = str(step.get("path") or "").strip()
         resolved = ftc.resolve_confined_path(
             raw_path,
@@ -420,6 +466,16 @@ class DesktopFileTransferBackend:
             default_root=self._roots[0],
             allow_create=False,
         )
+        # Check capacity and transfer_id uniqueness BEFORE opening or hashing up to 256 MiB.
+        with self._lock:
+            self._evict_expired_locked()
+            if len(self._uploads) + len(self._downloads) >= self._max_active_transfers:
+                raise ftc.FileTransferPolicyError(ftc.ERR_RATE_LIMITED, "Too many concurrent file transfers")
+            tid = str(step.get("transfer_id") or "").strip() or f"dn-{secrets.token_hex(12)}"
+            tid = ftc.validate_transfer_id(tid)
+            if tid in self._uploads or tid in self._downloads:
+                raise ftc.FileTransferPolicyError(ftc.ERR_INVALID_CHUNK, "Duplicate transfer_id")
+
         fd, st = ftc.open_regular_nofollow_read(resolved, self._roots)
         try:
             total_size = int(st.st_size)
@@ -441,12 +497,14 @@ class DesktopFileTransferBackend:
             total_chunks = 0 if total_size == 0 else (total_size + chunk_size - 1) // chunk_size
 
             with self._lock:
+                self._evict_expired_locked()
                 if len(self._uploads) + len(self._downloads) >= self._max_active_transfers:
                     raise ftc.FileTransferPolicyError(ftc.ERR_RATE_LIMITED, "Too many concurrent file transfers")
-                tid = str(step.get("transfer_id") or "").strip() or f"dn-{secrets.token_hex(12)}"
-                tid = ftc.validate_transfer_id(tid)
+                if tid in self._uploads or tid in self._downloads:
+                    raise ftc.FileTransferPolicyError(ftc.ERR_INVALID_CHUNK, "Duplicate transfer_id")
                 self._downloads[tid] = _DownloadSession(
                     transfer_id=tid,
+                    owner_spki=owner_spki,
                     source_path=resolved,
                     fd=fd,
                     total_size=total_size,
@@ -473,7 +531,9 @@ class DesktopFileTransferBackend:
                 pass
             raise
 
-    def _handle_download_chunk(self, step: dict[str, Any], *, e2ee_key: bytes | None) -> dict[str, Any]:
+    def _handle_download_chunk(
+        self, step: dict[str, Any], *, e2ee_key: bytes | None, owner_spki: str
+    ) -> dict[str, Any]:
         tid = ftc.validate_transfer_id(step.get("transfer_id"))
         seq = step.get("seq")
         if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
@@ -481,8 +541,9 @@ class DesktopFileTransferBackend:
         if e2ee_key is None:
             raise ftc.FileTransferPolicyError(ftc.ERR_E2EE_REQUIRED, "E2EE master key required for download chunk")
         with self._lock:
+            self._evict_expired_locked()
             sess = self._downloads.get(tid)
-            if sess is None or sess.cancelled:
+            if sess is None or sess.cancelled or not self._owner_matches(sess.owner_spki, owner_spki):
                 raise ftc.FileTransferPolicyError(ftc.ERR_TRANSFER_NOT_FOUND, "Unknown or cancelled download transfer")
             if sess.total_chunks == 0:
                 if seq != 0:
@@ -497,6 +558,7 @@ class DesktopFileTransferBackend:
                 offset = seq * sess.chunk_size
                 os.lseek(sess.fd, offset, os.SEEK_SET)
                 raw = os.read(sess.fd, sess.chunk_size)
+            sess.last_activity_mono = time.monotonic()
             total_chunks = sess.total_chunks
         enc = ftc.encrypt_file_chunk(e2ee_key, tid, seq, raw)
         return {
@@ -509,17 +571,18 @@ class DesktopFileTransferBackend:
             **enc,
         }
 
-    def _handle_download_verify(self, step: dict[str, Any]) -> dict[str, Any]:
+    def _handle_download_verify(self, step: dict[str, Any], *, owner_spki: str) -> dict[str, Any]:
         tid = ftc.validate_transfer_id(step.get("transfer_id"))
         client_sha = ftc.validate_sha256_hex(step.get("sha256"))
         with self._lock:
+            self._evict_expired_locked()
             sess = self._downloads.get(tid)
-            if sess is None or sess.cancelled:
+            if sess is None or sess.cancelled or not self._owner_matches(sess.owner_spki, owner_spki):
                 raise ftc.FileTransferPolicyError(ftc.ERR_TRANSFER_NOT_FOUND, "Unknown or cancelled download transfer")
             expected = sess.file_sha256
             total_size = sess.total_size
             self._cleanup_download_locked(tid)
-            if client_sha != expected:
+            if not hmac.compare_digest(client_sha, expected):
                 self._record_audit("file.download.verify", tid, status="failed", error_code=ftc.ERR_HASH_MISMATCH)
                 raise ftc.FileTransferPolicyError(ftc.ERR_HASH_MISMATCH, "Downloaded file SHA-256 mismatch")
             self._record_audit("file.download.verify", tid, status="verified", size_bytes=total_size)
@@ -532,16 +595,19 @@ class DesktopFileTransferBackend:
                 "sha256": expected,
             }
 
-    def _handle_cancel(self, step: dict[str, Any]) -> dict[str, Any]:
+    def _handle_cancel(self, step: dict[str, Any], *, owner_spki: str) -> dict[str, Any]:
         tid = ftc.validate_transfer_id(step.get("transfer_id"))
         with self._lock:
+            self._evict_expired_locked()
             found = False
-            if tid in self._uploads:
-                self._uploads[tid].cancelled = True
+            up = self._uploads.get(tid)
+            if up is not None and self._owner_matches(up.owner_spki, owner_spki):
+                up.cancelled = True
                 self._cleanup_upload_locked(tid)
                 found = True
-            if tid in self._downloads:
-                self._downloads[tid].cancelled = True
+            dn = self._downloads.get(tid)
+            if dn is not None and self._owner_matches(dn.owner_spki, owner_spki):
+                dn.cancelled = True
                 self._cleanup_download_locked(tid)
                 found = True
             self._record_audit(
@@ -550,10 +616,18 @@ class DesktopFileTransferBackend:
                 status="cancelled" if found else "not_found",
                 error_code=ftc.ERR_CANCELLED if found else ftc.ERR_TRANSFER_NOT_FOUND,
             )
+            if not found:
+                return {
+                    "ok": False,
+                    "cmd": "file.cancel",
+                    "transfer_id": tid,
+                    "cancelled": False,
+                    "error_code": ftc.ERR_TRANSFER_NOT_FOUND,
+                }
             return {
                 "ok": True,
                 "cmd": "file.cancel",
                 "transfer_id": tid,
-                "cancelled": found,
+                "cancelled": True,
                 "error_code": ftc.ERR_CANCELLED,
             }

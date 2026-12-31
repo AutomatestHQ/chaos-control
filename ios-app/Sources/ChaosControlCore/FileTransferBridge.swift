@@ -28,6 +28,7 @@ public enum FileTransferErrorCode: String, CaseIterable, Codable, Error, Sendabl
     case transferNotFound = "TRANSFER_NOT_FOUND"
     case rateLimited = "RATE_LIMITED"
     case e2eeRequired = "E2EE_REQUIRED"
+    case notRegularFile = "NOT_REGULAR_FILE"
 }
 
 public struct FileTransferConstants: Sendable {
@@ -117,9 +118,19 @@ public enum FileTransferPolicy: Sendable {
         ".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ovpn", ".ppk"
     ]
 
+    private static func stripTrailingDotsAndSpaces(_ s: String) -> String {
+        var chars = Array(s)
+        while let last = chars.last, last == "." || last == " " {
+            chars.removeLast()
+        }
+        return String(chars)
+    }
+
     public static func isSecretPath(_ rawPath: String) -> Bool {
         let normalized = rawPath.replacingOccurrences(of: "\\", with: "/")
-        let segments = normalized.split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
+        let segments = normalized.split(separator: "/").map {
+            stripTrailingDotsAndSpaces($0.trimmingCharacters(in: .whitespaces)).lowercased()
+        }.filter { !$0.isEmpty }
         guard !segments.isEmpty else { return false }
         for (idx, seg) in segments.enumerated() {
             if secretDirNames.contains(seg) {
@@ -132,6 +143,7 @@ public enum FileTransferPolicy: Sendable {
                 if secretFileNames.contains(seg)
                     || seg.hasPrefix(".env.")
                     || seg.hasPrefix("id_rsa")
+                    || seg.hasPrefix("id_dsa")
                     || seg.hasPrefix("id_ed25519")
                     || seg.hasPrefix("id_ecdsa")
                 {
@@ -154,6 +166,20 @@ public enum FileTransferPolicy: Sendable {
             if scalar.value < 32 || scalar.value == 127 {
                 throw FileTransferErrorCode.pathForbidden
             }
+        }
+        let colonCheck: Substring
+        if trimmed.count >= 2 {
+            let idx1 = trimmed.index(after: trimmed.startIndex)
+            if trimmed[trimmed.startIndex].isLetter && trimmed[idx1] == ":" {
+                colonCheck = trimmed[trimmed.index(after: idx1)...]
+            } else {
+                colonCheck = trimmed[...]
+            }
+        } else {
+            colonCheck = trimmed[...]
+        }
+        if colonCheck.contains(":") {
+            throw FileTransferErrorCode.pathForbidden
         }
         let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
         if normalized.split(separator: "/").contains("..") {
@@ -179,9 +205,20 @@ public enum FileTransferPolicy: Sendable {
         #endif
     }
 
+    private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count {
+            diff |= a[i] ^ b[i]
+        }
+        return diff == 0
+    }
+
     public static func verifyDigest(_ data: Data, expectedSha256: String) throws {
         let clean = expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard clean.count == 64, sha256Hex(data) == clean else {
+        guard clean.count == 64, constantTimeEquals(sha256Hex(data), clean) else {
             throw FileTransferErrorCode.hashMismatch
         }
     }

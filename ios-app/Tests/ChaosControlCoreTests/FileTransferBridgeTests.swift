@@ -16,6 +16,7 @@ final class FileTransferBridgeTests: XCTestCase {
         XCTAssertEqual(FileTransferVerb.downloadChunk.rawValue, "file.download.chunk")
         XCTAssertEqual(FileTransferVerb.downloadVerify.rawValue, "file.download.verify")
         XCTAssertEqual(FileTransferVerb.cancel.rawValue, "file.cancel")
+        XCTAssertEqual(FileTransferErrorCode.notRegularFile.rawValue, "NOT_REGULAR_FILE")
         XCTAssertEqual(FileTransferConstants.maxChunkRawBytes, 256 * 1024)
     }
 
@@ -23,13 +24,19 @@ final class FileTransferBridgeTests: XCTestCase {
         XCTAssertThrowsError(try FileTransferPolicy.validatePath("../etc/passwd")) { err in
             XCTAssertEqual(err as? FileTransferErrorCode, .pathForbidden)
         }
+        XCTAssertThrowsError(try FileTransferPolicy.validatePath("Downloads/report.txt:hidden_ads")) { err in
+            XCTAssertEqual(err as? FileTransferErrorCode, .pathForbidden)
+        }
         XCTAssertThrowsError(try FileTransferPolicy.validatePath("/Users/alice/.ssh/id_rsa")) { err in
+            XCTAssertEqual(err as? FileTransferErrorCode, .secretPathBlocked)
+        }
+        XCTAssertThrowsError(try FileTransferPolicy.validatePath("/Users/alice/.ssh./id_dsa")) { err in
             XCTAssertEqual(err as? FileTransferErrorCode, .secretPathBlocked)
         }
         XCTAssertThrowsError(try FileTransferPolicy.validatePath("Downloads/.env.local")) { err in
             XCTAssertEqual(err as? FileTransferErrorCode, .secretPathBlocked)
         }
-        XCTAssertThrowsError(try FileTransferPolicy.validatePath("Documents/cert.pem")) { err in
+        XCTAssertThrowsError(try FileTransferPolicy.validatePath("Documents/cert.pem.")) { err in
             XCTAssertEqual(err as? FileTransferErrorCode, .secretPathBlocked)
         }
         XCTAssertNoThrow(try FileTransferPolicy.validatePath("Downloads/ChaosControl/report.pdf"))

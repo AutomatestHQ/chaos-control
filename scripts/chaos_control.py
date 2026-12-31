@@ -5770,8 +5770,24 @@ def cmd_file(args: argparse.Namespace) -> int:
     spec.loader.exec_module(backend_mod)
 
     local_root = str(getattr(args, "local_root", "") or "").strip()
-    approved_roots = [Path(local_root)] if local_root else None
-    drop_dir = (Path(local_root) / "ChaosControl") if local_root else None
+    if not local_root:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error_code": "LOCAL_ROOT_REQUIRED",
+                    "error": (
+                        "Provide --local-root <dir> for local loopback file transfer or run through "
+                        "an active Chaos Control desktop/mobile relay session."
+                    ),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 1
+    approved_roots = [Path(local_root)]
+    drop_dir = Path(local_root) / "ChaosControl"
     backend = backend_mod.DesktopFileTransferBackend(approved_roots=approved_roots, default_upload_dir=drop_dir)
     e2ee_key = secrets.token_bytes(32)
     try:
@@ -5783,8 +5799,13 @@ def cmd_file(args: argparse.Namespace) -> int:
 
         if action == "upload":
             src = Path(args.src)
-            if not src.is_file():
-                err = {"ok": False, "error_code": "PATH_FORBIDDEN", "error": f"Source file not found: {src}"}
+            if src.is_symlink() or not src.is_file():
+                err = {"ok": False, "error_code": "SYMLINK_REFUSED" if src.is_symlink() else "PATH_FORBIDDEN", "error": f"Regular source file required: {src}"}
+                print(json.dumps(err, indent=2, sort_keys=True))
+                return 1
+            src_st = src.stat()
+            if src_st.st_size > ftc.DEFAULT_MAX_FILE_SIZE_BYTES:
+                err = {"ok": False, "error_code": ftc.ERR_SIZE_LIMIT_EXCEEDED, "error": "Source file exceeds maximum transfer size"}
                 print(json.dumps(err, indent=2, sort_keys=True))
                 return 1
             raw_bytes = src.read_bytes()
@@ -5817,13 +5838,17 @@ def cmd_file(args: argparse.Namespace) -> int:
             return 0 if commit_res.get("ok") else 1
 
         if action == "download":
+            dst = Path(args.dst)
+            if dst.is_symlink() or dst.is_dir():
+                err = {"ok": False, "error_code": "SYMLINK_REFUSED" if dst.is_symlink() else "NOT_REGULAR_FILE", "error": "Destination must not be a symlink or directory"}
+                print(json.dumps(err, indent=2, sort_keys=True))
+                return 1
             init_res = backend.handle_command("file.download.init", {"path": str(args.remote).strip()})
             if not init_res.get("ok"):
                 print(json.dumps(init_res, indent=2, sort_keys=True))
                 return 1
             tid = str(init_res["transfer_id"])
             total_chunks = int(init_res.get("total_chunks") or 0)
-            dst = Path(args.dst)
             dst.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix=".chaos-dl-", suffix=".part", dir=str(dst.parent))
             tmp_path = Path(tmp_name)
@@ -5849,8 +5874,12 @@ def cmd_file(args: argparse.Namespace) -> int:
                             expected_chunk_sha256=cres.get("chunk_sha256"),
                         )
                         if plain:
-                            os.write(fd, plain)
+                            ftc.write_all(fd, plain)
                             hasher.update(plain)
+                    try:
+                        os.fsync(fd)
+                    except OSError:
+                        pass
                 finally:
                     os.close(fd)
                 actual_sha = hasher.hexdigest()
@@ -5860,6 +5889,7 @@ def cmd_file(args: argparse.Namespace) -> int:
                     print(json.dumps(vres, indent=2, sort_keys=True))
                     return 1
                 os.replace(str(tmp_path), str(dst))
+                ftc.fsync_dir(dst.parent)
                 out = {**vres, "local_path": str(dst)}
                 print(json.dumps(out, indent=2, sort_keys=True))
                 return 0
