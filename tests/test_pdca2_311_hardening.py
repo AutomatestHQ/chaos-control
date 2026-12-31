@@ -377,6 +377,18 @@ class TestIssue311Hardening(unittest.TestCase):
                             "disconnected_by_user": False,
                         }
 
+                    class _OnlineHostWriter:
+                        def is_closing(self) -> bool:
+                            return False
+
+                        def write(self, _data: bytes) -> None:
+                            return None
+
+                        async def drain(self) -> None:
+                            return None
+
+                    state.fleet_writers[host_id] = _OnlineHostWriter()  # type: ignore[assignment]
+
                     server = await asyncio.start_server(
                         lambda r, w: relay.handle_client(state, r, w), "127.0.0.1", 0
                     )

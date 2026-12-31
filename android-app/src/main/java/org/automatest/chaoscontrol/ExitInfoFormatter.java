@@ -190,7 +190,20 @@ public final class ExitInfoFormatter {
                 sb.append(" desc=").append(LogRedactor.scrub(trimmed));
             }
         }
+        if (r.reason == 14) {
+            sb.append(" hint=OEM_FREEZE_DETECTED");
+        }
         return sb.toString();
+    }
+
+    /** Formats a redacted structured audit log line when OemFreezeGapDetector detects a >45s freeze gap (#405). */
+    public static String formatOemFreezeAuditEntry(long gapMs, String oemLabel) {
+        long secs = Math.max(0L, gapMs) / 1000L;
+        String cleanOem = (oemLabel == null || oemLabel.trim().isEmpty())
+                ? "Android"
+                : LogRedactor.scrub(oemLabel.trim());
+        return "OEM_FREEZE_DETECTED (" + cleanOem + "): heartbeat delayed " + secs
+                + "s (>45s cgroup freeze gap); probing/reconnecting relay.";
     }
 
     private static String formatRelativeAge(long timestampMs, long nowMs) {

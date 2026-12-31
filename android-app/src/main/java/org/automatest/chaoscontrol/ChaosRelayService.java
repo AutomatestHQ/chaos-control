@@ -70,7 +70,8 @@ public final class ChaosRelayService extends Service {
     static final String ACTION_STOP = "org.automatest.chaoscontrol.STOP_RELAY";
     static final String ACTION_RETRY_NOW = "org.automatest.chaoscontrol.RETRY_NOW";
     static final String ACTION_SYNC_SCREEN_WAKE = "org.automatest.chaoscontrol.SYNC_SCREEN_WAKE";
-    private static final String CHANNEL_ID = "chaos_control_bridge";
+    private static final String CHANNEL_ID = "chaos_control_bridge_v2";
+    private static final String LEGACY_CHANNEL_ID = "chaos_control_bridge";
     private static final int NOTIF_ID = 7101;
     private static final Set<String> CANONICAL_RELAY_QUERY_KEYS = new HashSet<>(
             Arrays.asList("role", "slot", "nickname", "platform", "reconnect", "subslot_device_id"));
@@ -811,6 +812,7 @@ public final class ChaosRelayService extends Service {
         applyNetworkDecision(dec, reconnectState.currentFingerprint());
     };
     private ConnectivityManager.NetworkCallback networkCallback;
+    private final OemFreezeGapDetector oemFreezeGapDetector = new OemFreezeGapDetector();
     private final ExecutorService rpcPool = Executors.newFixedThreadPool(2);
     private final ScheduledExecutorService heartbeatExec = Executors.newSingleThreadScheduledExecutor();
     private final ChaosEnvelopeVerifier envelopeVerifier = new ChaosEnvelopeVerifier();
@@ -1394,8 +1396,30 @@ public final class ChaosRelayService extends Service {
                     final AtomicBoolean staleClosed = new AtomicBoolean(false);
                     final AtomicBoolean sessionAuthed = new AtomicBoolean(false);
                     final AtomicReference<String> closedReasonRef = new AtomicReference<>("");
-                    pinger = heartbeatExec.scheduleAtFixedRate(() -> {
+                    oemFreezeGapDetector.reset(android.os.SystemClock.elapsedRealtime());
+                    pinger = heartbeatExec.scheduleWithFixedDelay(() -> {
                         if (reconnectState.isActiveSocket(self, ws)) {
+                            OemFreezeGapDetector.GapResult gap = oemFreezeGapDetector.recordTick(
+                                    android.os.SystemClock.elapsedRealtime());
+                            if (gap.freezeDetected) {
+                                mgr.recordOemFreezeDetected(gap.gapMs);
+                                mgr.appendLog(
+                                        AuditLogBuffer.Category.ERRORS,
+                                        AuditLogBuffer.Level.WARN,
+                                        ExitInfoFormatter.formatOemFreezeAuditEntry(
+                                                gap.gapMs, DozeExemptionPolicy.normalizeOemLabel(Build.MANUFACTURER)));
+                                if (ws.isStale(Rfc6455TlsWebSocket.STALE_IDLE_THRESHOLD_MS)) {
+                                    staleClosed.set(true);
+                                    ws.closeQuietly();
+                                    return;
+                                }
+                                // Immediate socket health probe after waking from OEM cgroup freeze.
+                                ws.sendPing();
+                                return;
+                            }
+                            if (mgr.hasOemFreezeDetected() && oemFreezeGapDetector.shouldClearFreezeWarning()) {
+                                mgr.clearOemFreezeDetected();
+                            }
                             if (ws.isStale(Rfc6455TlsWebSocket.STALE_IDLE_THRESHOLD_MS)) {
                                 staleClosed.set(true);
                                 mgr.appendLog(candidate.displayLabel()
@@ -2595,7 +2619,16 @@ public final class ChaosRelayService extends Service {
         try {
             Notification n = buildNotification(text);
             if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                try {
+                    startForeground(
+                            NOTIF_ID,
+                            n,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+                                    | ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                } catch (RuntimeException re) {
+                    // Fallback cleanly if an older OEM build restricts remoteMessaging FGS type.
+                    startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                }
             } else {
                 startForeground(NOTIF_ID, n);
             }
@@ -2638,9 +2671,16 @@ public final class ChaosRelayService extends Service {
     private void ensureChannel() {
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm == null) return;
+        try {
+            nm.deleteNotificationChannel(LEGACY_CHANNEL_ID);
+        } catch (RuntimeException ignored) {
+        }
         NotificationChannel ch = new NotificationChannel(
-                CHANNEL_ID, "ChaosControl Background Relay", NotificationManager.IMPORTANCE_LOW);
-        ch.setDescription("Keeps the Shizuku VirtualDisplay bridge reachable for AI agent background tasks.");
+                CHANNEL_ID, "ChaosControl Background Relay", NotificationManager.IMPORTANCE_DEFAULT);
+        ch.setDescription("Keeps the remote control & virtual display bridge reachable while screen sleeps.");
+        ch.setSound(null, null);
+        ch.enableVibration(false);
+        ch.setShowBadge(false);
         nm.createNotificationChannel(ch);
     }
 

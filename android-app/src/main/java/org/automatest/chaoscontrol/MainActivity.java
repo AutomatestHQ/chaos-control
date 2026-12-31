@@ -7,6 +7,7 @@ import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -53,7 +54,9 @@ import android.widget.Toast;
 
 import org.automatest.chaoscontrol.ui.caliber.CaliberAsyncAction;
 import org.automatest.chaoscontrol.ui.caliber.CaliberComponentKit;
+import org.automatest.chaoscontrol.ui.caliber.CaliberLayoutContract;
 import org.automatest.chaoscontrol.ui.caliber.CaliberMotionSpec;
+import org.automatest.chaoscontrol.ui.caliber.CaliberPressFeedback;
 import org.automatest.chaoscontrol.ui.caliber.CaliberPullToRefreshLayout;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -134,13 +137,16 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private FrameLayout rootContainer;
     private CaliberPullToRefreshLayout pullRefreshLayout;
     private ScrollView rootScroll;
+    private View topStatusBarScrim;
     private View bottomNavScrim;
     private LinearLayout caliberToastBanner;
     private TextView caliberToastTextView;
     private Button caliberToastRetryBtn;
     private Button caliberToastDismissBtn;
     private Runnable caliberToastRetryAction;
+    private int lastTopScrimHeightPx = 0;
     private int lastScrimHeightPx = 0;
+    private String inFlightMirrorDeviceId = "";
     private Button themeBtn;
     private int lastNightMode = Configuration.UI_MODE_NIGHT_UNDEFINED;
 
@@ -341,6 +347,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         super.onResume();
         activityResumed = true;
         mirrorAction.reset();
+        inFlightMirrorDeviceId = "";
         connectAction.reset();
         activeConnectToken = -1L;
         int nightMode = currentSystemNightMode();
@@ -372,6 +379,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 ChaosGuideOverlayManager.get(this).refreshTheme(nightMode);
             }
         }
+        lockStatefulButtonWidths();
     }
 
     @Override
@@ -437,9 +445,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             int navBottom = Math.max(sysInsets.bottom, gestureInsets.bottom);
             int bottomPad = baseBottom + Math.max(navBottom, imeInsets.bottom) + dp(16);
             v.setPadding(leftPad, topPad, rightPad, bottomPad);
+            lastTopScrimHeightPx = sysInsets.top;
             lastScrimHeightPx = navBottom;
             if (pullRefreshLayout != null) {
                 pullRefreshLayout.setTopInsetPx(sysInsets.top);
+            }
+            if (topStatusBarScrim != null) {
+                FrameLayout.LayoutParams topLp = (FrameLayout.LayoutParams) topStatusBarScrim.getLayoutParams();
+                if (topLp != null && topLp.height != sysInsets.top) {
+                    topLp.height = sysInsets.top;
+                    topStatusBarScrim.setLayoutParams(topLp);
+                }
+                topStatusBarScrim.setVisibility(sysInsets.top > 0 ? View.VISIBLE : View.GONE);
             }
             if (caliberToastBanner != null) {
                 FrameLayout.LayoutParams tLp = (FrameLayout.LayoutParams) caliberToastBanner.getLayoutParams();
@@ -503,11 +520,16 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         themeBtn = makeSecondaryButton(ThemePalette.modeLabel(initialThemeMode));
         themeBtn.setStateDescription(ThemePalette.modeDisplayName(initialThemeMode));
         themeBtn.setContentDescription(ThemePalette.modeAccessibilityDescription(initialThemeMode));
+        CaliberPressFeedback.lockMinWidthForLabels(
+                themeBtn, dp(88),
+                ThemePalette.modeLabel(ThemePalette.MODE_SYSTEM),
+                ThemePalette.modeLabel(ThemePalette.MODE_LIGHT),
+                ThemePalette.modeLabel(ThemePalette.MODE_DARK));
         themeBtn.setOnClickListener(v -> {
             String next = ThemePalette.nextMode(cfg.themeMode());
             cfg.setThemeMode(next);
             applyThemeInPlace();
-            applyMotionPulse(themeBtn, CaliberMotionSpec.opticalIconSwap(isReducedMotionEnabled()));
+            performCaliberHaptic(themeBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
             ChaosGuideOverlayManager.get(this).refreshTheme();
         });
 
@@ -728,8 +750,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         TextView cdTitle = makeText("3. Fleet Devices & Connections", 14f, true, true);
         cdTitle.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         refreshDevicesBtn = makeQuietSecondaryButton("Refresh");
-        refreshDevicesBtn.setMinWidth(dp(108));
-        refreshDevicesBtn.setMinimumWidth(dp(108));
+        CaliberPressFeedback.lockMinWidthForLabels(
+                refreshDevicesBtn, dp(108),
+                refreshAction.idleLabel(),
+                refreshAction.loadingLabel(),
+                refreshAction.successLabel());
         refreshDevicesBtn.setOnClickListener(v -> fetchConnectedDevicesAsync(true));
         cdHead.addView(cdTitle);
         cdHead.addView(refreshDevicesBtn);
@@ -762,9 +787,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         fleetTopActions.setOrientation(LinearLayout.HORIZONTAL);
         fleetTopActions.setPadding(0, dp(6), 0, dp(4));
 
-        pairDeviceBtn = makePrimaryButton("Pair Device");
+        pairDeviceBtn = makeSecondaryButton("Pair Device");
         pairDeviceBtn.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        CaliberPressFeedback.lockMinWidthForLabels(
+                pairDeviceBtn, dp(132),
+                pairAction.idleLabel(),
+                pairAction.loadingLabel(),
+                pairAction.successLabel());
         pairDeviceBtn.setOnClickListener(v -> {
             applyTapFeedback(pairDeviceBtn, isReducedMotionEnabled());
             showPairDeviceDialog();
@@ -1146,6 +1176,16 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         pullRefreshLayout.setOnRefreshListener(() -> fetchConnectedDevicesAsync(true));
         rootContainer.addView(pullRefreshLayout, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        topStatusBarScrim = new View(this);
+        topStatusBarScrim.setClickable(false);
+        topStatusBarScrim.setFocusable(false);
+        topStatusBarScrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        topStatusBarScrim.setVisibility(View.GONE);
+        rootContainer.addView(topStatusBarScrim, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                lastTopScrimHeightPx,
+                Gravity.TOP | Gravity.FILL_HORIZONTAL));
 
         bottomNavScrim = new View(this);
         bottomNavScrim.setClickable(false);
@@ -1621,9 +1661,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         performCaliberHaptic(refreshDevicesBtn, tr.haptic);
         if (tr.phase == CaliberAsyncAction.Phase.LOADING) {
             if (refreshDevicesBtn != null) {
-                int lockW = Math.max(refreshDevicesBtn.getWidth(), dp(108));
-                refreshDevicesBtn.setMinWidth(lockW);
-                refreshDevicesBtn.setMinimumWidth(lockW);
+                CaliberPressFeedback.lockMinWidthForLabels(
+                        refreshDevicesBtn, Math.max(refreshDevicesBtn.getWidth(), dp(108)),
+                        refreshAction.idleLabel(),
+                        refreshAction.loadingLabel(),
+                        refreshAction.successLabel());
                 applyOpticalLabelSwap(refreshDevicesBtn, tr.displayLabel, tr.tapScale, tr.motionDurationMs);
             }
             if (pullRefreshLayout != null && !pullRefreshLayout.isRefreshing()) {
@@ -2218,15 +2260,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             actions.setPadding(0, dp(6), 0, 0);
 
             Button mirrorBtn = new Button(this);
-            mirrorBtn.setText("Mirror & Control");
+            boolean isThisMirrorOpening = mirrorAction.isInFlight()
+                    && !inFlightMirrorDeviceId.isEmpty()
+                    && inFlightMirrorDeviceId.equals(devId);
+            mirrorBtn.setText(isThisMirrorOpening ? mirrorAction.loadingLabel() : mirrorAction.idleLabel());
             mirrorBtn.setAllCaps(false);
             mirrorBtn.setMinimumHeight(fittsMinPx);
-            mirrorBtn.setEnabled(isConnected);
-            if (isConnected) {
-                stylePrimaryButton(mirrorBtn, p);
-            } else {
-                styleSecondaryButton(mirrorBtn, p);
-            }
+            mirrorBtn.setEnabled(isConnected && !isThisMirrorOpening);
+            // Owner Decision P3 (Strict K03): peer row actions use calm L2 bordered pills (never stacked #E11D48).
+            styleSecondaryButton(mirrorBtn, p);
+            CaliberPressFeedback.attach(mirrorBtn, this::isReducedMotionEnabled);
+            CaliberPressFeedback.lockMinWidthForLabels(
+                    mirrorBtn, dp(144), mirrorAction.idleLabel(), mirrorAction.loadingLabel());
             mirrorBtn.setLayoutParams(new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
             mirrorBtn.setOnClickListener(v -> {
@@ -2235,6 +2280,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 if (!tr.accepted) {
                     return;
                 }
+                inFlightMirrorDeviceId = devId;
                 performCaliberHaptic(mirrorBtn, tr.haptic);
                 applyOpticalLabelSwap(mirrorBtn, tr.displayLabel, tr.tapScale, tr.motionDurationMs);
                 try {
@@ -2248,7 +2294,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                             "Mirror launch failed (" + safePeer + "): "
                                     + MultiTransportFailover.redactSensitive(AuditLogBuffer.formatRedactedThrowable(t)));
                     mirrorAction.reset();
-                    mirrorBtn.setText("Mirror & Control");
+                    inFlightMirrorDeviceId = "";
+                    mirrorBtn.setText(mirrorAction.idleLabel());
                     showCaliberToastBanner(
                             CaliberAsyncAction.formatErrorBanner("Mirror", CaliberAsyncAction.redactErrorTag(t)),
                             null);
@@ -2260,6 +2307,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
             LinearLayout mgmt = new LinearLayout(this);
             mgmt.setOrientation(LinearLayout.HORIZONTAL);
+            mgmt.setGravity(Gravity.CENTER_VERTICAL);
             mgmt.setPadding(0, dp(6), 0, 0);
 
             Button renBtn = new Button(this);
@@ -2267,6 +2315,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             renBtn.setAllCaps(false);
             renBtn.setMinimumHeight(fittsMinPx);
             styleQuietSecondaryButton(renBtn, p);
+            CaliberPressFeedback.attach(renBtn, this::isReducedMotionEnabled);
+            CaliberPressFeedback.lockMinWidthForLabels(renBtn, dp(88), "Rename");
             renBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             renBtn.setOnClickListener(v -> {
                 applyTapFeedback(renBtn, isReducedMotionEnabled());
@@ -2279,6 +2329,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             discBtn.setMinimumHeight(fittsMinPx);
             discBtn.setEnabled(isConnected);
             styleQuietSecondaryButton(discBtn, p);
+            CaliberPressFeedback.attach(discBtn, this::isReducedMotionEnabled);
+            CaliberPressFeedback.lockMinWidthForLabels(discBtn, dp(112), "Disconnect", "Allow Reconnect");
             discBtn.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
             discBtn.setOnClickListener(v -> {
                 applyTapFeedback(discBtn, isReducedMotionEnabled());
@@ -2289,14 +2341,14 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             mgmt.addView(discBtn);
             box.addView(mgmt);
 
-            if (rowChanged && !reduced) {
-                applyMotionPulse(box, CaliberMotionSpec.confirmPulse(false));
-            } else if (animMs > 0 && fleetMembershipChanged) {
-                applyMotionPulse(box, CaliberMotionSpec.resolveTiming(
-                        CaliberMotionSpec.MotionContext.PANEL_REVEAL, reduced));
+            // Zero-deformation (#401): highlight changed rows with neutral L2 surface/border tint (never scale parent box).
+            if (rowChanged && box.getBackground() instanceof GradientDrawable) {
+                GradientDrawable rowBg = (GradientDrawable) box.getBackground();
+                rowBg.setStroke(Math.max(1, dp(1)), p.border);
             }
             fleetPeersContainer.addView(box);
         }
+        reconcileCard3CtaHierarchy(p, !snap.remotePeers().isEmpty());
 
         if (!isConnected || liveFleetConnections.length() == 0) {
             fleetConnectionsView.setText("Active connections: none");
@@ -2320,7 +2372,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     }
 
     private void launchLiveScreenMirror(String deviceId, String nickname, String platform, String transport) {
-        applyMotionPulse(fleetPeersContainer, CaliberMotionSpec.sharedElementMorph(isReducedMotionEnabled()));
         String canonicalTargetHost = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(deviceId, nickname);
         String displayNickname = (nickname != null && !nickname.trim().isEmpty())
                 ? nickname.trim()
@@ -2931,7 +2982,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
         activeConnectToken = tapTr.token;
         performCaliberHaptic(connectToggleBtn, tapTr.haptic);
-        applyPressScaleAnimation(connectToggleBtn, reduced);
         startRelayFromConfigIfValid();
         uiHandler.postDelayed(() -> fetchConnectedDevicesAsync(false), 1_500L);
     }
@@ -3362,6 +3412,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             connectToggleBtn.setText(connSnap.card2PrimaryActionLabel());
         }
         connectToggleBtn.setEnabled(connSnap.isPrimaryActionEnabled());
+        reconcileCard3CtaHierarchy(p, !connSnap.remotePeers().isEmpty());
         if (activeConnectToken > 0L) {
             if (connSnap.state == ConnectionSnapshot.State.CONNECTED) {
                 CaliberAsyncAction.TransitionResult settled = connectAction.completeSuccess(
@@ -3438,10 +3489,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
         if (batteryWarningView != null) {
             boolean ignoring = isIgnoringBatteryOptimizations();
+            boolean oemFrozen = mgr.hasOemFreezeDetected();
             long refNow = liveServerTimeMs > 0L ? liveServerTimeMs : System.currentTimeMillis();
             boolean sleepingPeer = DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(
                     connSnap.remotePeers(), refNow);
-            DozeExemptionPolicy.Status dozeStatus = DozeExemptionPolicy.evaluate(ignoring, sleepingPeer);
+            DozeExemptionPolicy.Status dozeStatus = DozeExemptionPolicy.evaluate(ignoring, sleepingPeer, oemFrozen);
             batteryWarningView.setText(DozeExemptionPolicy.headline(dozeStatus)
                     + (dozeStatus == DozeExemptionPolicy.Status.EXEMPTED
                             ? ""
@@ -3460,9 +3512,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             return;
         }
         boolean ignoring = isIgnoringBatteryOptimizations();
+        boolean oemFrozen = ShizukuBridgeManager.get(this).hasOemFreezeDetected();
         boolean sleepingPeer = DozeExemptionPolicy.hasSleepingOfflineAndroidPeer(remotePeers, serverTimeMs);
-        DozeExemptionPolicy.Status status = DozeExemptionPolicy.evaluate(ignoring, sleepingPeer);
-        boolean show = DozeExemptionPolicy.shouldShowGuidanceCard(ignoring, sleepingPeer);
+        DozeExemptionPolicy.Status status = DozeExemptionPolicy.evaluate(ignoring, sleepingPeer, oemFrozen);
+        boolean show = DozeExemptionPolicy.shouldShowGuidanceCard(ignoring, sleepingPeer, oemFrozen);
         dozeGuidanceBox.setVisibility(show ? View.VISIBLE : View.GONE);
         if (show) {
             if (dozeGuidanceTitleView != null) {
@@ -3655,6 +3708,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
     private void openBatteryExemptionSettings() {
         boolean ignoring = isIgnoringBatteryOptimizations();
+        boolean oemFrozen = ShizukuBridgeManager.get(this).hasOemFreezeDetected();
+        if (oemFrozen) {
+            for (DozeExemptionPolicy.DeepLinkTarget target : DozeExemptionPolicy.oemDeepLinkTargets(Build.MANUFACTURER)) {
+                try {
+                    Intent oemIntent = new Intent();
+                    oemIntent.setComponent(new ComponentName(target.packageName, target.className));
+                    startActivity(oemIntent);
+                    return;
+                } catch (Throwable ignored) {
+                    // Try next OEM deep-link target or fall back cleanly to standard Android settings.
+                }
+            }
+        }
         if (!ignoring) {
             try {
                 Intent direct = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
@@ -3667,10 +3733,16 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
         try {
             startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-        } catch (Throwable t) {
-            showCaliberToastBanner(
-                    CaliberAsyncAction.formatErrorBanner("Battery settings", CaliberAsyncAction.redactErrorTag(t)),
-                    null);
+        } catch (Throwable ignored) {
+            try {
+                Intent appDetails = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                appDetails.setData(Uri.parse(DozeExemptionPolicy.packageUriString(getPackageName())));
+                startActivity(appDetails);
+            } catch (Throwable t) {
+                showCaliberToastBanner(
+                        CaliberAsyncAction.formatErrorBanner("Battery settings", CaliberAsyncAction.redactErrorTag(t)),
+                        null);
+            }
         }
     }
 
@@ -3810,6 +3882,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
         consoleView.setTextColor(p.consoleFg);
         consoleView.setFontFeatureSettings(metricSpec.fontFeatureSettings);
+        if (topStatusBarScrim != null) {
+            int pageBg = caliberTokens.bgL0Page;
+            GradientDrawable topScrim = new GradientDrawable(
+                    GradientDrawable.Orientation.BOTTOM_TOP,
+                    new int[]{withAlpha(pageBg, 0x00), withAlpha(pageBg, 0xEB)});
+            topStatusBarScrim.setBackground(topScrim);
+        }
         if (bottomNavScrim != null) {
             int pageBg = caliberTokens.bgL0Page;
             GradientDrawable scrim = new GradientDrawable(
@@ -3817,6 +3896,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     new int[]{withAlpha(pageBg, 0x00), withAlpha(pageBg, 0xEB)});
             bottomNavScrim.setBackground(scrim);
         }
+        reconcileCard3CtaHierarchy(p, !currentConnectionSnapshot().remotePeers().isEmpty());
+        lockStatefulButtonWidths();
         updateLogFilterChips(ShizukuBridgeManager.get(this), p);
         if (traceView != null) {
             GradientDrawable trBg = new GradientDrawable();
@@ -3840,10 +3921,60 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
     }
 
+    private void reconcileCard3CtaHierarchy(ThemePalette p, boolean hasRemotePeers) {
+        if (pairDeviceBtn == null || p == null) {
+            return;
+        }
+        String shizukuLabel = grantShizukuBtn == null ? "" : String.valueOf(grantShizukuBtn.getText());
+        boolean shizukuPrimaryActive = grantShizukuBtn != null
+                && grantShizukuBtn.getVisibility() == View.VISIBLE
+                && ("Grant Shizuku".equals(shizukuLabel) || "Bind UID 2000".equals(shizukuLabel));
+        boolean connectPrimaryActive = connectToggleBtn != null
+                && connectToggleBtn.getVisibility() == View.VISIBLE
+                && "Start Agent Relay".equals(String.valueOf(connectToggleBtn.getText()));
+        boolean otherPrimaryActive = shizukuPrimaryActive || connectPrimaryActive;
+        CaliberLayoutContract.Card3CtaRole role =
+                CaliberLayoutContract.resolvePairDeviceCtaRole(hasRemotePeers, otherPrimaryActive);
+        if (role == CaliberLayoutContract.Card3CtaRole.PRIMARY_ACCENT) {
+            stylePrimaryButton(pairDeviceBtn, p);
+        } else {
+            styleSecondaryButton(pairDeviceBtn, p);
+        }
+    }
+
+    private void lockStatefulButtonWidths() {
+        if (themeBtn != null) {
+            CaliberPressFeedback.lockMinWidthForLabels(
+                    themeBtn, dp(88),
+                    ThemePalette.modeLabel(ThemePalette.MODE_SYSTEM),
+                    ThemePalette.modeLabel(ThemePalette.MODE_LIGHT),
+                    ThemePalette.modeLabel(ThemePalette.MODE_DARK));
+        }
+        if (refreshDevicesBtn != null) {
+            CaliberPressFeedback.lockMinWidthForLabels(
+                    refreshDevicesBtn, dp(108),
+                    refreshAction.idleLabel(),
+                    refreshAction.loadingLabel(),
+                    refreshAction.successLabel());
+        }
+        if (pairDeviceBtn != null) {
+            CaliberPressFeedback.lockMinWidthForLabels(
+                    pairDeviceBtn, dp(132),
+                    pairAction.idleLabel(),
+                    pairAction.loadingLabel(),
+                    pairAction.successLabel());
+        }
+    }
+
     private void applyMotionPulse(View view, CaliberMotionSpec.MotionTiming timing) {
         if (view == null || timing == null || !timing.isValid() || timing.durationMs <= 0) {
             return;
         }
+        // Zero-deformation guard (#401): never apply geometric scale pulses to multi-child containers.
+        if (view instanceof android.view.ViewGroup && ((android.view.ViewGroup) view).getChildCount() > 1) {
+            return;
+        }
+        CaliberPressFeedback.applyCenterPivot(view);
         view.animate().cancel();
         view.setAlpha((float) timing.startAlpha);
         view.setScaleX((float) timing.startScale);
@@ -4037,6 +4168,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         b.setPadding(dp(14), dp(10), dp(14), dp(10));
         primaryButtons.add(b);
         stylePrimaryButton(b, currentPalette());
+        CaliberPressFeedback.attach(b, this::isReducedMotionEnabled);
         return b;
     }
 
@@ -4061,6 +4193,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         b.setPadding(dp(12), dp(8), dp(12), dp(8));
         secondaryButtons.add(b);
         styleSecondaryButton(b, currentPalette());
+        CaliberPressFeedback.attach(b, this::isReducedMotionEnabled);
         return b;
     }
 
@@ -4089,6 +4222,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         b.setPadding(dp(12), dp(8), dp(12), dp(8));
         quietSecondaryButtons.add(b);
         styleQuietSecondaryButton(b, currentPalette());
+        CaliberPressFeedback.attach(b, this::isReducedMotionEnabled);
         return b;
     }
 
@@ -4185,22 +4319,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (view == null) {
             return;
         }
+        // Press scale physics are bound to ACTION_DOWN -> ACTION_UP/CANCEL via CaliberPressFeedback (#401).
         performCaliberHaptic(view, CaliberAsyncAction.HapticCue.LIGHT_TAP);
-        applyPressScaleAnimation(view, reducedMotion);
-    }
-
-    private void applyPressScaleAnimation(View view, boolean reducedMotion) {
-        if (view == null || reducedMotion) {
-            return;
-        }
-        view.animate().cancel();
-        view.setScaleX((float) CaliberAsyncAction.TAP_PRESS_SCALE);
-        view.setScaleY((float) CaliberAsyncAction.TAP_PRESS_SCALE);
-        view.animate()
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(CaliberAsyncAction.OPTICAL_ICON_SWAP_MS)
-                .start();
     }
 
     private void applyOpticalLabelSwap(Button btn, String label, double tapScale, int durationMs) {
@@ -4208,19 +4328,15 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             return;
         }
         btn.setText(label);
+        btn.setScaleX(1f);
+        btn.setScaleY(1f);
         if (durationMs <= 0) {
-            btn.setScaleX(1f);
-            btn.setScaleY(1f);
             btn.setAlpha(1f);
             return;
         }
         btn.animate().cancel();
-        btn.setScaleX((float) tapScale);
-        btn.setScaleY((float) tapScale);
         btn.setAlpha(0.86f);
         btn.animate()
-                .scaleX(1f)
-                .scaleY(1f)
                 .alpha(1f)
                 .setDuration(durationMs)
                 .start();
@@ -4231,19 +4347,15 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             return;
         }
         btn.setText(label);
+        btn.setScaleX(1f);
+        btn.setScaleY(1f);
         if (durationMs <= 0) {
-            btn.setScaleX(1f);
-            btn.setScaleY(1f);
             btn.setAlpha(1f);
             return;
         }
         btn.animate().cancel();
-        btn.setScaleX((float) CaliberAsyncAction.TAP_PRESS_SCALE);
-        btn.setScaleY((float) CaliberAsyncAction.TAP_PRESS_SCALE);
         btn.setAlpha(0.90f);
         btn.animate()
-                .scaleX(1f)
-                .scaleY(1f)
                 .alpha(1f)
                 .setDuration(durationMs)
                 .start();
