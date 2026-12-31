@@ -1909,6 +1909,8 @@ class DesktopRelayWsClient:
                 owner_spki_pem=_spki_b64_to_pem(owner_pub_spki_b64),
                 viewer_device_spki_pem=viewer_spki_pem,
                 host_scope="*",
+                allowed_ops=cc.PEER_CAPABILITY_ALLOWED_OPS_V2,
+                schema=cc.PEER_STREAM_CERT_SCHEMA_V2,
                 ttl_ms=_STREAM_CERT_DEFAULT_TTL_MS,
                 cert_epoch=eff_min_cert_epoch,
                 now_ms=now_ms,
@@ -2233,12 +2235,13 @@ class DesktopRelayWsClient:
                 else:
                     env_min_epoch = int(raw_env_epoch)
                 eff_min_cert_epoch = max(1, reg_min_epoch, env_min_epoch)
-                eff_expected_cmd = "stream.input" if mtype in _FILE_TRANSFER_VERBS else mtype
+                # #423: Require explicit file.* capability scope on PeerStreamCapabilityCert v2;
+                # stream.input-only certs MUST NOT authorize file transfer even with valid e2ee_master_key.
                 peer_res = verify_peer_fn(
                     cert=peer_cert,
                     pop=peer_pop,
                     owner_spki_pem=_spki_b64_to_pem(self.daemon.vault["owner_pub_spki_b64"]),
-                    expected_cmd=eff_expected_cmd,
+                    expected_cmd=mtype,
                     expected_host=expected_host_val,
                     revoked_spkis=revoked_snap,
                     replay_cache=self.daemon._stream_pop_replay_cache,

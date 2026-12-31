@@ -8568,6 +8568,11 @@ def _verify_stream_env_target_matches_host(
 
 
 _PEER_STREAM_CERT_SCHEMA = "chaos-peer-stream-cert/v1"
+_PEER_STREAM_CERT_SCHEMA_V2 = "chaos-peer-stream-cert/v2"
+_SUPPORTED_PEER_STREAM_CERT_SCHEMAS: frozenset[str] = frozenset({
+    _PEER_STREAM_CERT_SCHEMA,
+    _PEER_STREAM_CERT_SCHEMA_V2,
+})
 _STREAM_CAPABILITY_ALLOWED_OPS: frozenset[str] = frozenset({
     "stream.start",
     "stream.stop",
@@ -8575,6 +8580,19 @@ _STREAM_CAPABILITY_ALLOWED_OPS: frozenset[str] = frozenset({
     "stream.input",
     "stream.status",
 })
+_FILE_CAPABILITY_ALLOWED_OPS: frozenset[str] = frozenset({
+    "file.list",
+    "file.upload.init",
+    "file.upload.chunk",
+    "file.upload.commit",
+    "file.download.init",
+    "file.download.chunk",
+    "file.download.verify",
+    "file.cancel",
+})
+_PEER_CAPABILITY_ALLOWED_OPS_V2: frozenset[str] = frozenset(
+    _STREAM_CAPABILITY_ALLOWED_OPS | _FILE_CAPABILITY_ALLOWED_OPS
+)
 _MAX_PEER_STREAM_CERT_TTL_MS = 30 * 24 * 60 * 60 * 1000
 _STREAM_CERT_MAX_FUTURE_SKEW_MS = 60_000
 _STREAM_POP_DEFAULT_MAX_SKEW_MS = 120_000
@@ -8651,7 +8669,7 @@ def _verify_peer_stream_auth_stdlib(
     max_skew_ms: int = _STREAM_POP_DEFAULT_MAX_SKEW_MS,
 ) -> dict[str, Any]:
     """Pure-stdlib verifier for PeerStreamCapabilityCert + ECDSA P-256 stream_pop."""
-    if not isinstance(expected_cmd, str) or expected_cmd not in _STREAM_CAPABILITY_ALLOWED_OPS:
+    if not isinstance(expected_cmd, str) or expected_cmd not in _PEER_CAPABILITY_ALLOWED_OPS_V2:
         raise ValueError(f"STREAM_CERT_SCOPE_FORBIDDEN: PeerStreamCapabilityCert forbidden for {expected_cmd!r}")
     if isinstance(max_skew_ms, bool) or not isinstance(max_skew_ms, int) or max_skew_ms <= 0:
         raise ValueError("STREAM_POP_INVALID: max_skew_ms must be a positive integer")
@@ -8660,8 +8678,14 @@ def _verify_peer_stream_auth_stdlib(
         raise ValueError("STREAM_POP_INVALID: now_ms must be a non-negative integer")
     if not isinstance(cert, dict):
         raise ValueError("STREAM_CERT_INVALID: peer_stream_cert must be a JSON object")
-    if cert.get("schema") != _PEER_STREAM_CERT_SCHEMA:
-        raise ValueError(f"STREAM_CERT_INVALID: expected schema {_PEER_STREAM_CERT_SCHEMA!r}")
+    cert_schema = cert.get("schema")
+    if not isinstance(cert_schema, str) or cert_schema not in _SUPPORTED_PEER_STREAM_CERT_SCHEMAS:
+        raise ValueError(f"STREAM_CERT_INVALID: expected schema in {sorted(_SUPPORTED_PEER_STREAM_CERT_SCHEMAS)!r}")
+    schema_allowed_ops = (
+        _PEER_CAPABILITY_ALLOWED_OPS_V2
+        if cert_schema == _PEER_STREAM_CERT_SCHEMA_V2
+        else _STREAM_CAPABILITY_ALLOWED_OPS
+    )
 
     eff_min_epoch = _parse_env_min_stream_cert_epoch(min_cert_epoch)
     cert_epoch = cert.get("cert_epoch")
@@ -8691,11 +8715,11 @@ def _verify_peer_stream_auth_stdlib(
 
     ops_raw = cert.get("allowed_ops")
     if not isinstance(ops_raw, list) or not ops_raw:
-        raise ValueError("STREAM_CERT_SCOPE_FORBIDDEN: allowed_ops must be a non-empty list of stream.* ops")
+        raise ValueError("STREAM_CERT_SCOPE_FORBIDDEN: allowed_ops must be a non-empty list of allowed ops")
     ops_set: set[str] = set()
     for item in ops_raw:
-        if not isinstance(item, str) or item not in _STREAM_CAPABILITY_ALLOWED_OPS:
-            raise ValueError(f"STREAM_CERT_SCOPE_FORBIDDEN: op {item!r} forbidden in PeerStreamCapabilityCert")
+        if not isinstance(item, str) or item not in schema_allowed_ops:
+            raise ValueError(f"STREAM_CERT_SCOPE_FORBIDDEN: op {item!r} forbidden in PeerStreamCapabilityCert ({cert_schema})")
         ops_set.add(item)
     ops_sorted = sorted(ops_set)
 
@@ -8726,7 +8750,7 @@ def _verify_peer_stream_auth_stdlib(
         "host_scope": host_scope,
         "issued_at_ms": issued_at_ms,
         "owner_spki_sha256": owner_sha,
-        "schema": _PEER_STREAM_CERT_SCHEMA,
+        "schema": cert_schema,
         "viewer_device_spki_sha256": viewer_sha,
     }
     if not _ecdsa_p256_verify_stdlib(owner_der, _canonical_stream_json_bytes(cert_claims), cert_sig_der):
@@ -8741,7 +8765,7 @@ def _verify_peer_stream_auth_stdlib(
     if not isinstance(pop, dict):
         raise ValueError("STREAM_POP_INVALID: stream_pop must be a JSON object")
     pop_cmd = pop.get("cmd")
-    if not isinstance(pop_cmd, str) or pop_cmd not in _STREAM_CAPABILITY_ALLOWED_OPS:
+    if not isinstance(pop_cmd, str) or pop_cmd not in _PEER_CAPABILITY_ALLOWED_OPS_V2:
         raise ValueError(f"STREAM_CERT_SCOPE_FORBIDDEN: stream_pop cmd {pop_cmd!r} forbidden")
     if pop_cmd != expected_cmd:
         raise ValueError(f"STREAM_POP_INVALID: stream_pop cmd {pop_cmd!r} does not match {expected_cmd!r}")

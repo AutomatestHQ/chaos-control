@@ -74,6 +74,7 @@ public final class ChaosEnvelopeVerifier {
     );
     public static final String CAMPAIGN_SCHEMA_VERSION = "3.2";
     public static final String PEER_STREAM_CERT_SCHEMA = "chaos-peer-stream-cert/v1";
+    public static final String PEER_STREAM_CERT_SCHEMA_V2 = "chaos-peer-stream-cert/v2";
     public static final long MAX_PEER_STREAM_CERT_TTL_MS = 86_400_000L * 30L;
     public static final long MAX_STREAM_CERT_FUTURE_SKEW_MS = 60_000L;
     public static final long MAX_STREAM_POP_SKEW_MS = 120_000L;
@@ -87,6 +88,37 @@ public final class ChaosEnvelopeVerifier {
                     "stream.status"
             ))
     );
+    public static final Set<String> FILE_CAPABILITY_ALLOWED_OPS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "file.list",
+                    "file.upload.init",
+                    "file.upload.chunk",
+                    "file.upload.commit",
+                    "file.download.init",
+                    "file.download.chunk",
+                    "file.download.verify",
+                    "file.cancel"
+            ))
+    );
+    public static final Set<String> PEER_CAPABILITY_ALLOWED_OPS_V2 = Collections.unmodifiableSet(
+            createPeerCapabilityAllowedOpsV2()
+    );
+
+    private static Set<String> createPeerCapabilityAllowedOpsV2() {
+        Set<String> s = new HashSet<>(STREAM_CAPABILITY_ALLOWED_OPS);
+        s.addAll(FILE_CAPABILITY_ALLOWED_OPS);
+        return s;
+    }
+
+    public static Set<String> allowedOpsForPeerCertSchema(String schema) {
+        if (PEER_STREAM_CERT_SCHEMA.equals(schema)) {
+            return STREAM_CAPABILITY_ALLOWED_OPS;
+        }
+        if (PEER_STREAM_CERT_SCHEMA_V2.equals(schema)) {
+            return PEER_CAPABILITY_ALLOWED_OPS_V2;
+        }
+        return null;
+    }
     private static final Object STREAM_POP_REPLAY_LOCK = new Object();
     private static final LinkedHashMap<String, Long> STREAM_POP_NONCE_CACHE =
             new LinkedHashMap<String, Long>(STREAM_POP_NONCE_CAPACITY, 0.75f, false);
@@ -1940,7 +1972,7 @@ public final class ChaosEnvelopeVerifier {
             long nowMs
     ) {
         String normCmd = expectedCmd == null ? "" : expectedCmd.trim();
-        if (!STREAM_CAPABILITY_ALLOWED_OPS.contains(normCmd)) {
+        if (!PEER_CAPABILITY_ALLOWED_OPS_V2.contains(normCmd)) {
             throw new SecurityException(
                     "STREAM_CERT_SCOPE_FORBIDDEN: PeerStreamCapabilityCert is invalid for cmd '" + normCmd + "'");
         }
@@ -1965,7 +1997,8 @@ public final class ChaosEnvelopeVerifier {
         Map<String, Object> popMap = parseJsonObjectMap(pop);
 
         String schema = strVal(certMap.get("schema"), "");
-        if (!PEER_STREAM_CERT_SCHEMA.equals(schema)) {
+        Set<String> schemaPermittedOps = allowedOpsForPeerCertSchema(schema);
+        if (schemaPermittedOps == null) {
             throw new SecurityException("STREAM_CERT_SCHEMA_INVALID: unexpected schema '" + schema + "'");
         }
         String certOwnerSha = strVal(certMap.get("owner_spki_sha256"), "");
@@ -2026,9 +2059,9 @@ public final class ChaosEnvelopeVerifier {
         boolean grantsCmd = false;
         for (int i = 0; i < allowedOps.size(); i++) {
             String op = allowedOps.get(i).trim();
-            if (!STREAM_CAPABILITY_ALLOWED_OPS.contains(op)) {
+            if (!schemaPermittedOps.contains(op)) {
                 throw new SecurityException(
-                        "STREAM_CERT_SCOPE_FORBIDDEN: cert allowed_ops contains non-stream op '" + op + "'");
+                        "STREAM_CERT_SCOPE_FORBIDDEN: cert allowed_ops contains disallowed op '" + op + "' for " + schema);
             }
             if (normCmd.equals(op)) {
                 grantsCmd = true;
@@ -2155,9 +2188,9 @@ public final class ChaosEnvelopeVerifier {
             long tsMs
     ) throws Exception {
         String normCmd = cmd == null ? "" : cmd.trim();
-        if (!STREAM_CAPABILITY_ALLOWED_OPS.contains(normCmd)) {
+        if (!PEER_CAPABILITY_ALLOWED_OPS_V2.contains(normCmd)) {
             throw new SecurityException(
-                    "STREAM_CERT_SCOPE_FORBIDDEN: cannot sign stream_pop for non-stream cmd '" + normCmd + "'");
+                    "STREAM_CERT_SCOPE_FORBIDDEN: cannot sign stream_pop for disallowed cmd '" + normCmd + "'");
         }
         if (devicePrivKey == null || deviceSpkiDer == null || deviceSpkiDer.length == 0) {
             throw new IllegalArgumentException("devicePrivKey and deviceSpkiDer required");
