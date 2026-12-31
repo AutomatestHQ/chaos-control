@@ -81,6 +81,8 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private static final int MAX_FRAME_B64_CHARS = 2 * 1024 * 1024;
     private static final int MAX_DECODE_DIM = 1920;
+    private static final int REQ_CODE_PICK_UPLOAD_FILE = 4101;
+    private static final long FILE_RPC_TIMEOUT_MS = 20_000L;
     private static final long LONG_PRESS_TIMEOUT_MS = 550L;
     private static final long CERT_PROVISION_TIMEOUT_MS = 10_000L;
     private static final long STREAM_START_TIMEOUT_MS = 10_000L;
@@ -94,6 +96,22 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService decodeExec = Executors.newSingleThreadExecutor();
+    private final ExecutorService fileExec = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<JSONObject>> pendingFileResponses =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final AtomicLong fileReqSeq = new AtomicLong(0L);
+    private final AtomicBoolean fileTransferCancelled = new AtomicBoolean(false);
+    private final AtomicBoolean fileTransferInFlight = new AtomicBoolean(false);
+    private volatile java.util.concurrent.CompletableFuture<JSONObject> activeFileRpcFuture = null;
+    private volatile String activeFileTransferId = "";
+    private volatile String currentRemoteFileDir = "";
+    private volatile Runnable lastFileTransferRetry = null;
+    private TextView filesPathView;
+    private TextView filesStatusView;
+    private android.widget.ProgressBar filesProgressBar;
+    private Button filesCancelBtn;
+    private Button filesRetryBtn;
+    private LinearLayout filesListContainer;
     private final AtomicBoolean decodeInFlight = new AtomicBoolean(false);
     private final AtomicLong secureSurfaceEpoch = new AtomicLong(0L);
     private final List<Button> neutralButtons = new ArrayList<>();
@@ -363,11 +381,17 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
 
     @Override
     protected void onDestroy() {
+        cancelActiveFileTransfer();
+        for (java.util.concurrent.CompletableFuture<JSONObject> f : pendingFileResponses.values()) {
+            f.cancel(true);
+        }
+        pendingFileResponses.clear();
         dismissOpenDialogs();
         retryAction.detach();
         activeRetryToken = -1L;
         uiHandler.removeCallbacksAndMessages(null);
         decodeExec.shutdownNow();
+        fileExec.shutdownNow();
         if (frameView != null) {
             frameView.setImageDrawable(null);
         }
@@ -832,19 +856,704 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
     }
 
     /**
-     * Hook for Cross-OS E2EE Bidirectional File Transfer (#410).
+     * Cross-OS E2EE Bidirectional File Transfer bottom sheet (#410):
+     * Android SAF upload (`ACTION_OPEN_DOCUMENT`) + remote directory browser (`file.list`) +
+     * chunked AES-256-GCM download with SHA-256 verification to `Downloads/ChaosControl`,
+     * Caliber v2.1 `tabular-nums` progress bar, Cancel, and Retry.
      */
     private void showFilesBottomSheet() {
         if (isFinishing() || isDestroyed()) {
             return;
         }
         performMirrorHaptic(filesBtn, CaliberAsyncAction.HapticCue.LIGHT_TAP);
+        final ThemePalette p = currentPalette();
+        final CaliberComponentKit.Tokens tokens = CaliberComponentKit.tokens(p.dark);
+        final int fittsMinPx = dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP);
+        final Context dialogCtx = createThemedDialogContext(p);
+
+        LinearLayout content = new LinearLayout(dialogCtx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), dp(8), dp(16), dp(12));
+
+        // Header action row: Up + Upload (SAF) + Refresh
+        LinearLayout actionsRow = new LinearLayout(dialogCtx);
+        actionsRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionsRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        Button upBtn = makeKeyChip(dialogCtx, p, fittsMinPx, "↑ Up", v -> navigateRemoteParentDir());
+        LinearLayout.LayoutParams parentLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, fittsMinPx);
+        parentLp.setMarginEnd(dp(6));
+        upBtn.setLayoutParams(parentLp);
+
+        Button uploadBtn = makeKeyChip(dialogCtx, p, fittsMinPx, "Upload File", v -> launchSafUploadPicker());
+        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(0, fittsMinPx, 1f);
+        upLp.setMarginEnd(dp(6));
+        uploadBtn.setLayoutParams(upLp);
+
+        Button refreshBtn = makeKeyChip(dialogCtx, p, fittsMinPx, "Refresh", v -> requestRemoteFileList(currentRemoteFileDir));
+        LinearLayout.LayoutParams rfLp = new LinearLayout.LayoutParams(0, fittsMinPx, 1f);
+        refreshBtn.setLayoutParams(rfLp);
+
+        actionsRow.addView(upBtn);
+        actionsRow.addView(uploadBtn);
+        actionsRow.addView(refreshBtn);
+        content.addView(actionsRow);
+
+        filesPathView = new TextView(dialogCtx);
+        filesPathView.setText(currentRemoteFileDir.isEmpty() ? "~/Downloads" : currentRemoteFileDir);
+        filesPathView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        filesPathView.setTypeface(Typeface.DEFAULT_BOLD);
+        filesPathView.setTextColor(tokens.textSecondary);
+        filesPathView.setSingleLine(true);
+        filesPathView.setEllipsize(android.text.TextUtils.TruncateAt.START);
+        filesPathView.setPaddingRelative(0, dp(8), 0, dp(4));
+        content.addView(filesPathView);
+
+        // Caliber v2.1 live progress & SHA-256 status panel
+        filesStatusView = new TextView(dialogCtx);
+        filesStatusView.setText("Ready • E2EE AES-256-GCM • SHA-256 verified");
+        filesStatusView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        filesStatusView.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
+        filesStatusView.setTextColor(tokens.textPrimary);
+        filesStatusView.setPaddingRelative(0, dp(4), 0, dp(4));
+        content.addView(filesStatusView);
+
+        filesProgressBar = new android.widget.ProgressBar(
+                dialogCtx, null, android.R.attr.progressBarStyleHorizontal);
+        filesProgressBar.setMax(100);
+        filesProgressBar.setProgress(0);
+        filesProgressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(tokens.pillOkFg));
+        filesProgressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(tokens.bgL2Elevated));
+        filesProgressBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(8));
+        pbLp.bottomMargin = dp(6);
+        filesProgressBar.setLayoutParams(pbLp);
+        content.addView(filesProgressBar);
+
+        LinearLayout xferControls = new LinearLayout(dialogCtx);
+        xferControls.setOrientation(LinearLayout.HORIZONTAL);
+        filesCancelBtn = makeKeyChip(dialogCtx, p, fittsMinPx, "Cancel", v -> cancelActiveFileTransfer());
+        filesCancelBtn.setVisibility(View.GONE);
+        filesRetryBtn = makeKeyChip(dialogCtx, p, fittsMinPx, "Retry", v -> {
+            Runnable retry = lastFileTransferRetry;
+            if (retry != null) {
+                retry.run();
+            }
+        });
+        filesRetryBtn.setVisibility(View.GONE);
+        xferControls.addView(filesCancelBtn);
+        xferControls.addView(filesRetryBtn);
+        content.addView(xferControls);
+
+        ScrollView listScroll = new ScrollView(dialogCtx);
+        LinearLayout.LayoutParams lsLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(220));
+        lsLp.topMargin = dp(6);
+        listScroll.setLayoutParams(lsLp);
+
+        filesListContainer = new LinearLayout(dialogCtx);
+        filesListContainer.setOrientation(LinearLayout.VERTICAL);
+        listScroll.addView(filesListContainer);
+        content.addView(listScroll);
+
         final AlertDialog[] dialogRef = new AlertDialog[1];
         AlertDialog.Builder builder = createCaliberDialogBuilder("Files • " + targetNickname, dialogRef);
-        builder.setMessage("Cross-OS E2EE file transfer session ready for " + targetNickname
-                + " (" + formatShortOsBadge(targetPlatform) + ").");
-        builder.setPositiveButton("Close", null);
-        showCaliberDialog(builder.create(), dialogRef);
+        builder.setView(content);
+        builder.setNegativeButton("Close", null);
+        AlertDialog dlg = builder.create();
+        showCaliberDialog(dlg, dialogRef);
+        dlg.setOnDismissListener(d -> {
+            openDialogs.remove(dlg);
+            filesPathView = null;
+            filesStatusView = null;
+            filesProgressBar = null;
+            filesCancelBtn = null;
+            filesRetryBtn = null;
+            filesListContainer = null;
+        });
+        requestRemoteFileList(currentRemoteFileDir);
+    }
+
+    private void navigateRemoteParentDir() {
+        String cur = currentRemoteFileDir == null ? "" : currentRemoteFileDir.trim();
+        if (cur.isEmpty()) {
+            requestRemoteFileList("");
+            return;
+        }
+        String norm = cur.replace('\\', '/');
+        while (norm.length() > 1 && norm.endsWith("/")) {
+            norm = norm.substring(0, norm.length() - 1);
+        }
+        int idx = norm.lastIndexOf('/');
+        if (idx <= 0) {
+            requestRemoteFileList("");
+            return;
+        }
+        requestRemoteFileList(norm.substring(0, idx));
+    }
+
+    private void launchSafUploadPicker() {
+        try {
+            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            pick.addCategory(Intent.CATEGORY_OPENABLE);
+            pick.setType("*/*");
+            startActivityForResult(pick, REQ_CODE_PICK_UPLOAD_FILE);
+        } catch (Throwable t) {
+            updateFilesUi("Upload picker unavailable (" + t.getClass().getSimpleName() + ")", 0, false, false, false);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_CODE_PICK_UPLOAD_FILE && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            final android.net.Uri uri = data.getData();
+            startSafUpload(uri);
+        }
+    }
+
+    private JSONObject sendFileRpcSync(String verb, JSONObject body) throws Exception {
+        String reqId = "ft-" + fileReqSeq.incrementAndGet() + "-" + SystemClock.elapsedRealtime();
+        java.util.concurrent.CompletableFuture<JSONObject> fut = new java.util.concurrent.CompletableFuture<>();
+        pendingFileResponses.put(reqId, fut);
+        activeFileRpcFuture = fut;
+        try {
+            JSONObject msg = ChaosRelayService.buildAuthenticatedFilePayload(
+                    this, verb, canonicalTargetHost(), generationEpoch, reqId, body);
+            boolean sent = ChaosRelayService.sendStreamMessageAsync(msg);
+            if (!sent) {
+                throw new IllegalStateException("RelayOffline");
+            }
+            JSONObject resp = fut.get(FILE_RPC_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
+            return resp != null ? resp : new JSONObject().put("ok", false).put("error_code", "FILE_TRANSFER_TIMEOUT");
+        } catch (java.util.concurrent.CancellationException cancelled) {
+            throw new IllegalStateException(FileTransferClient.ERR_CANCELLED);
+        } finally {
+            if (activeFileRpcFuture == fut) {
+                activeFileRpcFuture = null;
+            }
+            pendingFileResponses.remove(reqId);
+        }
+    }
+
+    private void sendFileCancelBestEffort(String transferId) {
+        if (transferId == null || transferId.trim().isEmpty()) {
+            return;
+        }
+        final String cleanTid = transferId.trim();
+        Thread cancelThread = new Thread(() -> {
+            try {
+                String reqId = "ft-cancel-" + fileReqSeq.incrementAndGet() + "-" + SystemClock.elapsedRealtime();
+                JSONObject msg = ChaosRelayService.buildAuthenticatedFilePayload(
+                        LiveScreenMirrorActivity.this,
+                        "file.cancel",
+                        canonicalTargetHost(),
+                        generationEpoch,
+                        reqId,
+                        new JSONObject().put("transfer_id", cleanTid));
+                ChaosRelayService.sendStreamMessageAsync(msg);
+            } catch (Throwable ignored) {
+            }
+        }, "chaos-file-cancel");
+        cancelThread.setDaemon(true);
+        cancelThread.start();
+    }
+
+    private void requestRemoteFileList(final String remotePath) {
+        requestRemoteFileList(remotePath, false);
+    }
+
+    private void requestRemoteFileList(final String remotePath, final boolean preserveStatusBanner) {
+        if (!preserveStatusBanner) {
+            updateFilesUi("Loading remote directory...", 0, false, false, false);
+        }
+        fileExec.execute(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                if (remotePath != null && !remotePath.trim().isEmpty()) {
+                    body.put("path", remotePath.trim());
+                }
+                JSONObject res = sendFileRpcSync("file.list", body);
+                if (!res.optBoolean("ok", false)) {
+                    String errCode = CaliberAsyncAction.redactErrorCode(res.optString("error_code", "FILE_LIST_FAILED"));
+                    lastFileTransferRetry = () -> requestRemoteFileList(remotePath, false);
+                    updateFilesUi("Browse failed " + errCode, 0, false, false, true);
+                    return;
+                }
+                final String listedPath = res.optString("path", "~/Downloads");
+                currentRemoteFileDir = listedPath;
+                final JSONArray entries = res.optJSONArray("entries");
+                uiHandler.post(() -> renderRemoteFileEntries(listedPath, entries, preserveStatusBanner));
+            } catch (Throwable t) {
+                String err = CaliberAsyncAction.redactErrorCode(t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                lastFileTransferRetry = () -> requestRemoteFileList(remotePath, false);
+                updateFilesUi("Browse failed " + err, 0, false, false, true);
+            }
+        });
+    }
+
+    private void renderRemoteFileEntries(String listedPath, JSONArray entries, boolean preserveStatusBanner) {
+        if (filesListContainer == null || isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (filesPathView != null) {
+            filesPathView.setText(listedPath);
+        }
+        filesListContainer.removeAllViews();
+        final ThemePalette p = currentPalette();
+        final int fittsMinPx = dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP);
+        final Context rowCtx = filesListContainer.getContext();
+
+        if (entries == null || entries.length() == 0) {
+            TextView empty = new TextView(rowCtx);
+            empty.setText("Folder is empty. Tap Upload File to send a file.");
+            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            empty.setTextColor(p.textSecondary);
+            empty.setPadding(dp(8), dp(12), dp(8), dp(12));
+            filesListContainer.addView(empty);
+            if (!preserveStatusBanner) {
+                updateFilesUi("Ready • 0 items", 0, false, false, false);
+            }
+            return;
+        }
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject ent = entries.optJSONObject(i);
+            if (ent == null) {
+                continue;
+            }
+            final String name = ent.optString("name", "");
+            final String path = ent.optString("path", "");
+            final boolean isDir = ent.optBoolean("is_dir", false);
+            final long size = ent.optLong("size", 0L);
+            String label = isDir
+                    ? ("▸ " + name + "/")
+                    : (name + "  •  " + FileTransferClient.formatHumanBytes(size));
+            Button rowBtn = makeKeyChip(rowCtx, p, fittsMinPx, label, v -> {
+                if (isDir) {
+                    requestRemoteFileList(path);
+                } else {
+                    startRemoteDownload(path, name);
+                }
+            });
+            rowBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            rowBtn.setSingleLine(true);
+            rowBtn.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            rowBtn.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, fittsMinPx);
+            rlp.bottomMargin = dp(4);
+            rowBtn.setLayoutParams(rlp);
+            filesListContainer.addView(rowBtn);
+        }
+        if (!preserveStatusBanner) {
+            updateFilesUi("Ready • " + entries.length() + " items (tap file to download)", 0, false, false, false);
+        }
+    }
+
+    private void startSafUpload(final android.net.Uri uri) {
+        if (!fileTransferInFlight.compareAndSet(false, true)) {
+            updateFilesUi("Transfer already in progress • wait or cancel first", 0, true, true, false);
+            return;
+        }
+        lastFileTransferRetry = () -> startSafUpload(uri);
+        fileTransferCancelled.set(false);
+        updateFilesUi("Preparing encrypted upload...", 0, true, true, false);
+        fileExec.execute(() -> {
+            String transferId = "";
+            boolean committed = false;
+            try {
+                byte[] e2eeKey = ChaosConfigStore.get(LiveScreenMirrorActivity.this).e2eeKeyBytesOrNull();
+                if (e2eeKey == null || e2eeKey.length != 32) {
+                    updateFilesUi("Upload blocked [E2EE_REQUIRED]", 0, false, false, true);
+                    return;
+                }
+                String displayName = querySafDisplayName(uri);
+                String safeName = FileTransferClient.validateUploadFilename(displayName);
+                if (safeName == null) {
+                    updateFilesUi("Upload blocked [PATH_FORBIDDEN]", 0, false, false, false);
+                    return;
+                }
+                // Pass 1: streaming SHA-256 + byte count (zero full-file heap allocation)
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                long totalBytes = 0L;
+                try (java.io.InputStream is = getContentResolver().openInputStream(uri)) {
+                    if (is == null) {
+                        throw new IllegalStateException("Cannot open selected document");
+                    }
+                    byte[] tmp = new byte[32768];
+                    int n;
+                    while ((n = is.read(tmp)) >= 0) {
+                        if (fileTransferCancelled.get()) {
+                            updateFilesUi("Upload cancelled", 0, false, false, false);
+                            return;
+                        }
+                        if (n == 0) {
+                            continue;
+                        }
+                        totalBytes += n;
+                        if (totalBytes > FileTransferClient.DEFAULT_MAX_FILE_SIZE_BYTES) {
+                            throw new IllegalStateException(FileTransferClient.ERR_SIZE_LIMIT_EXCEEDED);
+                        }
+                        md.update(tmp, 0, n);
+                    }
+                }
+                byte[] dig = md.digest();
+                StringBuilder shaSb = new StringBuilder(64);
+                for (byte b : dig) {
+                    shaSb.append(String.format(Locale.US, "%02x", b & 0xFF));
+                }
+                String shaHex = shaSb.toString();
+                if (fileTransferCancelled.get()) {
+                    updateFilesUi("Upload cancelled", 0, false, false, false);
+                    return;
+                }
+                JSONObject initRes = sendFileRpcSync("file.upload.init", new JSONObject()
+                        .put("filename", safeName)
+                        .put("size", totalBytes)
+                        .put("sha256", shaHex));
+                if (!initRes.optBoolean("ok", false)) {
+                    String err = CaliberAsyncAction.redactErrorCode(initRes.optString("error_code", "UPLOAD_INIT_FAILED"));
+                    updateFilesUi("Upload failed " + err, 0, false, false, true);
+                    return;
+                }
+                transferId = initRes.optString("transfer_id", "");
+                activeFileTransferId = transferId;
+                if (fileTransferCancelled.get()) {
+                    sendFileCancelBestEffort(transferId);
+                    updateFilesUi("Upload cancelled", 0, false, false, false);
+                    return;
+                }
+                int chunkSize = Math.max(1024, Math.min(FileTransferClient.MAX_CHUNK_RAW_BYTES,
+                        initRes.optInt("chunk_size", FileTransferClient.MAX_CHUNK_RAW_BYTES)));
+                int seq = 0;
+                long sentBytes = 0L;
+                // Pass 2: stream chunks directly from SAF InputStream
+                if (totalBytes > 0L) {
+                    byte[] chunkBuf = new byte[chunkSize];
+                    try (java.io.InputStream is = getContentResolver().openInputStream(uri)) {
+                        if (is == null) {
+                            throw new IllegalStateException("Cannot reopen selected document");
+                        }
+                        while (sentBytes < totalBytes) {
+                            if (fileTransferCancelled.get()) {
+                                sendFileCancelBestEffort(transferId);
+                                updateFilesUi("Upload cancelled", 0, false, false, false);
+                                return;
+                            }
+                            int want = (int) Math.min((long) chunkSize, totalBytes - sentBytes);
+                            int filled = 0;
+                            while (filled < want) {
+                                int r = is.read(chunkBuf, filled, want - filled);
+                                if (r < 0) {
+                                    break;
+                                }
+                                filled += r;
+                            }
+                            if (filled <= 0) {
+                                throw new IllegalStateException("HASH_MISMATCH");
+                            }
+                            byte[] slice = (filled == chunkBuf.length)
+                                    ? chunkBuf
+                                    : java.util.Arrays.copyOf(chunkBuf, filled);
+                            FileTransferClient.EncryptedChunk enc =
+                                    FileTransferClient.encryptChunk(e2eeKey, transferId, seq, slice);
+                            JSONObject cres = sendFileRpcSync("file.upload.chunk", new JSONObject()
+                                    .put("transfer_id", transferId)
+                                    .put("seq", seq)
+                                    .put("e2ee_alg", enc.e2eeAlg)
+                                    .put("e2ee_nonce_b64", enc.nonceB64)
+                                    .put("e2ee_ciphertext_b64", enc.ciphertextB64)
+                                    .put("chunk_sha256", enc.chunkSha256));
+                            if (!cres.optBoolean("ok", false)) {
+                                sendFileCancelBestEffort(transferId);
+                                String err = CaliberAsyncAction.redactErrorCode(
+                                        cres.optString("error_code", "UPLOAD_CHUNK_FAILED"));
+                                updateFilesUi("Upload failed " + err, 0, false, false, true);
+                                return;
+                            }
+                            sentBytes += filled;
+                            seq++;
+                            int pct = (int) ((sentBytes * 100L) / totalBytes);
+                            updateFilesUi("Uploading • " + FileTransferClient.formatProgressLabel(sentBytes, totalBytes),
+                                    pct, true, true, false);
+                        }
+                    }
+                }
+                if (fileTransferCancelled.get()) {
+                    sendFileCancelBestEffort(transferId);
+                    updateFilesUi("Upload cancelled", 0, false, false, false);
+                    return;
+                }
+                JSONObject commitRes = sendFileRpcSync("file.upload.commit", new JSONObject()
+                        .put("transfer_id", transferId)
+                        .put("sha256", shaHex));
+                committed = true;
+                activeFileTransferId = "";
+                if (!commitRes.optBoolean("ok", false)) {
+                    String err = CaliberAsyncAction.redactErrorCode(commitRes.optString("error_code", "HASH_MISMATCH"));
+                    updateFilesUi("Commit failed " + err, 0, false, false, true);
+                    return;
+                }
+                updateFilesUi("Uploaded " + safeName + " • SHA-256 verified", 100, true, false, false);
+                requestRemoteFileList(currentRemoteFileDir, true);
+            } catch (Throwable t) {
+                if (!committed && transferId != null && !transferId.isEmpty()) {
+                    sendFileCancelBestEffort(transferId);
+                }
+                activeFileTransferId = "";
+                if (fileTransferCancelled.get() || FileTransferClient.ERR_CANCELLED.equals(t.getMessage())) {
+                    updateFilesUi("Upload cancelled", 0, false, false, false);
+                } else {
+                    String err = CaliberAsyncAction.redactErrorCode(
+                            t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                    updateFilesUi("Upload error " + err, 0, false, false, true);
+                }
+            } finally {
+                activeFileTransferId = "";
+                fileTransferInFlight.set(false);
+            }
+        });
+    }
+
+    private static java.io.File pickUniqueDownloadTarget(java.io.File dropDir, String safeName) {
+        java.io.File candidate = new java.io.File(dropDir, safeName);
+        if (!candidate.exists()) {
+            return candidate;
+        }
+        int dot = safeName.lastIndexOf('.');
+        String stem = dot > 0 ? safeName.substring(0, dot) : safeName;
+        String ext = dot > 0 ? safeName.substring(dot) : "";
+        for (int i = 1; i <= 9999; i++) {
+            java.io.File next = new java.io.File(dropDir, stem + "-" + i + ext);
+            if (!next.exists()) {
+                return next;
+            }
+        }
+        return new java.io.File(dropDir, stem + "-" + System.currentTimeMillis() + ext);
+    }
+
+    private void startRemoteDownload(final String remotePath, final String fileName) {
+        if (!fileTransferInFlight.compareAndSet(false, true)) {
+            updateFilesUi("Transfer already in progress • wait or cancel first", 0, true, true, false);
+            return;
+        }
+        lastFileTransferRetry = () -> startRemoteDownload(remotePath, fileName);
+        fileTransferCancelled.set(false);
+        updateFilesUi("Starting encrypted download...", 0, true, true, false);
+        fileExec.execute(() -> {
+            String transferId = "";
+            boolean verified = false;
+            java.io.File tmpFile = null;
+            try {
+                byte[] e2eeKey = ChaosConfigStore.get(LiveScreenMirrorActivity.this).e2eeKeyBytesOrNull();
+                if (e2eeKey == null || e2eeKey.length != 32) {
+                    updateFilesUi("Download blocked [E2EE_REQUIRED]", 0, false, false, true);
+                    return;
+                }
+                String pathErr = FileTransferClient.sanitizeRemotePathOrError(remotePath);
+                if (pathErr != null) {
+                    updateFilesUi("Download blocked [" + pathErr + "]", 0, false, false, false);
+                    return;
+                }
+                String safeName = FileTransferClient.validateUploadFilename(fileName);
+                if (safeName == null) {
+                    updateFilesUi("Download blocked [PATH_FORBIDDEN]", 0, false, false, false);
+                    return;
+                }
+                JSONObject initRes = sendFileRpcSync("file.download.init", new JSONObject().put("path", remotePath));
+                if (!initRes.optBoolean("ok", false)) {
+                    String err = CaliberAsyncAction.redactErrorCode(initRes.optString("error_code", "DOWNLOAD_INIT_FAILED"));
+                    updateFilesUi("Download failed " + err, 0, false, false, true);
+                    return;
+                }
+                transferId = initRes.optString("transfer_id", "");
+                activeFileTransferId = transferId;
+                if (fileTransferCancelled.get()) {
+                    sendFileCancelBestEffort(transferId);
+                    updateFilesUi("Download cancelled", 0, false, false, false);
+                    return;
+                }
+                long totalSize = initRes.optLong("size", -1L);
+                int totalChunks = initRes.optInt("total_chunks", -1);
+                String expectedSha = initRes.optString("sha256", "");
+                int maxChunksBound = (int) ((FileTransferClient.DEFAULT_MAX_FILE_SIZE_BYTES / 1024L) + 1L);
+                if (totalSize < 0L
+                        || totalSize > FileTransferClient.DEFAULT_MAX_FILE_SIZE_BYTES
+                        || totalChunks < 0
+                        || totalChunks > maxChunksBound) {
+                    sendFileCancelBestEffort(transferId);
+                    updateFilesUi("Download failed [SIZE_LIMIT_EXCEEDED]", 0, false, false, true);
+                    return;
+                }
+
+                java.io.File baseDir = getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS);
+                if (baseDir == null) {
+                    baseDir = getFilesDir();
+                }
+                java.io.File dropDir = new java.io.File(baseDir, "ChaosControl");
+                dropDir.mkdirs();
+                tmpFile = java.io.File.createTempFile(".chaos-dl-", ".part", dropDir);
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                long gotBytes = 0L;
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tmpFile)) {
+                    for (int seq = 0; seq < totalChunks; seq++) {
+                        if (fileTransferCancelled.get()) {
+                            sendFileCancelBestEffort(transferId);
+                            tmpFile.delete();
+                            updateFilesUi("Download cancelled", 0, false, false, false);
+                            return;
+                        }
+                        JSONObject cres = sendFileRpcSync("file.download.chunk", new JSONObject()
+                                .put("transfer_id", transferId)
+                                .put("seq", seq));
+                        if (!cres.optBoolean("ok", false)) {
+                            sendFileCancelBestEffort(transferId);
+                            tmpFile.delete();
+                            String err = CaliberAsyncAction.redactErrorCode(
+                                    cres.optString("error_code", "DOWNLOAD_CHUNK_FAILED"));
+                            updateFilesUi("Download failed " + err, 0, false, false, true);
+                            return;
+                        }
+                        byte[] plain = FileTransferClient.decryptChunk(
+                                e2eeKey,
+                                transferId,
+                                seq,
+                                cres.optString("e2ee_nonce_b64", ""),
+                                cres.optString("e2ee_ciphertext_b64", ""),
+                                cres.optString("chunk_sha256", ""));
+                        if (plain.length > 0) {
+                            if (gotBytes + plain.length > totalSize) {
+                                sendFileCancelBestEffort(transferId);
+                                tmpFile.delete();
+                                updateFilesUi("Download failed [SIZE_LIMIT_EXCEEDED]", 0, false, false, true);
+                                return;
+                            }
+                            fos.write(plain);
+                            md.update(plain);
+                            gotBytes += plain.length;
+                        }
+                        int pct = totalSize == 0L ? 100 : (int) ((gotBytes * 100L) / totalSize);
+                        updateFilesUi("Downloading • " + FileTransferClient.formatProgressLabel(gotBytes, totalSize),
+                                pct, true, true, false);
+                    }
+                    fos.getFD().sync();
+                }
+                if (fileTransferCancelled.get()) {
+                    sendFileCancelBestEffort(transferId);
+                    tmpFile.delete();
+                    updateFilesUi("Download cancelled", 0, false, false, false);
+                    return;
+                }
+                if (gotBytes != totalSize) {
+                    sendFileCancelBestEffort(transferId);
+                    tmpFile.delete();
+                    updateFilesUi("Download failed [HASH_MISMATCH]", 0, false, false, true);
+                    return;
+                }
+                byte[] dig = md.digest();
+                StringBuilder hex = new StringBuilder(64);
+                for (byte b : dig) {
+                    hex.append(String.format(Locale.US, "%02x", b & 0xFF));
+                }
+                String actualSha = hex.toString();
+                JSONObject vres = sendFileRpcSync("file.download.verify", new JSONObject()
+                        .put("transfer_id", transferId)
+                        .put("sha256", actualSha));
+                verified = true;
+                activeFileTransferId = "";
+                boolean shaMatch = java.security.MessageDigest.isEqual(
+                        actualSha.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII),
+                        expectedSha.trim().toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII));
+                if (!vres.optBoolean("ok", false) || !shaMatch) {
+                    tmpFile.delete();
+                    updateFilesUi("Download failed [HASH_MISMATCH]", 0, false, false, true);
+                    return;
+                }
+                java.io.File finalFile = pickUniqueDownloadTarget(dropDir, safeName);
+                if (!tmpFile.renameTo(finalFile)) {
+                    tmpFile.delete();
+                    updateFilesUi("Download save failed [IO_ERROR]", 0, false, false, true);
+                    return;
+                }
+                updateFilesUi("Saved " + finalFile.getName() + " • SHA-256 verified", 100, true, false, false);
+            } catch (Throwable t) {
+                if (!verified && transferId != null && !transferId.isEmpty()) {
+                    sendFileCancelBestEffort(transferId);
+                }
+                activeFileTransferId = "";
+                if (tmpFile != null) {
+                    tmpFile.delete();
+                }
+                if (fileTransferCancelled.get() || FileTransferClient.ERR_CANCELLED.equals(t.getMessage())) {
+                    updateFilesUi("Download cancelled", 0, false, false, false);
+                } else {
+                    String err = CaliberAsyncAction.redactErrorCode(
+                            t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+                    updateFilesUi("Download error " + err, 0, false, false, true);
+                }
+            } finally {
+                activeFileTransferId = "";
+                fileTransferInFlight.set(false);
+            }
+        });
+    }
+
+    private void cancelActiveFileTransfer() {
+        fileTransferCancelled.set(true);
+        final String tid = activeFileTransferId;
+        activeFileTransferId = "";
+        java.util.concurrent.CompletableFuture<JSONObject> activeFut = activeFileRpcFuture;
+        if (activeFut != null) {
+            activeFut.cancel(true);
+        }
+        sendFileCancelBestEffort(tid);
+        updateFilesUi("Cancelling transfer...", 0, false, false, false);
+    }
+
+    private String querySafDisplayName(android.net.Uri uri) {
+        try (android.database.Cursor cursor = getContentResolver().query(uri, null, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String name = cursor.getString(idx);
+                    if (name != null && !name.trim().isEmpty()) {
+                        return name.trim();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        String last = uri.getLastPathSegment();
+        return last == null ? "upload.bin" : last;
+    }
+
+    private void updateFilesUi(
+            final String status,
+            final int progressPct,
+            final boolean showBar,
+            final boolean showCancel,
+            final boolean showRetry
+    ) {
+        uiHandler.post(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (filesStatusView != null) {
+                filesStatusView.setText(status == null ? "" : status);
+            }
+            if (filesProgressBar != null) {
+                filesProgressBar.setVisibility(showBar ? View.VISIBLE : View.GONE);
+                filesProgressBar.setProgress(Math.max(0, Math.min(100, progressPct)));
+            }
+            if (filesCancelBtn != null) {
+                filesCancelBtn.setVisibility(showCancel ? View.VISIBLE : View.GONE);
+            }
+            if (filesRetryBtn != null) {
+                filesRetryBtn.setVisibility(showRetry ? View.VISIBLE : View.GONE);
+            }
+        });
     }
 
     private void showKeyboardAndSpecialKeysDialog() {
@@ -2116,6 +2825,25 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
             return;
         }
         final String msgType = msg.optString("type", "");
+        if ("file.response".equals(msgType)) {
+            JSONObject filePayload = msg.optJSONObject("payload");
+            final String fileMsgHost = OwnerPolicy.resolveAuthoritativeStreamHost(
+                    msg.optString("src_device_id", ""),
+                    msg.optString("host_device_id", ""),
+                    filePayload != null ? filePayload.optString("host_device_id", "") : "");
+            if (!OwnerPolicy.isMatchingStreamHost(fileMsgHost, targetDeviceId, targetNickname)) {
+                return;
+            }
+            String reqId = msg.optString("request_id", "");
+            if (filePayload == null) {
+                filePayload = msg;
+            }
+            java.util.concurrent.CompletableFuture<JSONObject> waiter = pendingFileResponses.remove(reqId);
+            if (waiter != null) {
+                waiter.complete(filePayload);
+            }
+            return;
+        }
         if ("stream.cert_response".equals(msgType)) {
             final boolean certOk = msg.optBoolean("ok", false);
             final boolean certVerified = msg.optBoolean("cert_verified", false);

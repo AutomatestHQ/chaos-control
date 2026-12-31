@@ -506,6 +506,19 @@ _input_takeover_mod = _load_sibling_module("chaos_desktop_input_takeover", "inpu
 _acp_mux_mod = _load_sibling_module("chaos_desktop_acp_worker_mux", "acp_worker_mux.py")
 _sandbox_mod = _load_sibling_module("chaos_desktop_sandbox_runner", "sandbox_runner.py")
 _stream_backend_mod = _load_sibling_module("chaos_desktop_stream_backend", "desktop_stream_backend.py")
+_file_transfer_mod = _load_sibling_module("chaos_file_transfer_backend", "file_transfer_backend.py")
+_FILE_TRANSFER_VERBS: frozenset[str] = frozenset(
+    {
+        "file.list",
+        "file.upload.init",
+        "file.upload.chunk",
+        "file.upload.commit",
+        "file.download.init",
+        "file.download.chunk",
+        "file.download.verify",
+        "file.cancel",
+    }
+)
 
 _CORE_MOD_CACHE: dict[str, Any] = {}
 _MAX_MIRROR_VIEWERS = 32
@@ -2076,6 +2089,7 @@ class DesktopRelayWsClient:
 
         dispatch_msg = dict(msg)
         dispatch_msg.pop("_verified_viewer_spki_sha256", None)
+        dispatch_msg.pop("_verified_target_host", None)
         env_v3 = (
             msg.get("chaos_envelope_v3")
             if isinstance(msg.get("chaos_envelope_v3"), dict)
@@ -2115,6 +2129,7 @@ class DesktopRelayWsClient:
                     "verified": verified,
                     "auth_kind": "envelope_v3",
                     "dispatch_msg": dispatch_msg,
+                    "signed_task_dict": dict(task_dict) if isinstance(task_dict, dict) else {},
                 }
             except Exception as exc:
                 return {
@@ -2205,11 +2220,12 @@ class DesktopRelayWsClient:
                 else:
                     env_min_epoch = int(raw_env_epoch)
                 eff_min_cert_epoch = max(1, reg_min_epoch, env_min_epoch)
+                eff_expected_cmd = "stream.input" if mtype in _FILE_TRANSFER_VERBS else mtype
                 peer_res = verify_peer_fn(
                     cert=peer_cert,
                     pop=peer_pop,
                     owner_spki_pem=_spki_b64_to_pem(self.daemon.vault["owner_pub_spki_b64"]),
-                    expected_cmd=mtype,
+                    expected_cmd=eff_expected_cmd,
                     expected_host=expected_host_val,
                     revoked_spkis=revoked_snap,
                     replay_cache=self.daemon._stream_pop_replay_cache,
@@ -2228,6 +2244,7 @@ class DesktopRelayWsClient:
                 )
                 if verified_spki:
                     dispatch_msg["_verified_viewer_spki_sha256"] = verified_spki
+                dispatch_msg["_verified_target_host"] = expected_host_val
                 return {
                     "ok": True,
                     "verified": True,
@@ -2698,6 +2715,92 @@ class DesktopRelayWsClient:
                             "payload": stream_res,
                         },
                     )
+                elif mtype in _FILE_TRANSFER_VERBS:
+                    relay_src_id = (
+                        str(getattr(self, "_relay_device_id", "") or "").strip()
+                        or f"slot:desktop:{self.daemon.nickname}"
+                    )
+                    auth_check = await self.daemon._run_on_exec_thread(
+                        self._verify_stream_message_sync, mtype, msg
+                    )
+                    if not auth_check.get("ok"):
+                        file_res: dict[str, Any] = {
+                            "ok": False,
+                            "cmd": mtype,
+                            "error_code": str(auth_check.get("error_code") or "ENVELOPE_VERIFICATION_FAILED"),
+                            "error": str(auth_check.get("error") or "File transfer auth verification failed"),
+                        }
+                    else:
+                        dispatch_msg = dict(auth_check.get("dispatch_msg") or msg)
+                        verified_ft = bool(auth_check.get("verified"))
+                        auth_kind = str(auth_check.get("auth_kind") or "")
+                        if not verified_ft:
+                            file_res = {
+                                "ok": False,
+                                "cmd": mtype,
+                                "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                                "error": "Signed ChaosEnvelope v3 or PeerStreamCapabilityCert required for file transfer",
+                            }
+                        elif auth_kind == "envelope_v3":
+                            signed_task = auth_check.get("signed_task_dict")
+                            signed_params = dict(signed_task) if isinstance(signed_task, dict) else {}
+                            if str(signed_params.get("cmd") or "").strip().lower() != mtype:
+                                file_res = {
+                                    "ok": False,
+                                    "cmd": mtype,
+                                    "error_code": "ENVELOPE_CMD_MISMATCH",
+                                    "error": "Signed envelope cmd does not match outer file transfer verb",
+                                }
+                            else:
+                                file_res = await self.daemon._run_on_exec_thread(
+                                    lambda: self.daemon.handle_file_transfer_command(
+                                        mtype, signed_params, owner_spki="envelope_v3:owner"
+                                    )
+                                )
+                        elif auth_kind == "peer_stream_cert":
+                            owner_spki = str(dispatch_msg.get("_verified_viewer_spki_sha256") or "").strip().lower()
+                            if not owner_spki:
+                                file_res = {
+                                    "ok": False,
+                                    "cmd": mtype,
+                                    "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                                    "error": "Verified viewer SPKI required for peer_stream_cert file transfer",
+                                }
+                            elif not self.daemon.verify_file_transfer_request_mac(
+                                mtype,
+                                dispatch_msg,
+                                viewer_spki_sha256=owner_spki,
+                                target_host=str(dispatch_msg.get("_verified_target_host") or relay_src_id),
+                            ):
+                                file_res = {
+                                    "ok": False,
+                                    "cmd": mtype,
+                                    "error_code": "FILE_REQ_MAC_INVALID",
+                                    "error": "File transfer request MAC missing or invalid for authenticated peer",
+                                }
+                            else:
+                                file_res = await self.daemon._run_on_exec_thread(
+                                    lambda: self.daemon.handle_file_transfer_command(
+                                        mtype, dispatch_msg, owner_spki=owner_spki
+                                    )
+                                )
+                        else:
+                            file_res = {
+                                "ok": False,
+                                "cmd": mtype,
+                                "error_code": "UNLEASED_MUTATION_FORBIDDEN",
+                                "error": "Unsupported authentication kind for file transfer",
+                            }
+                    await self._send_json(
+                        writer,
+                        {
+                            "type": "file.response",
+                            "src_device_id": relay_src_id,
+                            "dst_device_id": str(msg.get("src_device_id") or ""),
+                            "request_id": str(msg.get("request_id") or ""),
+                            "payload": file_res,
+                        },
+                    )
         finally:
             self.connected = False
             self._handshake_done = False
@@ -3162,6 +3265,11 @@ class StandaloneDesktopDaemon:
                     else None
                 ),
             )
+        self.file_transfer_backend: Any = (
+            _file_transfer_mod.DesktopFileTransferBackend()
+            if _file_transfer_mod is not None
+            else None
+        )
         self._session_index: Any = None
         self._session_index_path: Path | None = None
         self._exec_pool_closed: bool = False
@@ -3692,6 +3800,59 @@ class StandaloneDesktopDaemon:
                 }
         return {"ok": False, "cmd": cmd, "error_code": "UNKNOWN_MIRROR_CMD"}
 
+    def verify_file_transfer_request_mac(
+        self,
+        verb: str,
+        params: dict[str, Any],
+        *,
+        viewer_spki_sha256: str,
+        target_host: str,
+    ) -> bool:
+        """Verify domain-separated HMAC-SHA256 binding file verb, target, viewer SPKI, and request fields."""
+        if _file_transfer_mod is None:
+            return False
+        ftc = getattr(_file_transfer_mod, "ftc", None)
+        e2ee_key = self.vault.get("e2ee_master_key")
+        if ftc is None or not isinstance(e2ee_key, (bytes, bytearray)) or len(e2ee_key) != 32:
+            return False
+        return bool(
+            ftc.verify_file_request_mac(
+                bytes(e2ee_key),
+                params.get("file_req_mac"),
+                verb=verb,
+                target_host=target_host,
+                viewer_spki_sha256=viewer_spki_sha256,
+                request_id=str(params.get("request_id") or ""),
+                transfer_id=str(params.get("transfer_id") or ""),
+                seq="" if params.get("seq") is None else params.get("seq"),
+                path=str(params.get("path") or ""),
+                filename=str(params.get("filename") or ""),
+                size="" if params.get("size") is None else params.get("size"),
+                sha256=str(params.get("sha256") or ""),
+                chunk_sha256=str(params.get("chunk_sha256") or ""),
+            )
+        )
+
+    def handle_file_transfer_command(
+        self,
+        cmd: str,
+        params: dict[str, Any] | None = None,
+        *,
+        owner_spki: str = "",
+    ) -> dict[str, Any]:
+        """Handle authenticated cross-OS E2EE `file.*` commands (#410)."""
+        if self.file_transfer_backend is None:
+            return {
+                "ok": False,
+                "cmd": str(cmd or ""),
+                "error_code": "FILE_TRANSFER_UNAVAILABLE",
+                "error": "Desktop file transfer backend is not installed",
+            }
+        e2ee_key = self.vault.get("e2ee_master_key")
+        return self.file_transfer_backend.handle_command(
+            cmd, params or {}, e2ee_key=e2ee_key, owner_spki=owner_spki
+        )
+
     def start_worker_mux(self) -> dict[str, Any]:
         """Start the zero-port ACP multiplexer runtime used by live daemon turns (idempotent)."""
         if self.acp_mux_started and getattr(self, "acp_mux_runtime", None) is not None:
@@ -3845,6 +4006,11 @@ class StandaloneDesktopDaemon:
                 sess_idx.close()
             except Exception as exc:
                 _log_diag("close_session_index", exc)
+        if self.file_transfer_backend is not None and callable(getattr(self.file_transfer_backend, "close_all", None)):
+            try:
+                self.file_transfer_backend.close_all()
+            except Exception as exc:
+                _log_diag("close_file_transfer_backend", exc)
         for obj in (self._stream_capturer, self._stream_input_injector, self.guide_hud, self.shaft_client):
             close_fn = getattr(obj, "close", None) if obj is not None else None
             if callable(close_fn):

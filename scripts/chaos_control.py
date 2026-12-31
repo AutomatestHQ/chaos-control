@@ -5718,7 +5718,214 @@ def build_parser() -> argparse.ArgumentParser:
     p_vapk.add_argument("--expected-version", default="", help="Optional expected CalVer versionName")
     p_vapk.add_argument("--expected-version-code", type=int, default=None, help="Optional expected Android versionCode")
     p_vapk.add_argument("--json", action="store_true", help="Output JSON verification receipt")
+
+    p_file = sub.add_parser(
+        "file",
+        help="Cross-OS E2EE bidirectional file transfer (list, upload, download) (#410).",
+    )
+    file_sub = p_file.add_subparsers(dest="file_action", required=True)
+
+    p_flist = file_sub.add_parser("list", help="List files inside an approved remote transfer root.")
+    p_flist.add_argument("--target", default="desktop", help="Target peer nickname or device_id")
+    p_flist.add_argument("--path", default="", help="Remote directory path (default ~/Downloads)")
+    p_flist.add_argument("--local-root", default="", help="Optional local approved root for direct/loopback execution")
+    p_flist.add_argument("--json", action="store_true", help="Output raw JSON response")
+
+    p_fup = file_sub.add_parser("upload", help="Upload a local file via E2EE AES-256-GCM chunks with SHA-256 commit.")
+    p_fup.add_argument("--target", default="desktop", help="Target peer nickname or device_id")
+    p_fup.add_argument("--src", required=True, help="Local source file path")
+    p_fup.add_argument("--dst", default="", help="Optional remote destination path (default ~/Downloads/ChaosControl/<name>)")
+    p_fup.add_argument("--local-root", default="", help="Optional local approved root for direct/loopback execution")
+    p_fup.add_argument("--json", action="store_true", help="Output raw JSON receipt")
+
+    p_fdn = file_sub.add_parser("download", help="Download a remote file via E2EE AES-256-GCM chunks with SHA-256 verify.")
+    p_fdn.add_argument("--target", default="desktop", help="Target peer nickname or device_id")
+    p_fdn.add_argument("--remote", required=True, help="Remote source file path inside approved roots")
+    p_fdn.add_argument("--dst", required=True, help="Local destination file path")
+    p_fdn.add_argument("--local-root", default="", help="Optional local approved root for direct/loopback execution")
+    p_fdn.add_argument("--json", action="store_true", help="Output raw JSON receipt")
     return p
+
+
+def cmd_file(args: argparse.Namespace) -> int:
+    """Execute `chaos-control file {list, upload, download}` (#410)."""
+    import hashlib
+    import importlib.util
+    import os
+    import secrets
+    import tempfile
+
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from core import file_transfer_contract as ftc
+
+    backend_path = repo_root / "desktop-agent" / "file_transfer_backend.py"
+    spec = importlib.util.spec_from_file_location("chaos_cli_file_transfer_backend", str(backend_path))
+    if spec is None or spec.loader is None:
+        print(json.dumps({"ok": False, "error_code": "BACKEND_MISSING", "error": "file_transfer_backend.py missing"}))
+        return 1
+    backend_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = backend_mod
+    spec.loader.exec_module(backend_mod)
+
+    local_root = str(getattr(args, "local_root", "") or "").strip()
+    if not local_root:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error_code": "LOCAL_ROOT_REQUIRED",
+                    "error": (
+                        "Provide --local-root <dir> for local loopback file transfer or run through "
+                        "an active Chaos Control desktop/mobile relay session."
+                    ),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 1
+    approved_roots = [Path(local_root)]
+    drop_dir = Path(local_root) / "ChaosControl"
+    backend = backend_mod.DesktopFileTransferBackend(approved_roots=approved_roots, default_upload_dir=drop_dir)
+    e2ee_key = secrets.token_bytes(32)
+    try:
+        action = args.file_action
+        if action == "list":
+            res = backend.handle_command("file.list", {"path": getattr(args, "path", "")})
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0 if res.get("ok") else 1
+
+        if action == "upload":
+            src = Path(args.src)
+            try:
+                src_fd, src_st = ftc.open_regular_nofollow_read(src, [src.parent.resolve()])
+            except ftc.FileTransferPolicyError as exc:
+                print(json.dumps({"ok": False, "error_code": exc.code, "error": str(exc)}, indent=2, sort_keys=True))
+                return 1
+            try:
+                if src_st.st_size > ftc.DEFAULT_MAX_FILE_SIZE_BYTES:
+                    err = {"ok": False, "error_code": ftc.ERR_SIZE_LIMIT_EXCEEDED, "error": "Source file exceeds maximum transfer size"}
+                    print(json.dumps(err, indent=2, sort_keys=True))
+                    return 1
+                hasher = hashlib.sha256()
+                total_read = 0
+                while True:
+                    block = os.read(src_fd, ftc.MAX_CHUNK_RAW_BYTES)
+                    if not block:
+                        break
+                    total_read += len(block)
+                    if total_read > ftc.DEFAULT_MAX_FILE_SIZE_BYTES:
+                        err = {"ok": False, "error_code": ftc.ERR_SIZE_LIMIT_EXCEEDED, "error": "Source file exceeds maximum transfer size"}
+                        print(json.dumps(err, indent=2, sort_keys=True))
+                        return 1
+                    hasher.update(block)
+                sha_hex = hasher.hexdigest()
+                init_params: dict[str, Any] = {"size": total_read, "sha256": sha_hex, "filename": src.name}
+                if str(getattr(args, "dst", "") or "").strip():
+                    init_params["path"] = str(args.dst).strip()
+                init_res = backend.handle_command("file.upload.init", init_params)
+                if not init_res.get("ok"):
+                    print(json.dumps(init_res, indent=2, sort_keys=True))
+                    return 1
+                tid = str(init_res["transfer_id"])
+                chunk_size = int(init_res.get("chunk_size") or ftc.MAX_CHUNK_RAW_BYTES)
+                os.lseek(src_fd, 0, os.SEEK_SET)
+                seq = 0
+                sent_bytes = 0
+                while sent_bytes < total_read:
+                    buf = bytearray()
+                    want = min(chunk_size, total_read - sent_bytes)
+                    while len(buf) < want:
+                        part = os.read(src_fd, want - len(buf))
+                        if not part:
+                            break
+                        buf.extend(part)
+                    if not buf:
+                        break
+                    enc = ftc.encrypt_file_chunk(e2ee_key, tid, seq, bytes(buf))
+                    cres = backend.handle_command(
+                        "file.upload.chunk",
+                        {"transfer_id": tid, "seq": seq, **enc},
+                        e2ee_key=e2ee_key,
+                    )
+                    if not cres.get("ok"):
+                        backend.handle_command("file.cancel", {"transfer_id": tid})
+                        print(json.dumps(cres, indent=2, sort_keys=True))
+                        return 1
+                    sent_bytes += len(buf)
+                    seq += 1
+                commit_res = backend.handle_command("file.upload.commit", {"transfer_id": tid, "sha256": sha_hex})
+                print(json.dumps(commit_res, indent=2, sort_keys=True))
+                return 0 if commit_res.get("ok") else 1
+            finally:
+                os.close(src_fd)
+
+        if action == "download":
+            dst = Path(args.dst)
+            if dst.is_symlink() or dst.is_dir():
+                err = {"ok": False, "error_code": "SYMLINK_REFUSED" if dst.is_symlink() else "NOT_REGULAR_FILE", "error": "Destination must not be a symlink or directory"}
+                print(json.dumps(err, indent=2, sort_keys=True))
+                return 1
+            init_res = backend.handle_command("file.download.init", {"path": str(args.remote).strip()})
+            if not init_res.get("ok"):
+                print(json.dumps(init_res, indent=2, sort_keys=True))
+                return 1
+            tid = str(init_res["transfer_id"])
+            total_chunks = int(init_res.get("total_chunks") or 0)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".chaos-dl-", suffix=".part", dir=str(dst.parent))
+            tmp_path = Path(tmp_name)
+            hasher = hashlib.sha256()
+            try:
+                try:
+                    for seq in range(total_chunks):
+                        cres = backend.handle_command(
+                            "file.download.chunk",
+                            {"transfer_id": tid, "seq": seq},
+                            e2ee_key=e2ee_key,
+                        )
+                        if not cres.get("ok"):
+                            backend.handle_command("file.cancel", {"transfer_id": tid})
+                            print(json.dumps(cres, indent=2, sort_keys=True))
+                            return 1
+                        plain = ftc.decrypt_file_chunk(
+                            e2ee_key,
+                            tid,
+                            seq,
+                            str(cres.get("e2ee_nonce_b64") or ""),
+                            str(cres.get("e2ee_ciphertext_b64") or ""),
+                            expected_chunk_sha256=cres.get("chunk_sha256"),
+                        )
+                        if plain:
+                            ftc.write_all(fd, plain)
+                            hasher.update(plain)
+                    try:
+                        os.fsync(fd)
+                    except OSError:
+                        pass
+                finally:
+                    os.close(fd)
+                actual_sha = hasher.hexdigest()
+                vres = backend.handle_command("file.download.verify", {"transfer_id": tid, "sha256": actual_sha})
+                if not vres.get("ok"):
+                    tmp_path.unlink(missing_ok=True)
+                    print(json.dumps(vres, indent=2, sort_keys=True))
+                    return 1
+                os.replace(str(tmp_path), str(dst))
+                ftc.fsync_dir(dst.parent)
+                out = {**vres, "local_path": str(dst)}
+                print(json.dumps(out, indent=2, sort_keys=True))
+                return 0
+            except Exception as exc:
+                tmp_path.unlink(missing_ok=True)
+                backend.handle_command("file.cancel", {"transfer_id": tid})
+                print(json.dumps({"ok": False, "error_code": "DOWNLOAD_FAILED", "error": str(exc)}))
+                return 1
+        return 1
+    finally:
+        backend.close_all()
 
 
 def cmd_verify_apk(args: argparse.Namespace) -> int:
@@ -5745,6 +5952,7 @@ def main(argv: list[str] | None = None) -> int:
         "init-and-seal": cmd_init_and_seal,
         "seal-secondary-mobile": cmd_seal_secondary_mobile,
         "verify-apk": cmd_verify_apk,
+        "file": cmd_file,
         "seal-task": cmd_seal_task,
         "pair-phone": cmd_pair_phone,
         "enroll-desktop": cmd_enroll_desktop,

@@ -183,6 +183,8 @@ RUNTIME_PYTHON_FILES = (
     "core/agent_done_receipt_and_lease_tamper_guard.py",
     "core/vr_dad_copilot_bridge.py",
     "desktop-agent/vr_copilot_relay_bridge.py",
+    "core/file_transfer_contract.py",
+    "desktop-agent/file_transfer_backend.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

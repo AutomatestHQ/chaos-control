@@ -39,6 +39,7 @@ import stat
 import struct
 import sys
 import tempfile
+import collections
 import threading
 import time
 import urllib.error
@@ -8216,6 +8217,18 @@ async def _handle_ws(
                 )
                 if res is not None:
                     await _send_ws_frame_locked(state, writer, 0x1, json.dumps(res).encode("utf-8"))
+            elif mtype in _FILE_TRANSFER_WS_TYPES and authed:
+                res = await _handle_ws_file_transfer_message(
+                    state,
+                    writer,
+                    ws_slot,
+                    msg,
+                    raw_byte_len=len(raw_msg),
+                    authed_device_id=ws_device_id,
+                    ws_nickname=ws_nickname,
+                )
+                if res is not None:
+                    await _send_ws_frame_locked(state, writer, 0x1, json.dumps(res).encode("utf-8"))
     except _WsProtocolError:
         try:
             await _send_ws_frame_locked(state, writer, 0x8, struct.pack("!H", 1002), timeout_s=1.0)
@@ -9202,6 +9215,274 @@ async def _handle_ws_stream_cert_message(
         await _safe_send_ws_json(state, target_w, fwd)
         return None
 
+    return None
+
+
+_FILE_TRANSFER_WS_TYPES: frozenset[str] = frozenset(
+    {
+        "file.list",
+        "file.upload.init",
+        "file.upload.chunk",
+        "file.upload.commit",
+        "file.download.init",
+        "file.download.chunk",
+        "file.download.verify",
+        "file.cancel",
+        "file.response",
+    }
+)
+_MAX_FILE_TRANSFER_FRAME_BYTES: int = 512 * 1024
+_FILE_TRANSFER_RATE_WINDOW_S: float = 10.0
+_FILE_TRANSFER_RATE_MAX_FRAMES: int = 120
+_FILE_TRANSFER_MAX_WRITE_BUF_BYTES: int = 2 * 1024 * 1024
+_FILE_TRANSFER_PENDING_TTL_S: float = 60.0
+_FILE_TRANSFER_MAX_PENDING_REQS: int = 512
+_FILE_TRANSFER_FORBIDDEN_PLAINTEXT_KEYS: frozenset[str] = frozenset({"data", "bytes", "content", "plaintext", "raw"})
+
+
+async def _handle_ws_file_transfer_message(
+    state: RelayState,
+    sender_writer: asyncio.StreamWriter,
+    sender_slot: str,
+    msg: dict[str, Any],
+    *,
+    raw_byte_len: int = 0,
+    authed_device_id: str | None = None,
+    ws_nickname: str = "",
+) -> dict[str, Any] | None:
+    """Zero-knowledge E2EE forwarding for cross-OS `file.*` frames strictly between owner-paired endpoints (#410).
+
+    Never persists file payload bytes to disk or audit logs; enforces bounded frame size,
+    sender identity anti-spoofing, request-bound `file.response` validation, E2EE chunk
+    envelope presence, and per-peer rate/backpressure caps with bounded memory.
+    """
+    mtype = str(msg.get("type") or "").strip()
+    req_id = str(msg.get("request_id") or "").strip()[:128]
+    if raw_byte_len > _MAX_FILE_TRANSFER_FRAME_BYTES:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "SIZE_LIMIT_EXCEEDED",
+                "error": f"File transfer WS frame exceeds {_MAX_FILE_TRANSFER_FRAME_BYTES} bytes",
+            },
+        }
+    resolved_src = (
+        str(authed_device_id or "").strip()
+        or _resolve_stream_sender_device_id(state, sender_writer, sender_slot, ws_nickname)
+    )
+    if not resolved_src:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "ERR_SENDER_IDENTITY_UNBOUND",
+                "error": "Authenticated sender device identity unavailable",
+            },
+        }
+
+    # Verify sender did not spoof src_device_id / sender_device_id / viewer_device_id
+    allowed_src_ids: set[str] = {resolved_src}
+    if sender_slot == "mobile":
+        auth_nick_chk = _resolve_mobile_authoritative_nickname(state, sender_writer, ws_nickname)
+        if auth_nick_chk:
+            allowed_src_ids.update({auth_nick_chk, f"slot:mobile:{auth_nick_chk}", f"mobile:{auth_nick_chk}"})
+    elif sender_slot == "desktop":
+        desk_peer = state.fleet_peers.get(resolved_src) or {}
+        dnick = str(desk_peer.get("nickname") or state.devices["desktop"].get("nickname") or "").strip()
+        if dnick:
+            allowed_src_ids.update({dnick, f"slot:desktop:{dnick}"})
+    for id_field in ("src_device_id", "sender_device_id", "viewer_device_id"):
+        if id_field in msg and msg[id_field] is not None:
+            claimed = str(msg[id_field]).strip()
+            if claimed and claimed not in allowed_src_ids:
+                return {
+                    "type": "file.response",
+                    "request_id": req_id,
+                    "payload": {
+                        "ok": False,
+                        "cmd": mtype,
+                        "error_code": "ERR_SENDER_IDENTITY_SPOOFED",
+                        "error": f"Payload {id_field} does not match authenticated identity",
+                    },
+                }
+
+    # Bounded per-connection sliding-window rate guard (evicts stale keys to prevent memory leak)
+    now_mono = time.monotonic()
+    rate_map: dict[str, collections.deque[float]] = getattr(state, "_file_transfer_rate_windows", None)
+    if rate_map is None:
+        rate_map = {}
+        state._file_transfer_rate_windows = rate_map  # type: ignore[attr-defined]
+    cutoff = now_mono - _FILE_TRANSFER_RATE_WINDOW_S
+    for rk in list(rate_map.keys()):
+        rw = rate_map[rk]
+        while rw and rw[0] < cutoff:
+            rw.popleft()
+        if not rw:
+            rate_map.pop(rk, None)
+    win = rate_map.setdefault(resolved_src, collections.deque())
+    if len(win) >= _FILE_TRANSFER_RATE_MAX_FRAMES:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "RATE_LIMITED",
+                "error": "File transfer frame rate limit exceeded; back off and retry",
+            },
+        }
+    win.append(now_mono)
+
+    # Zero-knowledge plaintext-leak guard on chunk frames
+    if mtype == "file.upload.chunk":
+        if any(k in msg for k in _FILE_TRANSFER_FORBIDDEN_PLAINTEXT_KEYS):
+            return {
+                "type": "file.response",
+                "request_id": req_id,
+                "payload": {
+                    "ok": False,
+                    "cmd": mtype,
+                    "error_code": "E2EE_REQUIRED",
+                    "error": "Plaintext file chunk fields are forbidden on blind relay",
+                },
+            }
+        if str(msg.get("e2ee_alg") or "") != "AES-256-GCM" or not str(msg.get("e2ee_ciphertext_b64") or "").strip():
+            return {
+                "type": "file.response",
+                "request_id": req_id,
+                "payload": {
+                    "ok": False,
+                    "cmd": mtype,
+                    "error_code": "E2EE_REQUIRED",
+                    "error": "Chunk must carry AES-256-GCM e2ee_ciphertext_b64",
+                },
+            }
+    elif mtype == "file.response":
+        pl = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+        if pl.get("cmd") == "file.download.chunk" and pl.get("ok") is True:
+            if any(k in pl for k in _FILE_TRANSFER_FORBIDDEN_PLAINTEXT_KEYS) or str(pl.get("e2ee_alg") or "") != "AES-256-GCM":
+                return None
+
+    dst_id = str(msg.get("dst_device_id") or msg.get("host_device_id") or "").strip()
+    if not dst_id:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "ERR_UNKNOWN_TARGET",
+                "error": "Non-empty dst_device_id required for file transfer forwarding",
+            },
+        }
+    if mtype != "file.response":
+        host_id_raw = str(msg.get("host_device_id") or "").strip()
+        if host_id_raw:
+            dst_low = dst_id.lower()
+            host_low = host_id_raw.lower()
+            dst_nick = dst_low.rsplit(":", 1)[-1]
+            host_nick = host_low.rsplit(":", 1)[-1]
+            if host_low != dst_low and host_low != dst_nick and host_nick != dst_low:
+                return {
+                    "type": "file.response",
+                    "request_id": req_id,
+                    "payload": {
+                        "ok": False,
+                        "cmd": mtype,
+                        "error_code": "ERR_TARGET_MISMATCH",
+                        "error": "host_device_id does not match dst_device_id",
+                    },
+                }
+
+    target_w = state.resolve_writer_for_device(dst_id)
+    if target_w is None or target_w is sender_writer:
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "ERR_TARGET_OFFLINE" if target_w is None else "ERR_SELF_ROUTE_FORBIDDEN",
+                "error": f"Target peer {dst_id!r} is offline" if target_w is None else "Cannot route file transfer to self",
+            },
+        }
+
+    # Backpressure check on target transport write buffer
+    target_transport = getattr(target_w, "transport", None)
+    if target_transport is not None and callable(getattr(target_transport, "get_write_buffer_size", None)):
+        if int(target_transport.get_write_buffer_size()) > _FILE_TRANSFER_MAX_WRITE_BUF_BYTES:
+            return {
+                "type": "file.response",
+                "request_id": req_id,
+                "payload": {
+                    "ok": False,
+                    "cmd": mtype,
+                    "error_code": "RATE_LIMITED",
+                    "error": "Target peer write buffer saturated; back off and retry",
+                },
+            }
+
+    # Track pending requests keyed by (requester_writer, responder_writer, req_id) so peers cannot
+    # overwrite each other's pending entries or spoof unsolicited responses; enforce per-peer quota.
+    pending_reqs: dict[tuple[int, int, str], float] = getattr(state, "_pending_file_requests", None)
+    if pending_reqs is None:
+        pending_reqs = {}
+        state._pending_file_requests = pending_reqs  # type: ignore[attr-defined]
+    for pk in [k for k, exp in list(pending_reqs.items()) if exp <= now_mono]:
+        pending_reqs.pop(pk, None)
+
+    if mtype == "file.response":
+        if not req_id:
+            return None
+        match_exp = pending_reqs.pop((id(target_w), id(sender_writer), req_id), None)
+        if match_exp is None:
+            return None
+    else:
+        if req_id:
+            peer_pending = sum(1 for k in pending_reqs if k[0] == id(sender_writer))
+            if peer_pending >= 32 or len(pending_reqs) >= _FILE_TRANSFER_MAX_PENDING_REQS:
+                return {
+                    "type": "file.response",
+                    "request_id": req_id,
+                    "payload": {
+                        "ok": False,
+                        "cmd": mtype,
+                        "error_code": "RATE_LIMITED",
+                        "error": "Too many in-flight file transfer requests; wait for responses",
+                    },
+                }
+            pending_reqs[(id(sender_writer), id(target_w), req_id)] = now_mono + _FILE_TRANSFER_PENDING_TTL_S
+
+    # Strip underscore-prefixed internal fields and overwrite authoritative sender identity
+    fwd = {k: v for k, v in msg.items() if isinstance(k, str) and not k.startswith("_")}
+    fwd["src_device_id"] = resolved_src
+    fwd["dst_device_id"] = dst_id
+    fwd.pop("src_subslot_device_id", None)
+    fwd.pop("subslot_device_id", None)
+    fwd.pop("src_nickname", None)
+    if sender_slot == "mobile":
+        auth_nick = _resolve_mobile_authoritative_nickname(state, sender_writer, ws_nickname)
+        if auth_nick:
+            fwd["src_nickname"] = auth_nick
+    routed = await _safe_send_ws_json(state, target_w, fwd)
+    if not routed:
+        if req_id and mtype != "file.response":
+            pending_reqs.pop((id(sender_writer), id(target_w), req_id), None)
+        return {
+            "type": "file.response",
+            "request_id": req_id,
+            "payload": {
+                "ok": False,
+                "cmd": mtype,
+                "error_code": "ERR_TARGET_OFFLINE",
+                "error": f"Failed delivering {mtype} to peer {dst_id!r}",
+            },
+        }
     return None
 
 

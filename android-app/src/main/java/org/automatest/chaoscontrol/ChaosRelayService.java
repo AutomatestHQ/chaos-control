@@ -502,6 +502,48 @@ public final class ChaosRelayService extends Service {
                 nonceHex, System.currentTimeMillis(), body);
     }
 
+    /**
+     * Builds an authenticated cross-OS E2EE file transfer message (`file.*`, #410) bound to
+     * the owner-signed PeerStreamCapabilityCert + ECDSA P-256 PoP.
+     */
+    static JSONObject buildAuthenticatedFilePayload(
+            Context ctx,
+            String fileVerb,
+            String targetHost,
+            long generationEpoch,
+            String requestId,
+            JSONObject body
+    ) throws Exception {
+        String canonicalHost = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(targetHost, "");
+        KeyPair kp = getOrCreateDeviceStreamKeyPair();
+        String viewerSpkiSha = ChaosEnvelopeVerifier.sha256Hex(kp.getPublic().getEncoded());
+        byte[] e2eeKey = ChaosConfigStore.get(ctx).e2eeKeyBytesOrNull();
+        JSONObject msg = buildAuthenticatedStreamPayload(ctx, "stream.input", canonicalHost, generationEpoch, body);
+        String cleanReqId = requestId == null ? "" : requestId.trim();
+        msg.put("type", fileVerb);
+        msg.put("cmd", fileVerb);
+        msg.put("request_id", cleanReqId);
+        if (e2eeKey != null && e2eeKey.length == 32) {
+            String seqStr = (body != null && body.has("seq") && !body.isNull("seq")) ? String.valueOf(body.opt("seq")) : "";
+            String sizeStr = (body != null && body.has("size") && !body.isNull("size")) ? String.valueOf(body.opt("size")) : "";
+            String mac = FileTransferClient.computeFileRequestMac(
+                    e2eeKey,
+                    fileVerb,
+                    canonicalHost,
+                    viewerSpkiSha,
+                    cleanReqId,
+                    body == null ? "" : body.optString("transfer_id", ""),
+                    seqStr,
+                    body == null ? "" : body.optString("path", ""),
+                    body == null ? "" : body.optString("filename", ""),
+                    sizeStr,
+                    body == null ? "" : body.optString("sha256", ""),
+                    body == null ? "" : body.optString("chunk_sha256", ""));
+            msg.put("file_req_mac", mac);
+        }
+        return msg;
+    }
+
     private static String resolvePinnedOwnerSpkiB64Static(Context ctx) {
         String sealed = SealedConfig.OWNER_ECDSA_SPKI_B64;
         if (sealed != null && !sealed.trim().isEmpty() && !sealed.contains("REPLACE_WITH_")) {
@@ -1795,6 +1837,11 @@ public final class ChaosRelayService extends Service {
                     } else {
                         listener.onStreamMessage(msg);
                     }
+                }
+            } else if ("file.response".equals(type)) {
+                StreamListener listener = activeStreamListener;
+                if (listener != null) {
+                    listener.onStreamMessage(msg);
                 }
             } else if ("error".equals(type)) {
                 mgr.appendLog("Relay error: " + msg.optString("error"));
