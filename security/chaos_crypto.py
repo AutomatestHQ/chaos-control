@@ -4389,6 +4389,7 @@ def verify_peer_stream_cert(
     revoked_spkis: Iterable[str] = (),
     min_cert_epoch: int = 1,
     now_ms: int | None = None,
+    backend: str | None = None,
 ) -> dict[str, Any]:
     """Fail-closed verification of a PeerStreamCapabilityCert against pinned owner SPKI and revocation controls."""
     if not isinstance(cert, dict):
@@ -4465,7 +4466,7 @@ def verify_peer_stream_cert(
         "schema": cert_schema,
         "viewer_device_spki_sha256": viewer_sha,
     }
-    if not ecdsa_p256_verify(owner_der, _canonical_json_bytes(claims), sig_der):
+    if not ecdsa_p256_verify(owner_der, _canonical_json_bytes(claims), sig_der, backend=backend):
         raise ChaosSecurityError("STREAM_CERT_INVALID", "Owner ECDSA P-256 certificate signature invalid")
     return {"ok": True, **claims}
 
@@ -4594,3 +4595,487 @@ def verify_peer_stream_auth(
         "cmd": expected_cmd,
         "auth_mode": "peer_stream_cert_pop",
     }
+
+
+# ---------------------------------------------------------------------------
+# ADR-010: A2A Ephemeral ECDH-P256 + HKDF-SHA256 Stream Key Exchange (#427)
+# ---------------------------------------------------------------------------
+
+A2A_STREAM_KEX_VERSION = 1
+A2A_STREAM_KEX_SUITE = "ecdh-p256-hkdf-sha256"
+A2A_STREAM_KEX_OFFER_DOMAIN = "chaos-control-a2a-kex-offer-v1"
+A2A_STREAM_KEX_RESPONSE_DOMAIN = "chaos-control-a2a-kex-response-v1"
+A2A_STREAM_KEX_INFO_PREFIX = "chaos-control-a2a-stream-v1"
+_A2A_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_lower_hex32(val: Any) -> bool:
+    return isinstance(val, str) and len(val) == 32 and all(ch in _A2A_HEX_CHARS for ch in val)
+
+
+def _validate_a2a_kex_host_id(host_id: Any) -> str:
+    if not isinstance(host_id, str):
+        raise ChaosSecurityError("KEX_HOST_INVALID", "canonical host ID must be a string")
+    clean = host_id.strip()
+    if not clean or len(clean) > 128 or "|" in clean or any(not (0x21 <= ord(ch) <= 0x7E) for ch in clean):
+        raise ChaosSecurityError("KEX_HOST_INVALID", "canonical host ID must be 1..128 ASCII chars without '|'")
+    return clean
+
+
+def _derive_raw_ecdh_p256_secret(priv_pem: str, peer_spki_der: bytes, *, backend: str | None = None) -> bytes:
+    if not isinstance(priv_pem, str):
+        raise ChaosSecurityError("KEX_ECDH_INVALID", "Private key PEM must be a string")
+    peer_pt = _stdlib_decode_spki_der(peer_spki_der)
+    mode = _resolve_backend(backend)
+    if mode == "cryptography":
+        try:
+            priv = _crypto_ser.load_pem_private_key(priv_pem.encode("ascii"), password=None)
+            pub = _crypto_ser.load_der_public_key(peer_spki_der)
+            if (
+                not isinstance(priv, _crypto_ec.EllipticCurvePrivateKey)
+                or not isinstance(pub, _crypto_ec.EllipticCurvePublicKey)
+                or not isinstance(priv.curve, _crypto_ec.SECP256R1)
+                or not isinstance(pub.curve, _crypto_ec.SECP256R1)
+            ):
+                raise ChaosSecurityError("KEX_ECDH_INVALID", "Expected NIST P-256 (secp256r1) ECDH keys")
+            shared_z = priv.exchange(_crypto_ec.ECDH(), pub)
+        except ChaosSecurityError:
+            raise
+        except Exception as exc:
+            raise ChaosSecurityError("KEX_ECDH_INVALID", f"Invalid ECDH P-256 key material: {exc}") from exc
+    else:
+        if backend is None:
+            _emit_pure_python_fallback_warning(
+                "cryptography package unavailable; using pure-Python ECDH P-256 fallback"
+            )
+        d = _stdlib_decode_priv_pem(priv_pem)
+        shared_pt = _p256_scalar_mul(d, peer_pt)
+        if shared_pt is None:
+            raise ChaosSecurityError("KEX_ECDH_INVALID", "Invalid ECDH point at infinity")
+        shared_z = shared_pt[0].to_bytes(32, "big")
+    if len(shared_z) != 32:
+        raise ChaosSecurityError("KEX_ECDH_INVALID", "Unexpected ECDH P-256 shared secret length")
+    return shared_z
+
+
+def _derive_a2a_stream_session_key(
+    *,
+    local_eph_priv_pem: str,
+    remote_eph_spki_der: bytes,
+    viewer_nonce: bytes,
+    host_nonce: bytes,
+    session_id: str,
+    canonical_host_id: str,
+    viewer_spki_sha256: str,
+    host_spki_sha256: str,
+    backend: str | None = None,
+) -> bytes:
+    shared_z = _derive_raw_ecdh_p256_secret(local_eph_priv_pem, remote_eph_spki_der, backend=backend)
+    salt = hashlib.sha256(viewer_nonce + host_nonce).digest()
+    info = (
+        f"{A2A_STREAM_KEX_INFO_PREFIX}|{session_id}|{canonical_host_id}"
+        f"|{viewer_spki_sha256}|{host_spki_sha256}"
+    ).encode("utf-8")
+    return hkdf_sha256(shared_z, salt=salt, info=info, length=32)
+
+
+def _a2a_offer_transcript(
+    *,
+    session_id: str,
+    canonical_host_id: str,
+    viewer_spki_sha256: str,
+    viewer_eph_sha256: str,
+    viewer_nonce_b64: str,
+) -> bytes:
+    return (
+        f"{A2A_STREAM_KEX_OFFER_DOMAIN}|{session_id}|{canonical_host_id}"
+        f"|{viewer_spki_sha256}|{viewer_eph_sha256}|{viewer_nonce_b64}"
+    ).encode("utf-8")
+
+
+def _a2a_response_transcript(
+    *,
+    session_id: str,
+    canonical_host_id: str,
+    viewer_spki_sha256: str,
+    host_spki_sha256: str,
+    viewer_eph_sha256: str,
+    host_eph_sha256: str,
+    viewer_nonce_b64: str,
+    host_nonce_b64: str,
+) -> bytes:
+    return (
+        f"{A2A_STREAM_KEX_RESPONSE_DOMAIN}|{session_id}|{canonical_host_id}"
+        f"|{viewer_spki_sha256}|{host_spki_sha256}|{viewer_eph_sha256}|{host_eph_sha256}"
+        f"|{viewer_nonce_b64}|{host_nonce_b64}"
+    ).encode("utf-8")
+
+
+def create_a2a_stream_kex_offer(
+    *,
+    viewer_identity_priv_pem: str,
+    viewer_identity_spki_pem_or_der: str | bytes,
+    canonical_target_host: str,
+    backend: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Create viewer ephemeral ECDH-P256 offer (wire dict, private pending state)."""
+    clean_host = _validate_a2a_kex_host_id(canonical_target_host)
+    viewer_id_der = (
+        viewer_identity_spki_pem_or_der
+        if isinstance(viewer_identity_spki_pem_or_der, bytes)
+        else _decode_p256_spki_der(viewer_identity_spki_pem_or_der)
+    )
+    _stdlib_decode_spki_der(viewer_id_der)
+    viewer_id_sha = hashlib.sha256(viewer_id_der).hexdigest()
+
+    eph_priv_pem, eph_spki_der = generate_p256_keypair(backend=backend)
+    _stdlib_decode_spki_der(eph_spki_der)
+    eph_spki_b64 = base64.b64encode(eph_spki_der).decode("ascii")
+    eph_sha = hashlib.sha256(eph_spki_der).hexdigest()
+
+    viewer_nonce = secrets.token_bytes(16)
+    viewer_nonce_b64 = base64.b64encode(viewer_nonce).decode("ascii")
+    session_id = secrets.token_hex(16)
+
+    transcript = _a2a_offer_transcript(
+        session_id=session_id,
+        canonical_host_id=clean_host,
+        viewer_spki_sha256=viewer_id_sha,
+        viewer_eph_sha256=eph_sha,
+        viewer_nonce_b64=viewer_nonce_b64,
+    )
+    sig_der = ecdsa_p256_sign(viewer_identity_priv_pem, transcript, backend=backend)
+    offer_wire: dict[str, Any] = {
+        "v": A2A_STREAM_KEX_VERSION,
+        "suite": A2A_STREAM_KEX_SUITE,
+        "session_id": session_id,
+        "viewer_eph_spki_b64": eph_spki_b64,
+        "viewer_nonce_b64": viewer_nonce_b64,
+        "viewer_sig_b64": base64.b64encode(sig_der).decode("ascii"),
+    }
+    pending_state: dict[str, Any] = {
+        "eph_priv_pem": eph_priv_pem,
+        "eph_spki_sha256": eph_sha,
+        "viewer_nonce": viewer_nonce,
+        "viewer_nonce_b64": viewer_nonce_b64,
+        "session_id": session_id,
+        "canonical_target_host": clean_host,
+        "viewer_identity_spki_sha256": viewer_id_sha,
+        "consumed": False,
+    }
+    return offer_wire, pending_state
+
+
+def accept_a2a_stream_kex_offer(
+    offer: dict[str, Any],
+    *,
+    host_identity_priv_pem: str,
+    host_identity_spki_pem_or_der: str | bytes,
+    host_peer_cert: dict[str, Any],
+    verified_viewer_identity_spki_der: bytes,
+    canonical_host_id: str,
+    backend: str | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    """Verify viewer offer and produce (32B ephemeral session_key, e2ee_kex_response wire dict)."""
+    if not isinstance(offer, dict):
+        raise ChaosSecurityError("KEX_OFFER_INVALID", "e2ee_kex must be a JSON object")
+    if not isinstance(host_peer_cert, dict):
+        raise ChaosSecurityError("HOST_CERT_UNAVAILABLE", "host_peer_cert must be a JSON object")
+    clean_host = _validate_a2a_kex_host_id(canonical_host_id)
+    _stdlib_decode_spki_der(verified_viewer_identity_spki_der)
+    viewer_id_sha = hashlib.sha256(verified_viewer_identity_spki_der).hexdigest()
+
+    host_id_der = (
+        host_identity_spki_pem_or_der
+        if isinstance(host_identity_spki_pem_or_der, bytes)
+        else _decode_p256_spki_der(host_identity_spki_pem_or_der)
+    )
+    _stdlib_decode_spki_der(host_id_der)
+    host_id_sha = hashlib.sha256(host_id_der).hexdigest()
+    cert_host_sha = host_peer_cert.get("viewer_device_spki_sha256")
+    if not isinstance(cert_host_sha, str) or not hmac.compare_digest(cert_host_sha, host_id_sha):
+        raise ChaosSecurityError("KEX_HOST_IDENTITY_MISMATCH", "host_peer_cert does not match host identity key")
+
+    v = offer.get("v")
+    if not _is_strict_int(v) or v != A2A_STREAM_KEX_VERSION:
+        raise ChaosSecurityError("KEX_OFFER_INVALID", "Unsupported e2ee_kex version")
+    if offer.get("suite") != A2A_STREAM_KEX_SUITE:
+        raise ChaosSecurityError("KEX_OFFER_INVALID", "Unsupported e2ee_kex suite")
+    session_id = offer.get("session_id")
+    if not _is_lower_hex32(session_id):
+        raise ChaosSecurityError("KEX_OFFER_INVALID", "session_id must be 32 lowercase hex chars")
+
+    try:
+        viewer_eph_der = _decode_strict_b64(offer.get("viewer_eph_spki_b64"), "viewer_eph_spki_b64", max_len=512)
+        _stdlib_decode_spki_der(viewer_eph_der)
+    except (ValueError, ChaosSecurityError) as exc:
+        raise ChaosSecurityError("KEX_OFFER_INVALID", f"Invalid viewer_eph_spki_b64: {exc}") from exc
+    viewer_eph_sha = hashlib.sha256(viewer_eph_der).hexdigest()
+
+    viewer_nonce_b64 = offer.get("viewer_nonce_b64")
+    try:
+        viewer_nonce = _decode_strict_b64(viewer_nonce_b64, "viewer_nonce_b64", max_len=64)
+    except ValueError as exc:
+        raise ChaosSecurityError("KEX_OFFER_INVALID", str(exc)) from exc
+    if len(viewer_nonce) != 16:
+        raise ChaosSecurityError("KEX_OFFER_INVALID", "viewer_nonce must be 16 bytes")
+
+    try:
+        viewer_sig_der = _decode_strict_b64(offer.get("viewer_sig_b64"), "viewer_sig_b64", max_len=512)
+    except ValueError as exc:
+        raise ChaosSecurityError("KEX_OFFER_SIG_INVALID", str(exc)) from exc
+
+    offer_transcript = _a2a_offer_transcript(
+        session_id=session_id,
+        canonical_host_id=clean_host,
+        viewer_spki_sha256=viewer_id_sha,
+        viewer_eph_sha256=viewer_eph_sha,
+        viewer_nonce_b64=viewer_nonce_b64,
+    )
+    if not ecdsa_p256_verify(verified_viewer_identity_spki_der, offer_transcript, viewer_sig_der, backend=backend):
+        raise ChaosSecurityError("KEX_OFFER_SIG_INVALID", "viewer e2ee_kex ECDSA signature failed")
+
+    host_eph_priv_pem, host_eph_der = generate_p256_keypair(backend=backend)
+    _stdlib_decode_spki_der(host_eph_der)
+    host_eph_b64 = base64.b64encode(host_eph_der).decode("ascii")
+    host_eph_sha = hashlib.sha256(host_eph_der).hexdigest()
+
+    host_nonce = secrets.token_bytes(16)
+    host_nonce_b64 = base64.b64encode(host_nonce).decode("ascii")
+
+    session_key = _derive_a2a_stream_session_key(
+        local_eph_priv_pem=host_eph_priv_pem,
+        remote_eph_spki_der=viewer_eph_der,
+        viewer_nonce=viewer_nonce,
+        host_nonce=host_nonce,
+        session_id=session_id,
+        canonical_host_id=clean_host,
+        viewer_spki_sha256=viewer_id_sha,
+        host_spki_sha256=host_id_sha,
+        backend=backend,
+    )
+    resp_transcript = _a2a_response_transcript(
+        session_id=session_id,
+        canonical_host_id=clean_host,
+        viewer_spki_sha256=viewer_id_sha,
+        host_spki_sha256=host_id_sha,
+        viewer_eph_sha256=viewer_eph_sha,
+        host_eph_sha256=host_eph_sha,
+        viewer_nonce_b64=viewer_nonce_b64,
+        host_nonce_b64=host_nonce_b64,
+    )
+    host_sig_der = ecdsa_p256_sign(host_identity_priv_pem, resp_transcript, backend=backend)
+    resp_wire: dict[str, Any] = {
+        "v": A2A_STREAM_KEX_VERSION,
+        "suite": A2A_STREAM_KEX_SUITE,
+        "session_id": session_id,
+        "host_eph_spki_b64": host_eph_b64,
+        "host_nonce_b64": host_nonce_b64,
+        "host_spki_b64": base64.b64encode(host_id_der).decode("ascii"),
+        "host_peer_cert": dict(host_peer_cert),
+        "host_sig_b64": base64.b64encode(host_sig_der).decode("ascii"),
+    }
+    return session_key, resp_wire
+
+
+def complete_a2a_stream_kex_offer(
+    pending_state: dict[str, Any],
+    response: dict[str, Any],
+    *,
+    owner_spki_pem: str,
+    revoked_spkis: Iterable[str] = (),
+    min_cert_epoch: int = 1,
+    now_ms: int | None = None,
+    backend: str | None = None,
+) -> bytes:
+    """Verify host e2ee_kex_response + owner-signed host_peer_cert and derive 32B ephemeral session_key."""
+    if not isinstance(pending_state, dict) or pending_state.get("consumed"):
+        raise ChaosSecurityError("KEX_VERIFY_FAILED", "pending e2ee_kex offer is missing or already consumed")
+    eph_priv_pem = pending_state.get("eph_priv_pem")
+    viewer_nonce_local = bytes(pending_state.get("viewer_nonce") or b"")
+    pending_state["consumed"] = True
+    pending_state["eph_priv_pem"] = ""
+    pending_state["viewer_nonce"] = b""
+
+    if not isinstance(response, dict):
+        raise ChaosSecurityError("KEX_VERIFY_FAILED", "e2ee_kex_response must be a JSON object")
+    v = response.get("v")
+    if not _is_strict_int(v) or v != A2A_STREAM_KEX_VERSION:
+        raise ChaosSecurityError("KEX_VERIFY_FAILED", "Unsupported e2ee_kex_response version")
+    if response.get("suite") != A2A_STREAM_KEX_SUITE:
+        raise ChaosSecurityError("KEX_VERIFY_FAILED", "Unsupported e2ee_kex_response suite")
+
+    expected_sid = str(pending_state.get("session_id") or "")
+    resp_sid = response.get("session_id")
+    if not _is_lower_hex32(resp_sid) or not hmac.compare_digest(expected_sid, resp_sid):
+        raise ChaosSecurityError("KEX_SESSION_MISMATCH", "response session_id does not match active offer")
+
+    try:
+        host_eph_der = _decode_strict_b64(response.get("host_eph_spki_b64"), "host_eph_spki_b64", max_len=512)
+        _stdlib_decode_spki_der(host_eph_der)
+    except (ValueError, ChaosSecurityError) as exc:
+        raise ChaosSecurityError("KEX_VERIFY_FAILED", f"Invalid host_eph_spki_b64: {exc}") from exc
+    host_eph_sha = hashlib.sha256(host_eph_der).hexdigest()
+
+    host_nonce_b64 = response.get("host_nonce_b64")
+    try:
+        host_nonce = _decode_strict_b64(host_nonce_b64, "host_nonce_b64", max_len=64)
+    except ValueError as exc:
+        raise ChaosSecurityError("KEX_VERIFY_FAILED", str(exc)) from exc
+    if len(host_nonce) != 16:
+        raise ChaosSecurityError("KEX_VERIFY_FAILED", "host_nonce must be 16 bytes")
+
+    try:
+        host_spki_der = _decode_strict_b64(response.get("host_spki_b64"), "host_spki_b64", max_len=512)
+        _stdlib_decode_spki_der(host_spki_der)
+    except (ValueError, ChaosSecurityError) as exc:
+        raise ChaosSecurityError("KEX_VERIFY_FAILED", f"Invalid host_spki_b64: {exc}") from exc
+    host_id_sha = hashlib.sha256(host_spki_der).hexdigest()
+
+    verified_host_cert = verify_peer_stream_cert(
+        response.get("host_peer_cert"),
+        owner_spki_pem=owner_spki_pem,
+        revoked_spkis=revoked_spkis,
+        min_cert_epoch=min_cert_epoch,
+        now_ms=now_ms,
+        backend=backend,
+    )
+    certified_host_sha = verified_host_cert["viewer_device_spki_sha256"]
+    if not hmac.compare_digest(host_id_sha, certified_host_sha):
+        raise ChaosSecurityError("KEX_HOST_IDENTITY_MISMATCH", "host_spki_b64 does not match host_peer_cert")
+
+    canonical_host = str(pending_state.get("canonical_target_host") or "")
+    if canonical_host.lower().startswith("dev-android-"):
+        expected_canonical = f"dev-android-{certified_host_sha[:12]}"
+        if not hmac.compare_digest(expected_canonical, canonical_host.lower()):
+            raise ChaosSecurityError(
+                "KEX_HOST_IDENTITY_MISMATCH",
+                "responding host SPKI does not match target canonical device ID",
+            )
+
+    try:
+        host_sig_der = _decode_strict_b64(response.get("host_sig_b64"), "host_sig_b64", max_len=512)
+    except ValueError as exc:
+        raise ChaosSecurityError("KEX_RESPONSE_SIG_INVALID", str(exc)) from exc
+
+    resp_transcript = _a2a_response_transcript(
+        session_id=expected_sid,
+        canonical_host_id=canonical_host,
+        viewer_spki_sha256=str(pending_state["viewer_identity_spki_sha256"]),
+        host_spki_sha256=host_id_sha,
+        viewer_eph_sha256=str(pending_state["eph_spki_sha256"]),
+        host_eph_sha256=host_eph_sha,
+        viewer_nonce_b64=str(pending_state["viewer_nonce_b64"]),
+        host_nonce_b64=host_nonce_b64,
+    )
+    if not ecdsa_p256_verify(host_spki_der, resp_transcript, host_sig_der, backend=backend):
+        raise ChaosSecurityError("KEX_RESPONSE_SIG_INVALID", "host e2ee_kex_response ECDSA signature failed")
+
+    return _derive_a2a_stream_session_key(
+        local_eph_priv_pem=str(eph_priv_pem),
+        remote_eph_spki_der=host_eph_der,
+        viewer_nonce=viewer_nonce_local,
+        host_nonce=host_nonce,
+        session_id=expected_sid,
+        canonical_host_id=canonical_host,
+        viewer_spki_sha256=str(pending_state["viewer_identity_spki_sha256"]),
+        host_spki_sha256=host_id_sha,
+        backend=backend,
+    )
+
+
+def build_stream_frame_aad(
+    canonical_host_id: str,
+    display_label: str,
+    ts_ms: int,
+    session_id: str = "",
+) -> bytes:
+    if "|" in str(canonical_host_id) or "|" in str(display_label) or "|" in str(session_id):
+        raise ChaosSecurityError("KEX_AAD_INVALID", "frame AAD components must not contain '|'")
+    base = f"stream.frame|{canonical_host_id}|{display_label}|{ts_ms}"
+    if session_id:
+        return f"{base}|{session_id}".encode("utf-8")
+    return base.encode("utf-8")
+
+
+def encrypt_stream_frame(
+    key32: bytes,
+    raw_frame: bytes,
+    *,
+    canonical_host_id: str,
+    display_label: str,
+    ts_ms: int,
+    session_id: str = "",
+    iv12: bytes | None = None,
+    backend: str | None = None,
+) -> dict[str, Any]:
+    iv = secrets.token_bytes(12) if iv12 is None else iv12
+    aad = build_stream_frame_aad(canonical_host_id, display_label, ts_ms, session_id)
+    ct, tag = aes256_gcm_encrypt(key32, iv, raw_frame, aad, backend=backend)
+    out: dict[str, Any] = {
+        "e2ee_alg": "AES-256-GCM",
+        "e2ee_nonce_b64": base64.b64encode(iv).decode("ascii"),
+        "e2ee_ciphertext_b64": base64.b64encode(ct + tag).decode("ascii"),
+        "display_id": display_label,
+        "ts_ms": ts_ms,
+    }
+    if session_id:
+        out["e2ee_key_mode"] = A2A_STREAM_KEX_SUITE
+        out["e2ee_session_id"] = session_id
+    return out
+
+
+def decrypt_stream_frame(
+    frame_payload: dict[str, Any],
+    *,
+    canonical_host_id: str,
+    session_key: bytes | None = None,
+    expected_session_id: str = "",
+    master_key: bytes | None = None,
+    backend: str | None = None,
+) -> bytes:
+    if not isinstance(frame_payload, dict):
+        raise ChaosSecurityError("E2EE_FRAME_INVALID", "frame_payload must be a JSON object")
+    if frame_payload.get("e2ee_alg") != "AES-256-GCM":
+        raise ChaosSecurityError("E2EE_FRAME_INVALID", "Unsupported stream.frame e2ee_alg")
+    iv = _decode_strict_b64(frame_payload.get("e2ee_nonce_b64"), "e2ee_nonce_b64", max_len=64)
+    ct_and_tag = _decode_strict_b64(frame_payload.get("e2ee_ciphertext_b64"), "e2ee_ciphertext_b64", max_len=8_000_000)
+    if len(iv) != 12 or len(ct_and_tag) < 16:
+        raise ChaosSecurityError("E2EE_FRAME_INVALID", "Invalid stream.frame nonce or ciphertext length")
+    display_label = str(frame_payload.get("display_id") or "display-0")
+    raw_ts = frame_payload.get("ts_ms", frame_payload.get("sent_at_ms", 0))
+    if not _is_strict_int(raw_ts):
+        raise ChaosSecurityError("E2EE_FRAME_INVALID", "stream.frame ts_ms must be an integer")
+    raw_key_mode = frame_payload.get("e2ee_key_mode")
+    if raw_key_mode is not None and not isinstance(raw_key_mode, str):
+        raise ChaosSecurityError("E2EE_FRAME_INVALID", "stream.frame e2ee_key_mode must be a string")
+    raw_frame_sid = frame_payload.get("e2ee_session_id")
+    if raw_frame_sid is not None and not isinstance(raw_frame_sid, str):
+        raise ChaosSecurityError("E2EE_FRAME_INVALID", "stream.frame e2ee_session_id must be a string")
+    key_mode = raw_key_mode.strip() if isinstance(raw_key_mode, str) else ""
+    frame_sid = raw_frame_sid.strip() if isinstance(raw_frame_sid, str) else ""
+    if key_mode == A2A_STREAM_KEX_SUITE:
+        if (
+            session_key is None
+            or len(session_key) != 32
+            or not frame_sid
+            or not expected_session_id
+            or not hmac.compare_digest(frame_sid, expected_session_id)
+        ):
+            raise ChaosSecurityError("KEX_SESSION_MISMATCH", "Ephemeral session key missing or session_id mismatch")
+        key = session_key
+        aad_sid = frame_sid
+    elif key_mode:
+        raise ChaosSecurityError("E2EE_FRAME_INVALID", f"Unsupported e2ee_key_mode {key_mode!r}")
+    else:
+        if expected_session_id or session_key is not None:
+            raise ChaosSecurityError(
+                "KEX_SESSION_MISMATCH",
+                "Legacy master-key frame rejected while ephemeral A2A session is active",
+            )
+        if master_key is None or len(master_key) != 32:
+            raise ChaosSecurityError("KEY_INVALID", "Legacy stream.frame requires 32-byte master_key")
+        key = master_key
+        aad_sid = ""
+    aad = build_stream_frame_aad(canonical_host_id, display_label, raw_ts, aad_sid)
+    return aes256_gcm_decrypt(key, iv, ct_and_tag[:-16], ct_and_tag[-16:], aad, backend=backend)

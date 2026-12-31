@@ -2014,23 +2014,20 @@ public final class ChaosEnvelopeVerifier {
         return "remote-host";
     }
 
-    public static String verifyPeerStreamAuth(
+    /**
+     * Fail-closed verification of an owner-signed PeerStreamCapabilityCert (schema, owner CA
+     * ECDSA P-256 signature, revocation list, min cert epoch, TTL/skew, and allowed_ops).
+     * Returns the certified 64-char lowercase hex device SPKI SHA-256 digest.
+     */
+    public static String verifyPeerStreamCertOnly(
             JSONObject cert,
-            JSONObject pop,
             String ownerSpkiB64,
-            String expectedCmd,
-            String expectedHost,
             Set<String> revokedSpkis,
             int minCertEpoch,
             long nowMs
     ) {
-        String normCmd = expectedCmd == null ? "" : expectedCmd.trim();
-        if (!PEER_CAPABILITY_ALLOWED_OPS_V2.contains(normCmd)) {
-            throw new SecurityException(
-                    "STREAM_CERT_SCOPE_FORBIDDEN: PeerStreamCapabilityCert is invalid for cmd '" + normCmd + "'");
-        }
-        if (cert == null || pop == null) {
-            throw new SecurityException("STREAM_CERT_MISSING: peer_stream_cert and stream_pop are required");
+        if (cert == null) {
+            throw new SecurityException("STREAM_CERT_MISSING: peer_stream_cert is required");
         }
         if (ownerSpkiB64 == null || ownerSpkiB64.trim().isEmpty()) {
             throw new SecurityException("STREAM_CERT_OWNER_UNCONFIGURED: owner SPKI missing");
@@ -2047,7 +2044,6 @@ public final class ChaosEnvelopeVerifier {
         String expectedOwnerSha = sha256Hex(ownerSpkiDer);
 
         Map<String, Object> certMap = parseJsonObjectMap(cert);
-        Map<String, Object> popMap = parseJsonObjectMap(pop);
 
         String schema = strVal(certMap.get("schema"), "");
         Set<String> schemaPermittedOps = allowedOpsForPeerCertSchema(schema);
@@ -2109,15 +2105,50 @@ public final class ChaosEnvelopeVerifier {
         if (allowedOps == null || allowedOps.isEmpty()) {
             throw new SecurityException("STREAM_CERT_SCOPE_FORBIDDEN: allowed_ops must be non-empty");
         }
-        boolean grantsCmd = false;
         for (int i = 0; i < allowedOps.size(); i++) {
             String op = allowedOps.get(i);
             if (!schemaPermittedOps.contains(op)) {
                 throw new SecurityException(
                         "STREAM_CERT_SCOPE_FORBIDDEN: cert allowed_ops contains disallowed op '" + op + "' for " + schema);
             }
-            if (normCmd.equals(op)) {
-                grantsCmd = true;
+        }
+        Object hostScopeRaw = certMap.get("host_scope");
+        if (!(hostScopeRaw instanceof String)) {
+            throw new SecurityException("STREAM_CERT_INVALID: host_scope must be a string");
+        }
+        return viewerSha;
+    }
+
+    public static String verifyPeerStreamAuth(
+            JSONObject cert,
+            JSONObject pop,
+            String ownerSpkiB64,
+            String expectedCmd,
+            String expectedHost,
+            Set<String> revokedSpkis,
+            int minCertEpoch,
+            long nowMs
+    ) {
+        String normCmd = expectedCmd == null ? "" : expectedCmd.trim();
+        if (!PEER_CAPABILITY_ALLOWED_OPS_V2.contains(normCmd)) {
+            throw new SecurityException(
+                    "STREAM_CERT_SCOPE_FORBIDDEN: PeerStreamCapabilityCert is invalid for cmd '" + normCmd + "'");
+        }
+        if (cert == null || pop == null) {
+            throw new SecurityException("STREAM_CERT_MISSING: peer_stream_cert and stream_pop are required");
+        }
+        String viewerSha = verifyPeerStreamCertOnly(cert, ownerSpkiB64, revokedSpkis, minCertEpoch, nowMs);
+        Map<String, Object> certMap = parseJsonObjectMap(cert);
+        Map<String, Object> popMap = parseJsonObjectMap(pop);
+
+        List<String> allowedOps = safeStringList(certMap, "allowed_ops");
+        boolean grantsCmd = false;
+        if (allowedOps != null) {
+            for (int i = 0; i < allowedOps.size(); i++) {
+                if (normCmd.equals(allowedOps.get(i))) {
+                    grantsCmd = true;
+                    break;
+                }
             }
         }
         if (!grantsCmd) {
@@ -2128,11 +2159,7 @@ public final class ChaosEnvelopeVerifier {
         if (!rawExpectedHost.isEmpty() && !isValidStreamTargetHost(rawExpectedHost)) {
             throw new SecurityException("STREAM_CERT_HOST_MISMATCH: expected host must be 1..128 printable non-whitespace ASCII");
         }
-        Object hostScopeRaw = certMap.get("host_scope");
-        if (!(hostScopeRaw instanceof String)) {
-            throw new SecurityException("STREAM_CERT_INVALID: host_scope must be a string");
-        }
-        String hs = (String) hostScopeRaw;
+        String hs = (String) certMap.get("host_scope");
         boolean hostAllowed = "*".equals(hs) || (!rawExpectedHost.isEmpty() && rawExpectedHost.equals(hs));
         if (!hostAllowed) {
             throw new SecurityException("STREAM_CERT_HOST_MISMATCH: host '" + rawExpectedHost + "' outside host_scope");
@@ -2317,7 +2344,7 @@ public final class ChaosEnvelopeVerifier {
         }
     }
 
-    private static boolean verifyEcdsaSignature(byte[] spkiDer, byte[] transcript, byte[] sigDer) {
+    static boolean verifyEcdsaSignature(byte[] spkiDer, byte[] transcript, byte[] sigDer) {
         try {
             PublicKey pub = KeyFactory.getInstance("EC")
                     .generatePublic(new X509EncodedKeySpec(spkiDer));
@@ -2438,7 +2465,7 @@ public final class ChaosEnvelopeVerifier {
         return buf.array();
     }
 
-    private static boolean isLowerHex64(String s) {
+    static boolean isLowerHex64(String s) {
         if (s == null || s.length() != 64) {
             return false;
         }
@@ -2451,7 +2478,7 @@ public final class ChaosEnvelopeVerifier {
         return true;
     }
 
-    private static boolean constantTimeEqualsAscii(String a, String b) {
+    static boolean constantTimeEqualsAscii(String a, String b) {
         return MessageDigest.isEqual(
                 a.getBytes(StandardCharsets.UTF_8),
                 b.getBytes(StandardCharsets.UTF_8)

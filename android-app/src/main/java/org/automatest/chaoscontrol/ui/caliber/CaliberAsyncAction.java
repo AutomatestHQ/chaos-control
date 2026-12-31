@@ -855,6 +855,17 @@ public final class CaliberAsyncAction {
                 return "Stream certificate does not match this target device. Tap Retry to request a fresh certificate for this peer.";
             case "STREAM_CERT_SCOPE_FORBIDDEN":
                 return "Peer stream certificate lacks permission for this action. Re-authorize on the owner device.";
+            case "HOST_CERT_UNAVAILABLE":
+                return "Target phone is still provisioning its owner-signed stream certificate. Wait a moment and tap Retry.";
+            case "KEX_VERIFY_FAILED":
+            case "KEX_OFFER_INVALID":
+            case "KEX_OFFER_SIG_INVALID":
+            case "KEX_RESPONSE_SIG_INVALID":
+            case "KEX_HOST_IDENTITY_MISMATCH":
+            case "KEX_VIEWER_AUTH_REQUIRED":
+                return "Ephemeral E2EE key exchange verification failed. Ensure both devices belong to the same owner signing key / fleet and tap Retry.";
+            case "KEX_SESSION_MISMATCH":
+                return "Ephemeral stream session key expired or mismatched. Tap Retry to start a fresh encrypted session.";
             case "STREAM_AUTH_ERROR":
             case "STREAM_CERT_REJECTED":
             case "STREAM_CERT_VERIFY_FAILED":
