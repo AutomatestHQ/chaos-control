@@ -611,10 +611,21 @@ final class ShizukuBridgeManager {
                     + (resp.has("display_id") ? " (display " + resp.optInt("display_id") + ")" : ""));
             return resp;
         } catch (Throwable t) {
-            appendLog("RPC error: " + t.getMessage());
+            String errMsg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+            String errCode = classifyRpcErrorCode(t, isShizukuRunning(), hasShizukuPermission());
+            appendLog("RPC error (" + errCode + "): " + errMsg);
             try {
-                recordTrace(cmd, false, "RPC_ERROR", tStartNs);
-                return new JSONObject().put("ok", false).put("error", t.getMessage());
+                recordTrace(cmd, false, errCode, tStartNs);
+                JSONObject errObj = new JSONObject()
+                        .put("ok", false)
+                        .put("cmd", cmd)
+                        .put("error_code", errCode)
+                        .put("error", errMsg);
+                if (cmd.startsWith("stream.")) {
+                    errObj.put("target_fps", 0);
+                    errObj.put("state", "CAPTURE_ERROR");
+                }
+                return errObj;
             } catch (Exception ignored) {
                 return new JSONObject();
             }
@@ -626,6 +637,29 @@ final class ShizukuBridgeManager {
                 queueGate.release(ticket);
             }
         }
+    }
+
+    static String classifyRpcErrorCode(Throwable t, boolean shizukuRunning, boolean shizukuPermission) {
+        if (!shizukuRunning) {
+            return "SHIZUKU_UNAVAILABLE";
+        }
+        if (!shizukuPermission) {
+            return "SHIZUKU_PERMISSION_DENIED";
+        }
+        String msg = t == null || t.getMessage() == null ? "" : t.getMessage();
+        if (msg.contains("GENERATION_EPOCH_STALE")) {
+            return "USER_TAKEOVER_EPOCH_REVOKED";
+        }
+        if (msg.contains("Shizuku is not running") || msg.contains("Shizuku service")) {
+            return "SHIZUKU_UNAVAILABLE";
+        }
+        if (msg.contains("permission")) {
+            return "SHIZUKU_PERMISSION_DENIED";
+        }
+        if (msg.contains("Timed out") || msg.contains("timeout")) {
+            return "SHIZUKU_BIND_TIMEOUT";
+        }
+        return "RPC_ERROR";
     }
 
     /** #150: fetch and verify 256 KiB Binder frames for responses the service chunked. */

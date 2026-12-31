@@ -98,4 +98,14 @@ final class MirrorViewportMath {
         }
         return String.format(Locale.US, "%.1fx", scale);
     }
+
+    /**
+     * Formats the read-only top-bar zoom indicator as an integer percentage (`100%`–`400%`)
+     * with `tabular-nums` compatibility (#404).
+     */
+    static String formatZoomPercent(float scale) {
+        float clamped = clampScale(scale);
+        int pct = Math.max(100, Math.min(400, Math.round(clamped * 100f)));
+        return pct + "%";
+    }
 }

@@ -541,6 +541,8 @@ public final class ChaosRelayService extends Service {
         final long periodMs = Math.max(33L, Math.round(1000.0 / boundedFps));
         final String canonicalHostId = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(hostTarget, replySrcId);
         final String[] lastCaptureErrCode = new String[]{""};
+        final int[] consecutiveFatalErrors = new int[]{0};
+        final int MAX_CONSECUTIVE_FATAL_CAPTURE_ERRORS = 3;
         stopStreamFramePump();
         synchronized (streamPumpLock) {
             streamPumpLastFrameHash = "";
@@ -552,10 +554,12 @@ public final class ChaosRelayService extends Service {
                     return t;
                 });
             }
-            streamPumpFuture = streamPumpExec.scheduleAtFixedRate(() -> {
+            // #402: scheduleWithFixedDelay prevents 30Hz catch-up hammering + 3-strike fatal stop & VD cleanup.
+            streamPumpFuture = streamPumpExec.scheduleWithFixedDelay(() -> {
                 try {
                     if (activeSocketRef == null) {
                         stopStreamFramePump();
+                        screenWakePolicy.onSessionEnd("stream_socket_closed");
                         return;
                     }
                     JSONObject frameReq = new JSONObject()
@@ -575,9 +579,11 @@ public final class ChaosRelayService extends Service {
                     String st = res.optString("state", "");
                     if ("IDLE_LINK_REST".equals(st)) {
                         stopStreamFramePump();
+                        screenWakePolicy.onSessionEnd("stream_idle");
                         return;
                     }
                     if ("SECURE_SURFACE_PROTECTED".equals(st)) {
+                        consecutiveFatalErrors[0] = 0;
                         if (!streamPumpSecureNoticeSent) {
                             streamPumpSecureNoticeSent = true;
                             JSONObject secStatus = new JSONObject()
@@ -593,13 +599,18 @@ public final class ChaosRelayService extends Service {
                     streamPumpSecureNoticeSent = false;
                     if (!res.optBoolean("ok", true)) {
                         String errCode = res.optString("error_code", "CAPTURE_ERROR");
-                        if (!errCode.equals(lastCaptureErrCode[0])) {
+                        consecutiveFatalErrors[0]++;
+                        if (!errCode.equals(lastCaptureErrCode[0])
+                                || consecutiveFatalErrors[0] >= MAX_CONSECUTIVE_FATAL_CAPTURE_ERRORS) {
                             lastCaptureErrCode[0] = errCode;
+                            res.put("target_fps", 0);
                             mgr.appendLog(
                                     AuditLogBuffer.Category.ERRORS,
                                     AuditLogBuffer.Level.WARN,
                                     "Stream frame pump capture error ("
-                                            + MultiTransportFailover.redactSensitive(errCode) + ").");
+                                            + MultiTransportFailover.redactSensitive(errCode)
+                                            + ", strike " + consecutiveFatalErrors[0] + "/"
+                                            + MAX_CONSECUTIVE_FATAL_CAPTURE_ERRORS + ").");
                             JSONObject errStatus = new JSONObject()
                                     .put("type", "stream.status")
                                     .put("src_device_id", canonicalHostId)
@@ -608,9 +619,23 @@ public final class ChaosRelayService extends Service {
                                     .put("payload", res);
                             sendStreamMessageAsync(errStatus);
                         }
+                        if (consecutiveFatalErrors[0] >= MAX_CONSECUTIVE_FATAL_CAPTURE_ERRORS) {
+                            stopStreamFramePump();
+                            screenWakePolicy.onSessionEnd("stream_pump_fatal_backoff");
+                            if (displayId != 0 && !"main".equalsIgnoreCase(screen)) {
+                                try {
+                                    mgr.executeRpc(new JSONObject().put("cmd", "stop_bg"));
+                                } catch (Throwable ignoredCleanup) {
+                                }
+                            }
+                        }
                         return;
                     }
+                    consecutiveFatalErrors[0] = 0;
                     lastCaptureErrCode[0] = "";
+                    if (res.optBoolean("rate_limited_skip", false)) {
+                        return;
+                    }
                     String b64 = res.optString("jpeg_base64", res.optString("frame_b64", ""));
                     if (b64.isEmpty()) {
                         return;
@@ -1797,10 +1822,21 @@ public final class ChaosRelayService extends Service {
                                 hostTarget, localNick);
                         final String replySrcId = ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(
                                 activeRelayDeviceId, localNick);
+                        final String rawScreen = streamMsg.optString("screen", "").trim();
+                        final String rawSurface = streamMsg.optString("execution_surface", "").trim();
+                        final Object rawDispObj = streamMsg.opt("display_id");
+                        final String rawDispStr = rawDispObj == null ? "" : String.valueOf(rawDispObj).trim();
+                        final boolean implicitDisplay0Main = rawScreen.isEmpty()
+                                && rawSurface.isEmpty()
+                                && ("display-0".equalsIgnoreCase(rawDispStr) || "0".equals(rawDispStr))
+                                && cfg.allowMainDisplay();
+                        final String effectiveScreen = implicitDisplay0Main
+                                ? "main"
+                                : (rawScreen.isEmpty() ? "background" : rawScreen);
                         final int parsedDisplayId = OwnerPolicy.parseStreamDisplayIdForAndroidHost(
-                                streamMsg.opt("display_id"),
-                                streamMsg.optString("screen", "background"),
-                                streamMsg.optString("execution_surface", ""));
+                                rawDispObj,
+                                effectiveScreen,
+                                rawSurface);
                         rpcPool.execute(() -> {
                             final String viewerSrcId = streamMsg.optString("src_device_id", "");
                             try {
@@ -1818,6 +1854,7 @@ public final class ChaosRelayService extends Service {
                                 JSONObject cleanStreamMsg = new JSONObject(streamMsg.toString());
                                 stripUntrustedOriginFlags(cleanStreamMsg);
                                 cleanStreamMsg.put("remote_origin", true);
+                                cleanStreamMsg.put("screen", effectiveScreen);
                                 if (parsedDisplayId >= 0) {
                                     cleanStreamMsg.put("display_id", parsedDisplayId);
                                 } else {
@@ -1869,14 +1906,22 @@ public final class ChaosRelayService extends Service {
                                         && res != null
                                         && res.optBoolean("ok", false)
                                         && streamMsg.optBoolean("viewer_visible", true)) {
+                                    // Acquire wake hold ONLY after authenticated stream.start succeeds with visible viewer (#402).
+                                    screenWakePolicy.onSessionStart(
+                                            "stream.start",
+                                            cfg.keepScreenAwakeDuringSession(),
+                                            cfg.wakeScreenForSession(),
+                                            System.currentTimeMillis(),
+                                            ScreenWakeHoldPolicy.DEFAULT_MAX_HOLD_MS);
+                                    int negotiatedFps = res.optInt("target_fps", streamMsg.optInt("requested_fps", 30));
                                     startStreamFramePump(
                                             mgr,
                                             cfg,
                                             replySrcId,
                                             viewerSrcId,
                                             replyHostTarget,
-                                            streamMsg.optInt("requested_fps", 30),
-                                            streamMsg.optString("screen", "background"),
+                                            Math.max(1, negotiatedFps),
+                                            effectiveScreen,
                                             parsedDisplayId,
                                             streamMsg.optInt("max_width", 720),
                                             streamMsg.optInt("quality", 65));
@@ -1886,6 +1931,7 @@ public final class ChaosRelayService extends Service {
                                         && ("IDLE_LINK_REST".equals(res.optString("state", ""))
                                             || streamMsg.optBoolean("takeover", false))) {
                                     stopStreamFramePump();
+                                    screenWakePolicy.onSessionEnd("stream.stop");
                                 }
                             } catch (Throwable t) {
                                 String errMsg = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
@@ -1900,6 +1946,8 @@ public final class ChaosRelayService extends Service {
                                     JSONObject errPayload = new JSONObject()
                                             .put("ok", false)
                                             .put("cmd", type)
+                                            .put("target_fps", 0)
+                                            .put("state", "CAPTURE_ERROR")
                                             .put("error_code", errMsg.contains(":") ? errMsg.substring(0, errMsg.indexOf(':')).trim() : "STREAM_AUTH_ERROR")
                                             .put("error", MultiTransportFailover.redactSensitive(errMsg));
                                     JSONObject reply = new JSONObject()

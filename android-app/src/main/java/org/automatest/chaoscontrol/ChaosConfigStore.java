@@ -344,7 +344,12 @@ final class ChaosConfigStore {
         this.deviceNickname = resolvedNick;
         this.deviceSpkiSha256 = safeTrim(resolvedDevSpki);
         this.sealedOwnerSpkiB64 = safeTrim(resolvedOwnerSpki);
-        this.allowMainDisplay = safeGetBoolean(prefs, "allow_main_display", false);
+        boolean hasOwnerTrust = SealedConfig.SEALED_MODE
+                || (!this.sealedOwnerSpkiB64.isEmpty()
+                        && !this.secretHex.isEmpty()
+                        && !this.e2eeKeyHex.isEmpty());
+        this.allowMainDisplay = safeGetBoolean(
+                prefs, "allow_main_display", resolveDefaultAllowMainDisplay(hasOwnerTrust));
         this.keepScreenAwakeDuringSession = safeGetBoolean(
                 prefs, KEY_KEEP_SCREEN_AWAKE_DURING_SESSION, DEFAULT_KEEP_SCREEN_AWAKE_DURING_SESSION);
         this.wakeScreenForSession = safeGetBoolean(
@@ -368,6 +373,10 @@ final class ChaosConfigStore {
         this.cachedPeersJson = rawCachedPeers.getBytes(StandardCharsets.UTF_8).length <= MAX_CACHED_PEERS_JSON_BYTES
                 ? rawCachedPeers
                 : "";
+    }
+
+    static boolean resolveDefaultAllowMainDisplay(boolean hasOwnerTrust) {
+        return hasOwnerTrust;
     }
 
     private static String safeGetString(SharedPreferences p, String key, String def) {
