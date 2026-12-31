@@ -810,8 +810,9 @@ public final class AboutVersionHarness {
         self.assertIn("hud-proof-win32:", ci_yml)
         self.assertIn("merge-readiness:", ci_yml)
 
-        # 2. ci-apple.yml runs on PRs, main, schedule, manual dispatch, with 40-char SHA pins & persist-credentials: false
-        self.assertIn("pull_request:", ci_apple_yml)
+        # 2. ci-apple.yml runs nightly (schedule + workflow_dispatch only), with 40-char SHA pins & persist-credentials: false
+        self.assertNotIn("pull_request:", ci_apple_yml)
+        self.assertNotIn("push:", ci_apple_yml)
         self.assertIn("schedule:", ci_apple_yml)
         self.assertIn("workflow_dispatch:", ci_apple_yml)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", ci_apple_yml)
