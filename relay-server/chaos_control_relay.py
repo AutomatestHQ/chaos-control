@@ -6740,6 +6740,18 @@ def _drive_credentials() -> tuple[str, str, str] | None:
     return None
 
 
+def _is_drive_owner_hash_salt_missing() -> bool:
+    if not os.environ.get("CHAOS_EXPECTED_OWNER_HASH", "").strip():
+        return False
+    salt_b64 = os.environ.get("CHAOS_OWNER_PBKDF2_SALT_B64", "").strip()
+    if not salt_b64:
+        return True
+    try:
+        return len(base64.b64decode(salt_b64, validate=True)) < 16
+    except ValueError:
+        return True
+
+
 def _is_eligible_drive_file(
     f: Any,
     rejected: dict[str, None],
@@ -12370,6 +12382,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 "named_devices": state.snapshot_named_mobile_devices(now_ms=now_ms),
                 "fleet": state.snapshot_fleet(now_ms=now_ms),
                 "drive_worker_configured": _drive_credentials() is not None,
+                "drive_owner_hash_salt_missing": _is_drive_owner_hash_salt_missing(),
                 "legacy_goal_enabled": _legacy_goal_enabled(),
                 "agent_configured": bool(_legacy_goal_enabled() and os.environ.get("AGENT_API_KEY", "").strip()),
             })

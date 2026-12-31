@@ -2350,11 +2350,25 @@ class LinuxAtSpiAdapter(BaseDesktopUiAdapter):
     _required_binaries = ("python3", "gdbus")
     _supported_ops = frozenset({"window_list", "ui_tree", "focus_window", "act_background", "ui_replace_text", "scroll", "key", "drag"})
 
+    def _resolve_atspi_python(self) -> str:
+        raw = str(os.environ.get("CHAOS_CONTROL_ATSPI_PYTHON") or "").strip()
+        if raw and "\x00" not in raw and "\n" not in raw and "\r" not in raw:
+            cand = Path(raw).expanduser()
+            if (
+                cand.is_absolute()
+                and cand.name.lower().startswith("python")
+                and cand.is_file()
+                and os.access(str(cand), os.X_OK)
+            ):
+                return str(cand)
+        return "python3"
+
     def _probe_live_runtime_ready(self) -> bool:
         try:
             display_extra = _discover_linux_display_env()
+            py_exe = self._resolve_atspi_python()
             res = _default_subprocess_runner(
-                ["python3", "-I", "-c", "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi"],
+                [py_exe, "-I", "-c", "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi"],
                 env_extra=display_extra or None,
                 timeout_s=3.0,
                 extra_scrub_env=self._extra_scrub_env,
@@ -2379,7 +2393,7 @@ class LinuxAtSpiAdapter(BaseDesktopUiAdapter):
     def _build_op_argv(self, op: str) -> list[str] | None:
         if self._runner is None and op not in self._supported_ops:
             return None
-        return ["python3", "-I", "-c", _LINUX_ATSPI_SCRIPT]
+        return [self._resolve_atspi_python(), "-I", "-c", _LINUX_ATSPI_SCRIPT]
 
 
 class WindowsUiAutomationAdapter(BaseDesktopUiAdapter):

@@ -315,6 +315,20 @@ def _python_has_compiled_cryptography(python_exe: str) -> bool:
         return False
 
 
+def _python_has_gi(python_exe: str) -> bool:
+    try:
+        proc = subprocess.run(
+            [python_exe, "-c", "import gi; print('ok')"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def provision_daemon_venv(
     venv_dir: Path,
     *,
@@ -330,6 +344,7 @@ def provision_daemon_venv(
             "venv_dir": str(target),
             "python": str(venv_py),
             "compiled_cryptography": True,
+            "gi_available": _python_has_gi(str(venv_py)) if sys.platform.startswith("linux") else False,
             "reused": True,
         }
 
@@ -337,7 +352,14 @@ def provision_daemon_venv(
     use_system_site = False
     if chosen_py is None:
         sys_py = "/usr/bin/python3"
-        if Path(sys_py).is_file() and _python_has_compiled_cryptography(sys_py):
+        if (
+            Path(sys_py).is_file()
+            and _python_has_compiled_cryptography(sys_py)
+            and (not sys.platform.startswith("linux") or _python_has_gi(sys_py))
+        ):
+            chosen_py = sys_py
+            use_system_site = True
+        elif Path(sys_py).is_file() and _python_has_compiled_cryptography(sys_py):
             chosen_py = sys_py
             use_system_site = True
         else:
@@ -363,6 +385,7 @@ def provision_daemon_venv(
             "venv_dir": str(target),
             "python": str(venv_py),
             "compiled_cryptography": False,
+            "gi_available": False,
             "error_code": "VENV_CREATE_FAILED",
             "error": (proc.stderr or proc.stdout or "").strip()[:300],
         }
@@ -382,6 +405,7 @@ def provision_daemon_venv(
                 "venv_dir": str(target),
                 "python": str(venv_py),
                 "compiled_cryptography": False,
+                "gi_available": False,
                 "error_code": "CRYPTOGRAPHY_INSTALL_FAILED",
                 "error": (pip_proc.stderr or pip_proc.stdout or "").strip()[:300],
             }
@@ -392,6 +416,7 @@ def provision_daemon_venv(
         "venv_dir": str(target),
         "python": str(venv_py),
         "compiled_cryptography": bool(has_crypto),
+        "gi_available": _python_has_gi(str(venv_py)) if sys.platform.startswith("linux") else False,
         "system_site_packages": use_system_site,
         "reused": False,
         **({} if has_crypto else {"error_code": "CRYPTOGRAPHY_IMPORT_FAILED"}),

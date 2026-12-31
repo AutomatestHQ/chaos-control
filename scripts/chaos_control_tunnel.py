@@ -1020,6 +1020,86 @@ def _save_tunnel_state(
     )
 
 
+def _clear_tunnel_state(secrets_dir: Path) -> None:
+    state_path = secrets_dir / _TUNNEL_STATE_FILE
+    try:
+        if is_link_or_junction(state_path):
+            return
+        state_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _default_kill_pid(pid: int, sig: int) -> None:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+        return
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _list_matching_cloudflared_pids(*, mode: str, local_port: int) -> list[int]:
+    if not sys.platform.startswith("linux"):
+        return []
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return []
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    matches: list[int] = []
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid <= 1 or pid == my_pid:
+            continue
+        try:
+            st = entry.stat()
+            if st.st_uid != my_uid:
+                continue
+        except OSError:
+            continue
+        cmdline = _read_proc_cmdline(pid)
+        if _is_valid_cloudflared_cmdline(cmdline, mode=mode, local_port=local_port):
+            matches.append(pid)
+    return sorted(matches)
+
+
+def _reap_cloudflared_pid(
+    pid: int,
+    *,
+    pid_alive_fn: Callable[[int], bool],
+    terminate_pid_fn: Callable[[int, int], None],
+    timeout_s: float = 5.0,
+) -> bool:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1 or pid == os.getpid():
+        return False
+    if not pid_alive_fn(pid):
+        return False
+    try:
+        terminate_pid_fn(pid, signal.SIGTERM)
+    except OSError:
+        return False
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    while time.monotonic() < deadline:
+        if not pid_alive_fn(pid):
+            return True
+        time.sleep(0.05)
+    if pid_alive_fn(pid):
+        kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+        try:
+            terminate_pid_fn(pid, kill_sig)
+        except OSError:
+            pass
+    return True
+
+
 def try_adopt_running_tunnel(
     *,
     secrets_dir: Path,
@@ -1118,6 +1198,9 @@ def run_tunnel_supervisor(
     proc_cmdline_fn: Callable[[int], list[str] | None] | None = None,
     pid_alive_fn: Callable[[int], bool] | None = None,
     health_check_fn: Callable[[str, int], bool] | None = None,
+    preserve_healthy_on_stop: bool | None = None,
+    terminate_pid_fn: Callable[[int, int], None] | None = None,
+    list_orphan_pids_fn: Callable[[], list[int]] | None = None,
 ) -> int:
     """Supervise cloudflared and auto-publish encrypted CCB1. beacons on start, rotation, and refresh."""
     norm_mode = str(mode or "quick").strip().lower()
@@ -1135,6 +1218,58 @@ def run_tunnel_supervisor(
     local_relay_url = f"http://127.0.0.1:{local_port}"
     eff_stop = stop_event or threading.Event()
     eff_pid_alive = pid_alive_fn or _is_pid_alive
+    eff_proc_cmdline = proc_cmdline_fn or _read_proc_cmdline
+    if preserve_healthy_on_stop is None:
+        env_preserve = os.environ.get("CHAOS_CONTROL_TUNNEL_PRESERVE_ON_STOP", "1").strip().lower()
+        eff_preserve_on_stop = env_preserve not in ("0", "false", "no", "off")
+    else:
+        eff_preserve_on_stop = bool(preserve_healthy_on_stop)
+    real_os_reap = popen_factory is None and pid_alive_fn is None and proc_cmdline_fn is None
+    eff_terminate_pid = terminate_pid_fn or (_default_kill_pid if real_os_reap else None)
+
+    def _do_reap_pid(target_pid: int) -> bool:
+        if eff_terminate_pid is None:
+            return False
+        reaped = _reap_cloudflared_pid(
+            target_pid,
+            pid_alive_fn=eff_pid_alive,
+            terminate_pid_fn=eff_terminate_pid,
+            timeout_s=5.0 if real_os_reap else 0.15,
+        )
+        if reaped:
+            _log_safe(f"reaped_orphan_cloudflared pid={target_pid}")
+        return reaped
+
+    def _reap_stale_orphans(exclude_pid: int | None = None) -> None:
+        if eff_terminate_pid is None:
+            return
+        candidates: set[int] = set()
+        state_doc = _read_private_json_safe(secrets_dir / _TUNNEL_STATE_FILE, _MAX_STATE_BYTES)
+        if isinstance(state_doc, dict):
+            raw_pid = state_doc.get("pid")
+            raw_port = state_doc.get("port")
+            raw_mode = str(state_doc.get("mode") or "quick").strip().lower()
+            if (
+                not isinstance(raw_pid, bool)
+                and isinstance(raw_pid, int)
+                and raw_pid > 1
+                and raw_pid != exclude_pid
+                and raw_port == local_port
+                and raw_mode == norm_mode
+                and eff_pid_alive(raw_pid)
+                and _is_valid_cloudflared_cmdline(eff_proc_cmdline(raw_pid), mode=norm_mode, local_port=local_port)
+            ):
+                candidates.add(raw_pid)
+        if list_orphan_pids_fn is not None:
+            for orphan_pid in list_orphan_pids_fn():
+                if not isinstance(orphan_pid, bool) and isinstance(orphan_pid, int) and orphan_pid > 1 and orphan_pid != exclude_pid:
+                    candidates.add(orphan_pid)
+        elif real_os_reap:
+            for orphan_pid in _list_matching_cloudflared_pids(mode=norm_mode, local_port=local_port):
+                if orphan_pid != exclude_pid:
+                    candidates.add(orphan_pid)
+        for orphan_pid in sorted(candidates):
+            _do_reap_pid(orphan_pid)
 
     state_lock = threading.Lock()
     current_url: dict[str, str] = {"value": named_https_url}
@@ -1158,6 +1293,7 @@ def run_tunnel_supervisor(
     )
     if adopted is not None:
         adopted_pid, adopted_url = adopted
+        _reap_stale_orphans(exclude_pid=adopted_pid)
         with state_lock:
             current_url["value"] = adopted_url
             url_event.set()
@@ -1170,6 +1306,7 @@ def run_tunnel_supervisor(
         )
         _log_safe("adopted_running_cloudflared")
     elif popen_factory is not None:
+        _reap_stale_orphans(exclude_pid=None)
         proc = popen_factory(
             cmd,
             stdout=subprocess.DEVNULL,
@@ -1178,6 +1315,7 @@ def run_tunnel_supervisor(
             bufsize=1,
         )
     else:
+        _reap_stale_orphans(exclude_pid=None)
         log_tail_path = _open_private_tunnel_log(secrets_dir)
         write_flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         log_fd = os.open(log_tail_path, write_flags)
@@ -1312,6 +1450,8 @@ def run_tunnel_supervisor(
                 next_health_probe_mono = now_mono + _TUNNEL_HEALTH_POLL_INTERVAL_S
                 if not eff_runtime_health(active_url, local_port):
                     _log_safe("adopted_cloudflared_unhealthy")
+                    _do_reap_pid(adopted_pid)
+                    _clear_tunnel_state(secrets_dir)
                     return 1
             if active_url != observed_url:
                 observed_url = active_url
@@ -1375,7 +1515,7 @@ def run_tunnel_supervisor(
             try:
                 if proc.poll() is None:
                     should_preserve = False
-                    if eff_stop.is_set() and exit_url:
+                    if eff_preserve_on_stop and eff_stop.is_set() and exit_url:
                         if eff_runtime_health is None:
                             should_preserve = True
                         else:
@@ -1387,17 +1527,41 @@ def run_tunnel_supervisor(
                             pass
                         _log_safe("preserving_healthy_cloudflared_on_exit")
                     else:
-                        proc.terminate()
+                        if real_os_reap and os.name == "posix" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 1:
+                            try:
+                                os.killpg(proc.pid, signal.SIGTERM)
+                            except OSError:
+                                proc.terminate()
+                        else:
+                            proc.terminate()
                         try:
                             proc.wait(timeout=5.0)
                         except subprocess.TimeoutExpired:
-                            proc.kill()
+                            if real_os_reap and os.name == "posix" and isinstance(getattr(proc, "pid", None), int) and proc.pid > 1:
+                                try:
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                                except OSError:
+                                    proc.kill()
+                            else:
+                                proc.kill()
                             try:
                                 proc.wait(timeout=5.0)
                             except subprocess.TimeoutExpired:
                                 pass
+                        if not eff_preserve_on_stop:
+                            _clear_tunnel_state(secrets_dir)
             except OSError:
                 pass
+        elif adopted_pid is not None:
+            adopted_healthy = True
+            if eff_runtime_health is not None and exit_url:
+                try:
+                    adopted_healthy = bool(eff_runtime_health(exit_url, local_port))
+                except Exception:
+                    adopted_healthy = False
+            if (not eff_preserve_on_stop) or (not adopted_healthy):
+                _do_reap_pid(adopted_pid)
+                _clear_tunnel_state(secrets_dir)
         if reader_thr is not None:
             reader_thr.join(timeout=1.0)
         stderr_stream = getattr(proc, "stderr", None) if proc is not None else None
@@ -1428,6 +1592,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ntfy-url", default=os.environ.get("CHAOS_CCB1_NTFY_URL", CCB1_NTFY_BASE_URL))
     ap.add_argument("--refresh-interval-s", type=float, default=_DEFAULT_REFRESH_INTERVAL_S)
     ap.add_argument("--ttl-ms", type=int, default=CCB1_DEFAULT_TUNNEL_TTL_MS)
+    ap.add_argument(
+        "--no-preserve-on-stop",
+        action="store_true",
+        help="Terminate child or adopted cloudflared cleanly on SIGTERM/SIGINT instead of preserving.",
+    )
     args = ap.parse_args(argv)
 
     stop_event = threading.Event()
@@ -1452,6 +1621,7 @@ def main(argv: list[str] | None = None) -> int:
         refresh_interval_s=args.refresh_interval_s,
         ttl_ms=args.ttl_ms,
         stop_event=stop_event,
+        preserve_healthy_on_stop=False if args.no_preserve_on_stop else None,
     )
 
 

@@ -17,13 +17,27 @@ if [ -f "$SCRIPT_DIR/../chaos-control-pairing-vault.json" ] && [ ! -f "$CONF/pai
   chmod 600 "$CONF/pairing-vault.json"
 fi
 
+GDRIVE_ENV="$CONF/gdrive-queue.env"
+if [ ! -f "$GDRIVE_ENV" ]; then
+  cat << 'EOF' > "$GDRIVE_ENV"
+GDRIVE_CLIENT_ID=REPLACE_WITH_CLIENT_ID
+GDRIVE_CLIENT_SECRET=REPLACE_WITH_CLIENT_SECRET
+GDRIVE_REFRESH_TOKEN=REPLACE_WITH_REFRESH_TOKEN
+GDRIVE_QUEUE_FOLDER_ID=REPLACE_WITH_QUEUE_FOLDER_ID
+GDRIVE_RESULTS_FOLDER_ID=REPLACE_WITH_RESULTS_FOLDER_ID
+EOF
+fi
+chmod 600 "$GDRIVE_ENV"
+
 cat << 'EOF' > "$UNIT_DIR/chaos-control-relay.service"
+# X-ChaosControl-Managed: v4
 [Unit]
 Description=ChaosControl Phone Relay Daemon (by Automatest)
 After=network-online.target
 
 [Service]
 Type=simple
+EnvironmentFile=-%h/.config/chaos-control/gdrive-queue.env
 ExecStart=/usr/bin/python3 %h/.local/share/chaos-control-relay/chaos_control_relay.py --host 127.0.0.1 --port 19445 --vault %h/.config/chaos-control/pairing-vault.json
 Restart=always
 RestartSec=3
