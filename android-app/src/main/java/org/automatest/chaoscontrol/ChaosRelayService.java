@@ -1764,7 +1764,9 @@ public final class ChaosRelayService extends Service {
                         .put("slot", "mobile")
                         .put("nickname", cfg.deviceNickname())
                         .put("platform", "android")
-                        .put("device", Build.MANUFACTURER + " " + Build.MODEL);
+                        .put("device", Build.MANUFACTURER + " " + Build.MODEL)
+                        .put("app_version", resolveAppVersionName())
+                        .put("app_version_code", resolveAppVersionCode());
                 String helloSubslot = cfg.subslotDeviceId();
                 if (!helloSubslot.isEmpty()) {
                     hello.put("subslot_device_id", helloSubslot);
@@ -2225,6 +2227,8 @@ public final class ChaosRelayService extends Service {
         if ("device.capabilities".equals(cmd)) {
             JSONObject caps = rawRes.optJSONObject("capabilities");
             if (caps != null) {
+                caps.put("app_version", resolveAppVersionName());
+                caps.put("app_version_code", resolveAppVersionCode());
                 caps.put("keep_screen_awake_during_session", cfg.keepScreenAwakeDuringSession());
                 caps.put("wake_screen_for_active_session_and_restore", cfg.wakeScreenForSession());
                 caps.put("woke_display_for_session", screenWakePolicy.wokeDisplayForSession());
@@ -2235,6 +2239,28 @@ public final class ChaosRelayService extends Service {
             return new JSONObject(ShaftMcpMobileAdapter.redactSensitiveNodes(rawRes.toString()));
         }
         return rawRes;
+    }
+
+    private String resolveAppVersionName() {
+        try {
+            android.content.pm.PackageInfo pkgInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pkgInfo != null && pkgInfo.versionName != null && !pkgInfo.versionName.trim().isEmpty()) {
+                return pkgInfo.versionName.trim();
+            }
+        } catch (Throwable ignored) {
+        }
+        return "unknown";
+    }
+
+    private long resolveAppVersionCode() {
+        try {
+            android.content.pm.PackageInfo pkgInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (pkgInfo != null) {
+                return Math.max(0L, pkgInfo.getLongVersionCode());
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0L;
     }
 
     private static JSONObject applyOwnerPolicyToStep(

@@ -98,6 +98,11 @@ final class MirrorGestureController {
     private boolean activeDoubleTapDrag = false;
     private double doubleTapDragStartX = 0.5;
     private double doubleTapDragStartY = 0.5;
+    // Deferred single-tap commit prevents emitting TAP + DOUBLE_CLICK (3 clicks total) on double-tap.
+    private boolean pendingSingleTap = false;
+    private long pendingSingleTapDueMs = 0L;
+    private double pendingSingleTapNormX = 0.5;
+    private double pendingSingleTapNormY = 0.5;
 
     // Multi-finger tap & scroll state
     private int maxPointersInGesture = 1;
@@ -168,11 +173,42 @@ final class MirrorGestureController {
     void resetTransientGestureState() {
         pendingDoubleTapDrag = false;
         activeDoubleTapDrag = false;
+        pendingSingleTap = false;
+        pendingSingleTapDueMs = 0L;
         maxPointersInGesture = 1;
         multiMovedPastSlop = false;
         initialTwoFingerSpanPx = 0f;
         scrollAccumX = 0.0;
         scrollAccumY = 0.0;
+    }
+
+    boolean hasPendingTap() {
+        return pendingSingleTap;
+    }
+
+    long pendingTapDueMs() {
+        return pendingSingleTapDueMs;
+    }
+
+    void cancelPendingTap() {
+        pendingSingleTap = false;
+        pendingSingleTapDueMs = 0L;
+    }
+
+    GestureEvent flushPendingTap(long nowMs) {
+        if (!pendingSingleTap || nowMs < pendingSingleTapDueMs) {
+            return GestureEvent.none();
+        }
+        return flushPendingTapNow();
+    }
+
+    GestureEvent flushPendingTapNow() {
+        if (!pendingSingleTap) {
+            return GestureEvent.none();
+        }
+        pendingSingleTap = false;
+        pendingSingleTapDueMs = 0L;
+        return GestureEvent.point(ActionType.TAP, pendingSingleTapNormX, pendingSingleTapNormY);
     }
 
     /**
@@ -185,6 +221,10 @@ final class MirrorGestureController {
         activeDoubleTapDrag = false;
         boolean withinTime = (nowMs - lastSingleTapUpMs) >= 0L && (nowMs - lastSingleTapUpMs) <= DOUBLE_TAP_WINDOW_MS;
         boolean withinSlop = Math.hypot(x - lastSingleTapX, y - lastSingleTapY) <= Math.max(1f, doubleTapSlopPx);
+        if (withinTime && withinSlop) {
+            pendingSingleTap = false;
+            pendingSingleTapDueMs = 0L;
+        }
         pendingDoubleTapDrag = trackpadMode && withinTime && withinSlop;
         if (pendingDoubleTapDrag) {
             doubleTapDragStartX = cursorNormX;
@@ -202,6 +242,8 @@ final class MirrorGestureController {
     void onPointerDown(int pointerCount, float centroidX, float centroidY, float spanPx, long nowMs) {
         pendingDoubleTapDrag = false;
         activeDoubleTapDrag = false;
+        pendingSingleTap = false;
+        pendingSingleTapDueMs = 0L;
         if (pointerCount > maxPointersInGesture) {
             maxPointersInGesture = pointerCount;
         }
@@ -315,6 +357,8 @@ final class MirrorGestureController {
      * Desktop targets map long-press to {@code RIGHT_CLICK}; Android targets map to {@code LONG_PRESS}.
      */
     GestureEvent onLongPress(double directNormX, double directNormY) {
+        pendingSingleTap = false;
+        pendingSingleTapDueMs = 0L;
         double nx = trackpadMode ? cursorNormX : clamp01(directNormX);
         double ny = trackpadMode ? cursorNormY : clamp01(directNormY);
         cursorNormX = nx;
@@ -342,11 +386,15 @@ final class MirrorGestureController {
             if (activeDoubleTapDrag) {
                 activeDoubleTapDrag = false;
                 pendingDoubleTapDrag = false;
+                pendingSingleTap = false;
+                pendingSingleTapDueMs = 0L;
                 lastSingleTapUpMs = -DOUBLE_TAP_WINDOW_MS * 2L;
                 return GestureEvent.drag(doubleTapDragStartX, doubleTapDragStartY, cursorNormX, cursorNormY);
             }
             if (movedPastSlop) {
                 pendingDoubleTapDrag = false;
+                pendingSingleTap = false;
+                pendingSingleTapDueMs = 0L;
                 // Emit final pointer settle position so remote cursor matches reticle exactly.
                 lastMoveEmitMs = nowMs;
                 return GestureEvent.point(ActionType.MOVE, cursorNormX, cursorNormY);
@@ -357,13 +405,19 @@ final class MirrorGestureController {
                             && Math.hypot(upX - lastSingleTapX, upY - lastSingleTapY) <= Math.max(1f, doubleTapSlopPx));
             pendingDoubleTapDrag = false;
             if (isDouble) {
+                pendingSingleTap = false;
+                pendingSingleTapDueMs = 0L;
                 lastSingleTapUpMs = -DOUBLE_TAP_WINDOW_MS * 2L;
                 return GestureEvent.point(ActionType.DOUBLE_CLICK, cursorNormX, cursorNormY);
             }
             lastSingleTapUpMs = nowMs;
             lastSingleTapX = upX;
             lastSingleTapY = upY;
-            return GestureEvent.point(ActionType.TAP, cursorNormX, cursorNormY);
+            pendingSingleTap = true;
+            pendingSingleTapDueMs = nowMs + DOUBLE_TAP_WINDOW_MS;
+            pendingSingleTapNormX = cursorNormX;
+            pendingSingleTapNormY = cursorNormY;
+            return GestureEvent.none();
         }
 
         // Direct Touch mode
@@ -372,6 +426,8 @@ final class MirrorGestureController {
         cursorNormX = nx;
         cursorNormY = ny;
         if (movedPastSlop) {
+            pendingSingleTap = false;
+            pendingSingleTapDueMs = 0L;
             lastSingleTapUpMs = -DOUBLE_TAP_WINDOW_MS * 2L;
             return GestureEvent.drag(startNormX, startNormY, nx, ny);
         }
@@ -379,13 +435,19 @@ final class MirrorGestureController {
                 && (nowMs - lastSingleTapUpMs) <= DOUBLE_TAP_WINDOW_MS
                 && Math.hypot(upX - lastSingleTapX, upY - lastSingleTapY) <= Math.max(1f, doubleTapSlopPx);
         if (isDouble) {
+            pendingSingleTap = false;
+            pendingSingleTapDueMs = 0L;
             lastSingleTapUpMs = -DOUBLE_TAP_WINDOW_MS * 2L;
             return GestureEvent.point(ActionType.DOUBLE_CLICK, nx, ny);
         }
         lastSingleTapUpMs = nowMs;
         lastSingleTapX = upX;
         lastSingleTapY = upY;
-        return GestureEvent.point(ActionType.TAP, nx, ny);
+        pendingSingleTap = true;
+        pendingSingleTapDueMs = nowMs + DOUBLE_TAP_WINDOW_MS;
+        pendingSingleTapNormX = nx;
+        pendingSingleTapNormY = ny;
+        return GestureEvent.none();
     }
 
     static double clamp01(double v) {
