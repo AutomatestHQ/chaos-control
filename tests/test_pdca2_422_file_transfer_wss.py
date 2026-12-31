@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Real Android-to-Relay-to-Desktop WebSocket regression tests for #422.
 
-Reproduces the live secondary-mobile (`op13-test-01`) -> `rog` failure where a named
+Reproduces the live secondary-mobile (`secphone-test-01`) -> `workstation` failure where a named
 mobile peer holding its own isolated per-device `e2ee_master_key` streamed live frames
 successfully while `Files` (`file.list`, upload, download) failed with
 `FILE_REQ_MAC_INVALID` collapsed to `Browse failed [NetworkError]`.
@@ -262,8 +262,8 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                     d.mkdir(parents=True, exist_ok=True)
                 os.chmod(secrets_dir, 0o700)
 
-                seeded_file = dl_root / "hello-rog.txt"
-                seeded_bytes = b"ChaosControl live OP13->rog file transfer payload #422\n" * 64
+                seeded_file = dl_root / "hello-workstation.txt"
+                seeded_bytes = b"ChaosControl live named-mobile->workstation file transfer payload #422\n" * 64
                 seeded_file.write_bytes(seeded_bytes)
                 seeded_sha = hashlib.sha256(seeded_bytes).hexdigest()
 
@@ -273,12 +273,12 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
 
                 _, desk_pub = cc.generate_p256_keypair()
                 desk_entry = reg.enroll_device(
-                    nickname="rog",
+                    nickname="workstation",
                     slot="desktop",
                     platform="linux",
                     device_spki_b64=base64.b64encode(desk_pub).decode("ascii"),
                 )
-                target_host = str(desk_entry.get("device_id") or "slot:desktop:rog")
+                target_host = str(desk_entry.get("device_id") or "slot:desktop:workstation")
 
                 _, prim_pub = cc.generate_p256_keypair()
                 reg.enroll_device(
@@ -288,8 +288,8 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                     device_spki_b64=base64.b64encode(prim_pub).decode("ascii"),
                 )
 
-                # Enroll named secondary mobile (`oneplus13`) with isolated vault key K_op13 != K_primary
-                # AND separate Android Keystore ECDSA P-256 stream keypair (exact live OP13 topology).
+                # Enroll named secondary mobile (`phone-sec`) with isolated vault key K_sec != K_primary
+                # AND separate Android Keystore ECDSA P-256 stream keypair (exact live topology).
                 _, op13_enroll_pub = cc.generate_p256_keypair()
                 op13_enroll_sha = hashlib.sha256(op13_enroll_pub).hexdigest()
                 op13_ks_priv, op13_ks_pub = cc.generate_p256_keypair()
@@ -297,13 +297,13 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                 self.assertNotEqual(op13_key, primary_key)
 
                 reg.register_named_device(
-                    nickname="oneplus13",
+                    nickname="phone-sec",
                     slot="mobile",
                     platform="android",
                     device_spki_b64=base64.b64encode(op13_enroll_pub).decode("ascii"),
-                    subslot_device_id="sub-op13-test-01",
+                    subslot_device_id="sub-secphone-test-01",
                 )
-                op13_vault_path = secrets_dir / "mobile_pairing_vault_oneplus13.json"
+                op13_vault_path = secrets_dir / "mobile_pairing_vault_phone-sec.json"
                 op13_vault_path.write_text(
                     json.dumps(
                         {
@@ -333,7 +333,7 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                 port = int(server.sockets[0].getsockname()[1])
 
                 daemon = cdd.StandaloneDesktopDaemon(
-                    nickname="rog",
+                    nickname="workstation",
                     secrets_dir=secrets_dir,
                     bus_root=bus_root,
                     workspace_roots=[tmp],
@@ -362,8 +362,8 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                     mob_reader, mob_writer, _mob_auth = await _connect_mobile_ws(
                         port,
                         secret_hex,
-                        nickname="oneplus13",
-                        subslot_device_id="sub-op13-test-01",
+                        nickname="phone-sec",
+                        subslot_device_id="sub-secphone-test-01",
                     )
 
                     async def _send_and_await(msg: dict[str, Any], expect_type: str, req_id: str) -> dict[str, Any]:
@@ -378,16 +378,16 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                             if resp.get("type") == expect_type and str(resp.get("request_id") or "") == req_id:
                                 return resp
 
-                    # 1. Provision PeerStreamCapabilityCert as named mobile `oneplus13`
+                    # 1. Provision PeerStreamCapabilityCert as named mobile `phone-sec`
                     cert_req = _build_cert_request(
                         viewer_priv_pem=op13_ks_priv,
                         viewer_spki_der=op13_ks_pub,
                         e2ee_key=op13_key,
-                        viewer_nick="oneplus13",
+                        viewer_nick="phone-sec",
                         host_device_id=target_host,
-                        request_id="cert-op13-1",
+                        request_id="cert-sec-1",
                     )
-                    cert_resp = await _send_and_await(cert_req, "stream.cert_response", "cert-op13-1")
+                    cert_resp = await _send_and_await(cert_req, "stream.cert_response", "cert-sec-1")
                     self.assertTrue(cert_resp.get("ok"), cert_resp)
                     cert = cert_resp["peer_stream_cert"]
 
@@ -429,7 +429,7 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                     list_payload = list_resp["payload"]
                     self.assertTrue(list_payload.get("ok"), list_payload)
                     names = [e["name"] for e in list_payload.get("entries", [])]
-                    self.assertIn("hello-rog.txt", names, list_payload)
+                    self.assertIn("hello-workstation.txt", names, list_payload)
 
                     # 4. E2EE Upload (`file.upload.init` -> `chunk` -> `commit`) using op13's isolated key
                     upload_bytes = secrets.token_bytes(300 * 1024)  # multi-chunk (>256 KiB)
@@ -572,7 +572,7 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                     self.assertEqual(wrong_mac_resp["payload"].get("error_code"), "FILE_REQ_MAC_INVALID")
 
                     # 7. Fail-closed: revoked named device MUST reject `file.list`
-                    reg.revoke_device("oneplus13")
+                    reg.revoke_device("phone-sec")
                     revoked_resp = await _send_and_await(
                         _build_android_style_file_msg(
                             verb="file.list",
@@ -647,22 +647,22 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                     reg = DeviceRegistry(vault)
                     _, desk_pub = cc.generate_p256_keypair()
                     desk_entry = reg.enroll_device(
-                        nickname="rog",
+                        nickname="workstation",
                         slot="desktop",
                         platform="linux",
                         device_spki_b64=base64.b64encode(desk_pub).decode("ascii"),
                     )
-                    target_host = str(desk_entry.get("device_id") or "slot:desktop:rog")
+                    target_host = str(desk_entry.get("device_id") or "slot:desktop:workstation")
                     _, op13_enroll_pub = cc.generate_p256_keypair()
                     op13_enroll_sha = hashlib.sha256(op13_enroll_pub).hexdigest()
                     reg.register_named_device(
-                        nickname="oneplus13",
+                        nickname="phone-sec",
                         slot="mobile",
                         platform="android",
                         device_spki_b64=base64.b64encode(op13_enroll_pub).decode("ascii"),
-                        subslot_device_id="sub-java-op13",
+                        subslot_device_id="sub-java-sec",
                     )
-                    op13_vault = secrets_dir / "mobile_pairing_vault_oneplus13.json"
+                    op13_vault = secrets_dir / "mobile_pairing_vault_phone-sec.json"
                     op13_vault.write_text(
                         json.dumps(
                             {
@@ -691,7 +691,7 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                     )
                     port = int(server.sockets[0].getsockname()[1])
                     daemon = cdd.StandaloneDesktopDaemon(
-                        nickname="rog",
+                        nickname="workstation",
                         secrets_dir=secrets_dir,
                         bus_root=bus_root,
                         workspace_roots=[tmp],
@@ -867,14 +867,14 @@ public final class TestHarness422 {
 
         // 1b. Verify OwnerPolicy.isRelayOriginatedFileError fails closed on contradictory/spoofed hosts and ok:true
         ok(OwnerPolicy.isRelayOriginatedFileError("", "", "", true, "ft-1", true), "all-empty ok:false accepted");
-        ok(!OwnerPolicy.isRelayOriginatedFileError("rog", "evil", "", true, "ft-1", true), "contradictory outer host rejected");
-        ok(!OwnerPolicy.isRelayOriginatedFileError("rog", "", "evil", true, "ft-1", true), "contradictory payload host rejected");
+        ok(!OwnerPolicy.isRelayOriginatedFileError("workstation", "evil", "", true, "ft-1", true), "contradictory outer host rejected");
+        ok(!OwnerPolicy.isRelayOriginatedFileError("workstation", "", "evil", true, "ft-1", true), "contradictory payload host rejected");
         ok(!OwnerPolicy.isRelayOriginatedFileError("", "", "", false, "ft-1", true), "all-empty ok:true rejected");
         ok(!OwnerPolicy.isRelayOriginatedFileError("", "", "", true, "ft-1", false), "unsolicited reqId rejected");
 
-        // 2. Connect real Android Rfc6455TlsWebSocket to live relay + desktop daemon as named `oneplus13`
+        // 2. Connect real Android Rfc6455TlsWebSocket to live relay + desktop daemon as named `phone-sec`
         BlockingQueue<String> inbox = new LinkedBlockingQueue<>();
-        URI uri = new URI("ws://127.0.0.1:" + port + "/ws?role=mobile&slot=mobile&nickname=oneplus13&subslot_device_id=sub-java-op13");
+        URI uri = new URI("ws://127.0.0.1:" + port + "/ws?role=mobile&slot=mobile&nickname=phone-sec&subslot_device_id=sub-java-sec");
         Rfc6455TlsWebSocket ws = new Rfc6455TlsWebSocket(uri);
         ws.connect(5000);
         Thread readerThread = new Thread(() -> ws.readLoop(new Rfc6455TlsWebSocket.Listener() {
@@ -889,8 +889,8 @@ public final class TestHarness422 {
             String nonce = extractString(chal, "nonce");
             String authHmac = Rfc6455TlsWebSocket.computeHmacHex(secretHex, nonce);
             ws.sendText("{\"type\":\"auth\",\"hmac\":\"" + authHmac
-                    + "\",\"slot\":\"mobile\",\"platform\":\"android\",\"nickname\":\"oneplus13\","
-                    + "\"subslot_device_id\":\"sub-java-op13\",\"protocol\":3,\"sealed\":true}");
+                    + "\",\"slot\":\"mobile\",\"platform\":\"android\",\"nickname\":\"phone-sec\","
+                    + "\"subslot_device_id\":\"sub-java-sec\",\"protocol\":3,\"sealed\":true}");
             String authed = inbox.poll(5, TimeUnit.SECONDS);
             ok(authed != null && authed.contains("\"authed\""), "authed received: " + authed);
 
@@ -907,8 +907,8 @@ public final class TestHarness422 {
             popSig.initSign(kp.getPrivate());
             popSig.update(("CHAOS_STREAM_CERT_POP|v1|" + spkiB64 + "|" + cNonce + "|" + tsMs).getBytes(StandardCharsets.UTF_8));
             String popSigB64 = Base64.getEncoder().encodeToString(popSig.sign());
-            String authMac = hmacHex(op13Key, "CHAOS_STREAM_CERT_REQ|v1|oneplus13|" + spkiSha + "|" + cNonce + "|" + tsMs);
-            ws.sendText("{\"type\":\"stream.cert_request\",\"request_id\":\"java-cert-1\",\"viewer_nickname\":\"oneplus13\","
+            String authMac = hmacHex(op13Key, "CHAOS_STREAM_CERT_REQ|v1|phone-sec|" + spkiSha + "|" + cNonce + "|" + tsMs);
+            ws.sendText("{\"type\":\"stream.cert_request\",\"request_id\":\"java-cert-1\",\"viewer_nickname\":\"phone-sec\","
                     + "\"viewer_device_spki_b64\":\"" + spkiB64 + "\",\"nonce\":\"" + cNonce + "\",\"ts_ms\":" + tsMs
                     + ",\"pop_sig_b64\":\"" + popSigB64 + "\",\"auth_mac_hex\":\"" + authMac + "\",\"host_device_id\":\"" + targetHost + "\"}");
 
