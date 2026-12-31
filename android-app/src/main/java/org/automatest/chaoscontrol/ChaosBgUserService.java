@@ -2873,7 +2873,8 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             String resourceId,
             String nodeRef,
             boolean forTap) {
-        return findMatchingNode(nodes, text, target, contentDesc, resourceId, nodeRef, forTap, false);
+        return UiNodeMatcher.findMatchingNode(
+                nodes, text, target, contentDesc, resourceId, nodeRef, forTap, false);
     }
 
     static Map<String, Object> findMatchingNode(

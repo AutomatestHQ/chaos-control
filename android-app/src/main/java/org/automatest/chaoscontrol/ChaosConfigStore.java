@@ -1196,7 +1196,7 @@ final class ChaosConfigStore {
         synchronized (WRITE_LOCK) {
             flushDurable(prefs.edit()
                     .putBoolean(KEY_POST_UPDATE_RECOVERY_PENDING, true)
-                    .putLong(KEY_POST_UPDATE_RECOVERY_TS_MS, Math.max(0L, tsMs)));
+                    .putString(KEY_POST_UPDATE_RECOVERY_TS_MS, String.valueOf(Math.max(0L, tsMs))));
         }
     }
 
