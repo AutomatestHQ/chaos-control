@@ -36,6 +36,7 @@ final class MirrorTelemetryModel {
 
     enum PlatformFamily {
         ANDROID,
+        IOS,
         DESKTOP
     }
 
@@ -119,7 +120,13 @@ final class MirrorTelemetryModel {
     }
 
     synchronized String formatRttLabel() {
-        return measuredEchoRttMs >= 0L ? (measuredEchoRttMs + "ms") : "--";
+        if (measuredEchoRttMs < 0L) {
+            return "--";
+        }
+        if (measuredEchoRttMs == 0L) {
+            return "<1ms";
+        }
+        return measuredEchoRttMs + "ms";
     }
 
     synchronized String formatTelemetryPill(long monotonicNowMs, String transportLabel) {
@@ -154,8 +161,12 @@ final class MirrorTelemetryModel {
             if (!hasRenderedFrame) {
                 return new ErrorPresentation(ErrorSurface.CENTER_OVERLAY, false, true);
             }
-            // Keep stale frozen frame dimmed & non-interactive until a fresh frame decodes.
-            return new ErrorPresentation(ErrorSurface.NONE, false, true);
+            // Keep stale frozen frame dimmed & non-interactive with a calm "Reconnecting..." banner.
+            return new ErrorPresentation(ErrorSurface.STALE_FRAME_TOAST, false, true);
+        }
+        if (state == StatusState.IDLE && hasRenderedFrame) {
+            // Valid frame is already on screen; link is simply idle waiting for changes.
+            return new ErrorPresentation(ErrorSurface.NONE, false, false);
         }
         if (!hasRenderedFrame) {
             return new ErrorPresentation(ErrorSurface.CENTER_OVERLAY, true, true);
@@ -168,6 +179,10 @@ final class MirrorTelemetryModel {
             return PlatformFamily.DESKTOP;
         }
         String norm = rawPlatform.trim().toLowerCase(Locale.ROOT);
+        // Check iOS tokens BEFORE "phone" so "iphone" is never misclassified as ANDROID.
+        if (norm.contains("ios") || norm.contains("iphone") || norm.contains("ipad")) {
+            return PlatformFamily.IOS;
+        }
         if (norm.contains("android") || norm.contains("mobile") || norm.contains("phone")) {
             return PlatformFamily.ANDROID;
         }
@@ -178,6 +193,10 @@ final class MirrorTelemetryModel {
         if (family == PlatformFamily.ANDROID) {
             return Collections.unmodifiableList(Arrays.asList(
                     "mode", "keyboard", "files", "nav", "more"));
+        }
+        if (family == PlatformFamily.IOS) {
+            return Collections.unmodifiableList(Arrays.asList(
+                    "mode", "keyboard", "files", "info", "more"));
         }
         return Collections.unmodifiableList(Arrays.asList(
                 "mode", "keyboard", "files", "display", "more"));
@@ -193,6 +212,15 @@ final class MirrorTelemetryModel {
                     "Notifications",
                     "Screenshot",
                     "Clipboard Sync",
+                    "Trackpad & Cursor Settings",
+                    "Session Telemetry",
+                    "Disconnect"));
+        }
+        if (family == PlatformFamily.IOS) {
+            return Collections.unmodifiableList(Arrays.asList(
+                    "Clipboard Sync",
+                    "Screenshot",
+                    "Quality & FPS Profile",
                     "Trackpad & Cursor Settings",
                     "Session Telemetry",
                     "Disconnect"));

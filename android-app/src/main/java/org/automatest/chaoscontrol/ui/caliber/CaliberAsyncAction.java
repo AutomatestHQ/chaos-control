@@ -372,13 +372,190 @@ public final class CaliberAsyncAction {
         s.add("STREAM_POP_REPLAY");
         s.add("STREAM_POP_EXPIRED");
         s.add("STREAM_POP_REPLAYED");
+        s.add("STREAM_POP_TS_SKEW");
+        s.add("STREAM_POP_TS_INVALID");
+        s.add("STREAM_POP_CMD_MISMATCH");
+        s.add("STREAM_POP_HOST_INVALID");
+        s.add("STREAM_POP_HOST_MISMATCH");
+        s.add("STREAM_POP_EPOCH_INVALID");
+        s.add("STREAM_POP_NONCE_INVALID");
+        s.add("STREAM_POP_REPLAY_CACHE_FULL");
+        s.add("STREAM_POP_SIG_INVALID");
+        s.add("STREAM_POP_SIG_MISSING");
+        s.add("STREAM_POP_SPKI_INVALID");
         s.add("STREAM_POP_SPKI_MISMATCH");
+        s.add("STREAM_POP_SPKI_MISSING");
+        s.add("STREAM_CERT_AUTH_MAC_INVALID");
+        s.add("STREAM_CERT_INVALID");
+        s.add("STREAM_CERT_MISSING");
+        s.add("STREAM_CERT_OWNER_INVALID");
+        s.add("STREAM_CERT_OWNER_MISMATCH");
+        s.add("STREAM_CERT_OWNER_UNCONFIGURED");
+        s.add("STREAM_CERT_POP_INVALID");
+        s.add("STREAM_CERT_REQ_INVALID");
+        s.add("STREAM_CERT_REQ_STALE");
+        s.add("STREAM_CERT_SCHEMA_INVALID");
         s.add("STREAM_CERT_SCOPE_FORBIDDEN");
+        s.add("STREAM_CERT_SIG_INVALID");
+        s.add("STREAM_CERT_SIG_MISSING");
+        s.add("STREAM_CERT_TTL_INVALID");
+        s.add("STREAM_CERT_VIEWER_INVALID");
+        s.add("STREAM_BINDING_STORE_UNSAFE");
+        s.add("STREAM_FRAME_CAP");
+        s.add("STREAM_STATUS_FAILED");
         s.add("STREAM_AUTH_ERROR");
         s.add("PEER_STREAM_AUTH_FAILED");
         s.add("UNLEASED_MUTATION_FORBIDDEN");
         s.add("ENVELOPE_VERIFICATION_FAILED");
         s.add("ENVELOPE_CMD_MISMATCH");
+        s.add("ENVELOPE_MALFORMED");
+        s.add("ENVELOPE_REQUIRED");
+        s.add("E2EE_DECRYPT_FAILED");
+        s.add("E2EE_ENVELOPE_REQUIRED");
+        s.add("E2EE_REQUIRED");
+        s.add("GCM_AUTH_FAILED");
+        s.add("AAD_TAMPERED");
+        s.add("KID_MISMATCH");
+        s.add("REPLAY_DETECTED");
+        s.add("TTL_EXPIRED");
+        s.add("CLOCK_SKEW_EXCEEDED");
+        s.add("HMAC_FAILED");
+        s.add("SIGNATURE_INVALID");
+        s.add("TARGET_DEVICE_OFFLINE");
+        s.add("TARGET_DEVICE_MISMATCH");
+        s.add("TARGET_SLOT_MISMATCH");
+        s.add("DEVICE_DISCONNECTED");
+        s.add("DEVICE_LOCKED");
+        s.add("DEVICE_NOT_FOUND");
+        s.add("DEVICE_SPKI_REVOKED");
+        s.add("DESKTOP_PEER_NOT_FOUND");
+        s.add("DESKTOP_HEARTBEAT_OFFLINE");
+        s.add("DESKTOP_HEARTBEAT_PRE_SWAP_STALE");
+        s.add("DESKTOP_HEARTBEAT_STALE");
+        s.add("DESKTOP_HEARTBEAT_TIMESTAMP_MISSING");
+        s.add("DESKTOP_DISCONNECTED_BY_USER");
+        s.add("ERR_DESKTOP_OFFLINE");
+        s.add("ERR_PEER_NOT_FOUND");
+        s.add("ERR_UNKNOWN_STREAM_HOST");
+        s.add("ERR_INVALID_DEVICE_ID");
+        s.add("ERR_INVALID_PARAM");
+        s.add("ERR_INVALID_SPKI_PIN");
+        s.add("ERR_DEVICE_ID_EXISTS");
+        s.add("ERR_FLEET_PEER_LIMIT_EXCEEDED");
+        s.add("ERR_FORBIDDEN_PERSONAL_DEVICE_NICKNAME");
+        s.add("ERR_HTTP_STREAM_MUTATION_FORBIDDEN");
+        s.add("ERR_NODE_TOKEN_DEVICE_MISMATCH");
+        s.add("ERR_OUT_OF_BOUNDS_COORDS");
+        s.add("ERR_PLAINTEXT_LEAK_TO_RELAY");
+        s.add("ERR_SECURE_SURFACE_INPUT_BLOCKED");
+        s.add("ERR_SINGLE_USE_PROJECTION_TOKEN_REUSED");
+        s.add("ERR_STREAM_REPLAY_CACHE_FULL");
+        s.add("ERR_TOO_MANY_VIEWERS");
+        s.add("ERR_UNSUPPORTED_INPUT_ACTION");
+        s.add("ERR_VIEWER_IDENTITY_CONFLICT");
+        s.add("ERR_CERT_REQUEST_MOBILE_ONLY");
+        s.add("ERR_CERT_RESPONSE_DESKTOP_ONLY");
+        s.add("UNKNOWN_DEVICE_TARGET");
+        s.add("AMBIGUOUS_DEVICE_TARGET");
+        s.add("NICKNAME_CONFLICT");
+        s.add("SPKI_CONFLICT");
+        s.add("SPKI_INVALID");
+        s.add("SPKI_MISMATCH");
+        s.add("SPKI_PIN_INVALID");
+        s.add("SPKI_PIN_MISMATCH");
+        s.add("OWNER_SIGNING_KEY_UNAVAILABLE");
+        s.add("OWNER_SPKI_UNCONFIGURED");
+        s.add("OWNER_HASH_MISMATCH");
+        s.add("PAIRING_CREDENTIALS_REQUIRED");
+        s.add("RELAY_HTTP_ERROR");
+        s.add("RELAY_INVALID_JSON");
+        s.add("RELAY_NOT_OK");
+        s.add("RELAY_REDIRECT_FORBIDDEN");
+        s.add("RELAY_SECRET_UNCONFIGURED");
+        s.add("RELAY_SPKI_PIN_MISMATCH");
+        s.add("RELAY_UNAVAILABLE");
+        s.add("RELAY_UNREACHABLE");
+        s.add("FRAME_CAPTURE_FAILED");
+        s.add("INPUT_BACKEND_UNAVAILABLE");
+        s.add("INVALID_KEY_NAME");
+        s.add("TEXT_TOO_LONG");
+        s.add("UNKNOWN_KEY");
+        s.add("UNKNOWN_KEYSYM");
+        s.add("UNKNOWN_MIRROR_CMD");
+        s.add("UNSUPPORTED_ACTION");
+        s.add("UNSUPPORTED_PLATFORM");
+        s.add("UNSUPPORTED_BACKEND");
+        s.add("UNSUPPORTED_CONTAINER");
+        s.add("XDOTOOL_FAILED");
+        s.add("XTEST_INJECT_FAILED");
+        s.add("UNKNOWN_NO_RETRY");
+        s.add("BATCH_TIMEOUT");
+        s.add("INVALID_TIMEOUT");
+        s.add("RPC_TIMEOUT");
+        s.add("SHIZUKU_BIND_TIMEOUT");
+        s.add("BACKEND_TIMEOUT");
+        s.add("BACKEND_ERROR");
+        s.add("BACKEND_EXEC_FAILED");
+        s.add("SCREENSHOT_FAILED");
+        s.add("SCREENSHOT_TIMEOUT");
+        s.add("ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT");
+        s.add("ERROR_TAKE_SCREENSHOT_SECURE_WINDOW");
+        s.add("IMAGE_READER_EMPTY_OR_SECURE");
+        s.add("FLAG_SECURE_BLOCKED");
+        s.add("A11Y_UNAVAILABLE");
+        s.add("USER_STOPPED_GUIDE");
+        s.add("GENERATION_EPOCH_INVALID");
+        s.add("RPC_ERROR");
+        s.add("KEY_INJECT_FAILED");
+        s.add("BLOCKED_APP_TARGET");
+        s.add("INVALID_COMMAND");
+        s.add("INVALID_ARGUMENTS");
+        s.add("INVALID_JSON");
+        s.add("INVALID_PARAM");
+        s.add("INVALID_TARGET_NICKNAME");
+        s.add("INVALID_SUBSLOT_ID");
+        s.add("INVALID_COORD_SPACE");
+        s.add("INVALID_ELEMENT_ID");
+        s.add("INVALID_SELECTOR");
+        s.add("INVALID_LONG_PRESS");
+        s.add("INVALID_SCREENSHOT_PROFILE");
+        s.add("EXCLUDE_PACKAGES_INVALID");
+        s.add("MISSING_FIELD");
+        s.add("PAYLOAD_INVALID");
+        s.add("PAYLOAD_TOO_LARGE");
+        s.add("BUSY");
+        s.add("EMPTY_COMMAND");
+        s.add("INTERRUPTED");
+        s.add("CHUNK_UNKNOWN");
+        s.add("STALE_TREE_UNCHANGED");
+        s.add("ELEMENT_NOT_FOUND");
+        s.add("TREE_NOT_SETTLED");
+        s.add("COORD_INVALID");
+        s.add("HOME_FORBIDDEN_ON_BG_DISPLAY");
+        s.add("ACTIVE_ON_MAIN_DISPLAY");
+        s.add("CHROME_NOT_FOREGROUND");
+        s.add("DEEPLINK_SCHEME_FORBIDDEN");
+        s.add("CLIPBOARD_UNAVAILABLE");
+        s.add("CLIPBOARD_PASTE_FAILED");
+        s.add("CLIPBOARD_DIGEST_MISMATCH");
+        s.add("CLIPBOARD_PRESERVE_UNAVAILABLE");
+        s.add("NO_FRAME_RENDERED_YET");
+        s.add("TOKEN_INVALID");
+        s.add("UNAUTHORIZED");
+        s.add("HOST_FORBIDDEN");
+        s.add("ORIGIN_FORBIDDEN");
+        s.add("CSRF_FORBIDDEN");
+        s.add("BODY_TOO_LARGE");
+        s.add("BODY_TRUNCATED");
+        s.add("BAD_CONTENT_LENGTH");
+        s.add("CONTENT_LENGTH_INVALID");
+        s.add("CONTENT_LENGTH_REQUIRED");
+        s.add("WS_CLIENT_LIMIT_REACHED");
+        s.add("WS_JSON_INVALID");
+        s.add("WS_MESSAGE_UNKNOWN");
+        s.add("WS_OBJECT_REQUIRED");
+        s.add("WS_UPGRADE_INVALID");
+        s.add("REVOKED_SPKIS_INVALID");
         s.add("FILE_REQ_MAC_INVALID");
         s.add("FILE_TRANSFER_TIMEOUT");
         s.add("FILE_TRANSFER_UNAVAILABLE");
@@ -459,8 +636,9 @@ public final class CaliberAsyncAction {
         if (clean.isEmpty() || clean.length() > 64) {
             return "[NetworkError]";
         }
-        // Check exact non-secret enum and exception allowlists BEFORE substring heuristics
-        // so structured codes like STREAM_AUTH_ERROR are never mangled to [NetworkError].
+        // Check exact non-secret enum and exception allowlists FIRST so canonical codes
+        // (e.g. GCM_AUTH_FAILED, FILE_REQ_MAC_INVALID, DEVICE_DISCONNECTED, SHIZUKU_BIND_TIMEOUT)
+        // are never collapsed or mangled by denylist/substring heuristics.
         if (SAFE_ERROR_CODES.contains(clean)) {
             return "[" + clean + "]";
         }
@@ -480,6 +658,9 @@ public final class CaliberAsyncAction {
                 || lower.contains("ghp_")
                 || clean.startsWith("eyJ")) {
             return "[NetworkError]";
+        }
+        if (isSafeUpperEnumToken(clean)) {
+            return "[" + clean + "]";
         }
         if (lower.startsWith("http ")) {
             String rest = clean.substring(5).trim();
@@ -507,6 +688,120 @@ public final class CaliberAsyncAction {
         return "[NetworkError]";
     }
 
+    private static boolean isSafeUpperEnumToken(String clean) {
+        if (clean == null || clean.length() < 3 || clean.length() > 64) {
+            return false;
+        }
+        char first = clean.charAt(0);
+        if (first < 'A' || first > 'Z') {
+            return false;
+        }
+        boolean hasUnderscore = false;
+        boolean hasNonHexUpper = false;
+        for (int i = 0; i < clean.length(); i++) {
+            char c = clean.charAt(i);
+            boolean isUpper = c >= 'A' && c <= 'Z';
+            boolean isDigit = c >= '0' && c <= '9';
+            if (c == '_') {
+                hasUnderscore = true;
+            } else if (isUpper) {
+                if (c > 'F') {
+                    hasNonHexUpper = true;
+                }
+            } else if (!isDigit) {
+                return false;
+            }
+        }
+        if (!hasUnderscore || !hasNonHexUpper || clean.endsWith("_")) {
+            return false;
+        }
+        if (clean.startsWith("SK_")
+                || clean.startsWith("PK_")
+                || clean.startsWith("RK_")
+                || clean.startsWith("GHP_")
+                || clean.startsWith("GHO_")
+                || clean.startsWith("GHU_")
+                || clean.startsWith("GHS_")
+                || clean.startsWith("GHR_")
+                || clean.startsWith("GLPAT_")
+                || clean.startsWith("XOX")
+                || clean.startsWith("AKIA")
+                || clean.startsWith("ASIA")
+                || clean.startsWith("HF_")
+                || clean.startsWith("AIZA")
+                || clean.startsWith("EYJ")) {
+            return false;
+        }
+        if (clean.contains("CERT_DATA")
+                || clean.contains("SIG_")
+                || clean.contains("API_KEY")
+                || clean.contains("APIKEY")
+                || clean.contains("SECRET")
+                || clean.contains("TOKEN")
+                || clean.contains("PASSWD")
+                || clean.contains("PASSWORD")
+                || clean.contains("BEARER")
+                || clean.contains("COOKIE")
+                || clean.contains("PRIVATE")) {
+            return false;
+        }
+        String[] segments = clean.split("_");
+        int consecutiveDigits = 0;
+        for (String seg : segments) {
+            if (seg.isEmpty()) {
+                return false;
+            }
+            if ("TOKEN".equals(seg)
+                    || "SECRET".equals(seg)
+                    || "PASS".equals(seg)
+                    || "PASSWD".equals(seg)
+                    || "PWD".equals(seg)
+                    || "CRED".equals(seg)
+                    || "PRIVATE".equals(seg)
+                    || "APIKEY".equals(seg)
+                    || "KEY".equals(seg)
+                    || "COOKIE".equals(seg)
+                    || "SESSION".equals(seg)
+                    || "JWT".equals(seg)
+                    || "BEARER".equals(seg)
+                    || "AUTH".equals(seg)
+                    || "PAT".equals(seg)
+                    || "PEM".equals(seg)) {
+                return false;
+            }
+            boolean allDigits = true;
+            boolean allHex = true;
+            boolean hasDigit = false;
+            for (int i = 0; i < seg.length(); i++) {
+                char c = seg.charAt(i);
+                boolean isDigit = c >= '0' && c <= '9';
+                boolean isHexUpper = c >= 'A' && c <= 'F';
+                if (isDigit) {
+                    hasDigit = true;
+                } else {
+                    allDigits = false;
+                }
+                if (!isDigit && !isHexUpper) {
+                    allHex = false;
+                }
+            }
+            if (allDigits) {
+                consecutiveDigits++;
+                if (consecutiveDigits >= 4) {
+                    // Reject underscore-separated IPv4 addresses (e.g. HOST_192_168_1_10).
+                    return false;
+                }
+            } else {
+                consecutiveDigits = 0;
+            }
+            if (seg.length() >= 8 && allHex && hasDigit) {
+                // Reject long hex runs (e.g. ID_DEADBEEF01, AUTH_1234567890ABCDEF).
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Maps a safe redacted error code to calm, actionable Caliber v2.1 recovery guidance.
      * Never echoes raw URLs, hostnames, tokens, or stack traces.
@@ -517,16 +812,29 @@ public final class CaliberAsyncAction {
         switch (code) {
             case "ERR_TARGET_OFFLINE":
             case "TARGET_OFFLINE":
+            case "TARGET_DEVICE_OFFLINE":
+            case "ERR_DESKTOP_OFFLINE":
+            case "DESKTOP_HEARTBEAT_OFFLINE":
+            case "DESKTOP_HEARTBEAT_STALE":
                 return "Target device is offline or suspended. Wake it and check its relay connection.";
+            case "DEVICE_DISCONNECTED":
+                return "Target device disconnected from the relay. Reconnect it and tap Retry.";
             case "SHIZUKU_UNAVAILABLE":
             case "SHIZUKU_PERMISSION_DENIED":
                 return "Shizuku is not running on the target phone. Start Shizuku or enable Accessibility fallback.";
+            case "SHIZUKU_BIND_TIMEOUT":
+                return "Shizuku service did not bind in time on the target phone. Restart Shizuku and tap Retry.";
+            case "RPC_TIMEOUT":
+            case "BATCH_TIMEOUT":
+            case "INVALID_TIMEOUT":
+                return "Target device took too long to respond (" + code + "). Check network health and tap Retry.";
             case "A11Y_UNSUPPORTED_CMD":
             case "A11Y_ERROR":
                 return "Accessibility fallback could not complete this action on the target phone.";
             case "DISPLAY_GROUP_0_ASLEEP":
-            case "MAIN_DISPLAY_LOCKED":
                 return "Target screen is asleep or locked. Enable Wake sleeping screen or unlock the device.";
+            case "MAIN_DISPLAY_LOCKED":
+                return "Allow Main Screen is OFF in target ChaosControl settings (Owner Policy). Enable it there or switch to Background display.";
             case "MAIN_DISPLAY_FORBIDDEN":
                 return "Main display mirroring is disabled on the target device. Enable it in Owner Policy.";
             case "DISPLAY_EXPIRED_RELAUNCH_REQUIRED":
@@ -541,20 +849,80 @@ public final class CaliberAsyncAction {
                 return "Another paired controller currently holds control on this device.";
             case "USER_TAKEOVER_EPOCH_REVOKED":
                 return "Control was reclaimed on the host device. Tap Retry to sync a fresh session.";
+            case "UNLEASED_MUTATION_FORBIDDEN":
+                return "Active control lease missing on target. Tap Retry to re-establish your stream lease.";
+            case "STREAM_CERT_HOST_MISMATCH":
+                return "Stream certificate does not match this target device. Tap Retry to request a fresh certificate for this peer.";
+            case "STREAM_CERT_SCOPE_FORBIDDEN":
+                return "Peer stream certificate lacks permission for this action. Re-authorize on the owner device.";
             case "STREAM_AUTH_ERROR":
             case "STREAM_CERT_REJECTED":
             case "STREAM_CERT_VERIFY_FAILED":
+            case "STREAM_CERT_INVALID":
+            case "STREAM_CERT_MISSING":
             case "STREAM_CERT_EXPIRED":
             case "STREAM_CERT_REVOKED":
             case "STREAM_CERT_EPOCH_REVOKED":
+            case "STREAM_CERT_AUTH_MAC_INVALID":
+            case "STREAM_CERT_POP_INVALID":
+            case "STREAM_CERT_REQ_INVALID":
+            case "STREAM_CERT_REQ_STALE":
             case "STREAM_POP_INVALID":
             case "STREAM_POP_EXPIRED":
             case "STREAM_POP_REPLAY":
+            case "STREAM_POP_REPLAYED":
+            case "STREAM_POP_TS_SKEW":
+            case "STREAM_POP_CMD_MISMATCH":
+            case "STREAM_POP_HOST_MISMATCH":
+            case "STREAM_POP_SPKI_MISMATCH":
+            case "STREAM_POP_SIG_INVALID":
                 return "Stream authorization needs refresh. Tap Retry to request a new peer certificate.";
-            case "OEM_FREEZE_DETECTED":
-                return "OEM background freezer paused the relay. Allow background activity and auto-launch.";
+            case "E2EEDecryptError":
+            case "GCM_AUTH_FAILED":
+            case "E2EE_DECRYPT_FAILED":
+                return "E2EE key mismatch between viewer and target device (e.g., isolated secondary mobile vault vs another mobile); re-pair or mirror via a device sharing the vault key.";
+            case "FRAME_CAPTURE_FAILED":
             case "CAPTURE_ERROR":
                 return "Target screen capture failed. Tap Retry to restart capture.";
+            case "INPUT_BACKEND_UNAVAILABLE":
+                return "Remote input backend is unavailable on the target host. Check display server permissions.";
+            case "FILE_REQ_MAC_INVALID":
+                return "File request authentication failed for this peer key. Verify peer E2EE vault enrollment and retry.";
+            case "FILE_TRANSFER_UNAVAILABLE":
+                return "File transfer is unavailable on the target host. Update or enable the desktop/mobile file backend.";
+            case "FILE_TRANSFER_TIMEOUT":
+                return "File transfer request timed out. Check link quality and tap Retry.";
+            case "PATH_FORBIDDEN":
+                return "Requested path is outside allowed transfer folders.";
+            case "SECRET_PATH_BLOCKED":
+                return "Transfer blocked because this path is protected as a secret or credential location.";
+            case "SYMLINK_REFUSED":
+                return "Symlink transfers are blocked for security. Select a regular file or folder.";
+            case "HASH_MISMATCH":
+                return "File integrity check (SHA-256) failed after transfer. Retry the transfer.";
+            case "SIZE_LIMIT_EXCEEDED":
+                return "File exceeds the maximum allowed transfer size limit.";
+            case "E2EE_REQUIRED":
+                return "End-to-end encryption is required for file transfers. Check pairing vault keys.";
+            case "RATE_LIMITED":
+                return "Too many requests sent to the target host. Wait a moment and tap Retry.";
+            case "CANCELLED":
+                return "Transfer was cancelled.";
+            case "TRANSFER_NOT_FOUND":
+                return "Transfer session expired or was not found on the host. Start the transfer again.";
+            case "FILE_TRANSFER_ERROR":
+            case "FILE_LIST_FAILED":
+            case "UPLOAD_INIT_FAILED":
+            case "UPLOAD_CHUNK_FAILED":
+            case "DOWNLOAD_INIT_FAILED":
+            case "DOWNLOAD_CHUNK_FAILED":
+            case "INVALID_CHUNK":
+            case "NOT_REGULAR_FILE":
+                return "File transfer could not complete (" + code + "). Tap Retry to try again.";
+            case "UNKNOWN_FILE_VERB":
+                return "Target host does not support this file transfer operation. Update the target agent.";
+            case "OEM_FREEZE_DETECTED":
+                return "OEM background freezer paused the relay. Allow background activity and auto-launch.";
             default:
                 return "Connection interrupted " + tag + ". Tap Retry to reconnect.";
         }
