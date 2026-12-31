@@ -1,0 +1,47 @@
+# Chaos Control
+
+> Zero-trust, zero-popup multi-device automation across Android 12–17+, iOS, Linux, Windows, and macOS using signed `ChaosEnvelope v3` execution, a blind E2EE relay, and a unified MCP gateway (by Automatest).
+
+Chaos Control (`AutomatestHQ/chaos-control`, MIT license, `v4.0.3` / Android `versionCode=38`) enforces upfront-only approval (`MAX_APPROVALS = 1`), pure-stdlib E2EE relay isolation, and zero-PII supply-chain hygiene. Part of the [Automatest](https://www.automatest.org/) ecosystem alongside Chaos Engine, Chaos Terminal, and Chaos VR.
+
+## Start Here
+
+- [README.md](README.md): Overview, quickstart one-liners, architecture diagram, capabilities, repository layout, and local verification commands.
+- [AGENTS.md](AGENTS.md): Slim L0 engineering contract for AI agents (architecture, verification gates, security invariants, CI workflows).
+- [CONTRIBUTING.md](CONTRIBUTING.md): Monorepo layout, prerequisites, clean-room MIT licensing firewall, and PR checklist.
+- [SECURITY.md](SECURITY.md): Threat model, vulnerability reporting policy, SPKI pinning, approval law, and filesystem safety.
+- [CHANGELOG.md](CHANGELOG.md): Release history.
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md): Community standards.
+- [LICENSE](LICENSE): MIT license text.
+
+## Architecture Decisions
+
+- [ADR-001: Zero-Trust Sealed Pairing](docs/ADR-001-zero-trust-sealed-pairing.md)
+- [ADR-002: Multi-Device Zero-Popup & Self-Learning](docs/ADR-002-v3-multidevice-zero-popup-self-learning.md)
+- [ADR-003: Single-Upfront-Approval Law](docs/ADR-003-single-upfront-approval-law.md)
+- [ADR-004: Full Desktop + Android Autonomy](docs/ADR-004-v3-2-full-autonomy-cleanroom-parity.md)
+- [ADR-005: Two-Gate Approval UX & BYOK Providers](docs/ADR-005-two-gate-approval-and-byok-providers.md)
+- [ADR-006: Chaos Control <-> Chaos Terminal Session Handoff Boundary](docs/ADR-006-chaos-terminal-handoff.md)
+- [ADR-007: Hardware-Origin Interactive Confirm Gate](docs/ADR-007-hardware-origin-interactive-confirm.md)
+- [ADR-008: Unified Browser Execution & Live Attach](docs/ADR-008-unified-browser-live-attach.md)
+- [ADR-009: N-Device Zero-Trust Fleet Mesh](docs/ADR-009-n-device-zero-trust-fleet-mesh.md)
+
+## Setup, Skills & Reference
+
+- [docs/brand/BRAND.md](docs/brand/BRAND.md): Caliber Design System identity rules, Color-Partition Law, and asset map.
+- [docs/brand/brand-manifest.json](docs/brand/brand-manifest.json): SHA-256 registry for brand SVGs and Android vector icons.
+- [docs/COMPETITOR_MATRIX.md](docs/COMPETITOR_MATRIX.md): Device-control comparison and roadmap alignment.
+- [docs/RELEASE_NOTES_v4.0.0.md](docs/RELEASE_NOTES_v4.0.0.md): Baseline `v4.0.0` release notes (`versionCode=35`).
+- [skills/chaos-control/SKILL.md](skills/chaos-control/SKILL.md): Portable Chaos Control skill package enforcing `MAX_APPROVALS = 1`.
+- [scripts/install_and_sign.py](scripts/install_and_sign.py): Interactive/dry-run setup and signing entry point.
+
+## CI Workflows
+
+- [.github/workflows/ci.yml](.github/workflows/ci.yml): Core Linux and Windows CI (`unittest`, `verify`, `hud-proof-wayland`, `hud-proof-win32`).
+- [.github/workflows/ci-apple.yml](.github/workflows/ci-apple.yml): Apple/macOS CI (`hud-proof-macos`, `ios-simulator-contract`, `ios-xtool-ipa`) on push, PR, weekly schedule, and manual dispatch.
+
+## Ecosystem Docs
+
+- [Automatest Docs Portal](https://docs.automatest.org/)
+- [Automatest Docs Portal llms.txt](https://docs.automatest.org/llms.txt)
+- [Automatest](https://www.automatest.org/)

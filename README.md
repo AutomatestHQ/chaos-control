@@ -24,6 +24,8 @@
 
 </div>
 
+**For AI Agents:** [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [Automatest Docs Portal](https://docs.automatest.org/llms.txt)
+
 ## Quickstart
 
 ### Deterministic (1-liner)
