@@ -596,8 +596,11 @@ def _sanitize_app_version_code(raw: Any) -> int | None:
         return None
     if isinstance(raw, int):
         val = raw
-    elif isinstance(raw, str) and raw.strip().isdigit():
-        val = int(raw.strip())
+    elif isinstance(raw, str):
+        raw_s = raw.strip()
+        if not (raw_s and raw_s.isascii() and raw_s.isdigit()):
+            return None
+        val = int(raw_s)
     else:
         return None
     return val if 1 <= val <= 2_147_483_647 else None
@@ -4479,6 +4482,10 @@ class RelayState:
                         real_entry["hardware_model"] = ghost_entry["hardware_model"]
                     if not real_entry.get("spki_sha256") and ghost_entry.get("spki_sha256"):
                         real_entry["spki_sha256"] = ghost_entry["spki_sha256"]
+                    if not real_entry.get("app_version") and ghost_entry.get("app_version"):
+                        real_entry["app_version"] = ghost_entry["app_version"]
+                    if real_entry.get("app_version_code") is None and ghost_entry.get("app_version_code") is not None:
+                        real_entry["app_version_code"] = ghost_entry["app_version_code"]
                     if slot_ids.get(pslot) == ghost_did:
                         slot_ids[pslot] = real_did
 
@@ -4498,6 +4505,10 @@ class RelayState:
                     keep["hardware_model"] = dup["hardware_model"]
                 if not keep.get("spki_sha256") and dup.get("spki_sha256"):
                     keep["spki_sha256"] = dup["spki_sha256"]
+                if not keep.get("app_version") and dup.get("app_version"):
+                    keep["app_version"] = dup["app_version"]
+                if keep.get("app_version_code") is None and dup.get("app_version_code") is not None:
+                    keep["app_version_code"] = dup["app_version_code"]
                 pslot = str(dup.get("slot") or "")
                 if slot_ids.get(pslot) == did:
                     slot_ids[pslot] = prev_did
@@ -4523,7 +4534,7 @@ class RelayState:
             for mnick, msess in self.mobile_sessions.items():
                 if not isinstance(msess, dict):
                     continue
-                saved_mobile_sessions[mnick] = {
+                saved_sess: dict[str, Any] = {
                     "nickname": str(msess.get("nickname") or mnick),
                     "device_id": str(msess.get("device_id") or "")[:128],
                     "hardware_model": str(msess.get("hardware_model") or "")[:128],
@@ -4538,6 +4549,13 @@ class RelayState:
                     "disconnect_epoch": int(msess.get("disconnect_epoch") or 0),
                     "takeover_epoch": max(1, int(msess.get("takeover_epoch") or 1)),
                 }
+                s_ver = _sanitize_app_version(msess.get("app_version"))
+                if s_ver is not None:
+                    saved_sess["app_version"] = s_ver
+                s_vcode = _sanitize_app_version_code(msess.get("app_version_code"))
+                if s_vcode is not None:
+                    saved_sess["app_version_code"] = s_vcode
+                saved_mobile_sessions[mnick] = saved_sess
             doc = {
                 "schema": "chaos-relay-devices-state/v1.3",
                 "updated_at_ms": self.now_ms(),
@@ -4668,6 +4686,14 @@ class RelayState:
                         continue
                     restored = self._ensure_mobile_session(norm_m, primary=(norm_m == prim_nick))
                     restored["device_id"] = str(msess.get("device_id") or "")[:128]
+                    if msess.get("hardware_model"):
+                        restored["hardware_model"] = str(msess.get("hardware_model") or "")[:128]
+                    r_ver = _sanitize_app_version(msess.get("app_version"))
+                    if r_ver is not None:
+                        restored["app_version"] = r_ver
+                    r_vcode = _sanitize_app_version_code(msess.get("app_version_code"))
+                    if r_vcode is not None:
+                        restored["app_version_code"] = r_vcode
                     restored["subslot_device_id"] = str(msess.get("subslot_device_id") or "")[:128]
                     restored["device_spki_sha256"] = str(msess.get("device_spki_sha256") or "")[:64]
                     plat_m = str(msess.get("platform") or "android").strip().lower()
@@ -7348,6 +7374,37 @@ def _prune_dead_stream_session_locked(state: RelayState, host_key: str) -> None:
         state._stream_host_locks.pop(host_key, None)
 
 
+def _migrate_peer_did_refs_locked(state: RelayState, old_did: str, new_did: str) -> None:
+    """Migrate stream_sessions, host locks, and fleet_connections references from old_did to new_did."""
+    if not old_did or not new_did or old_did == new_did:
+        return
+    if old_did in state.stream_sessions:
+        old_sess = state.stream_sessions.pop(old_did)
+        if new_did not in state.stream_sessions:
+            old_sess["host_device_id"] = new_did
+            state.stream_sessions[new_did] = old_sess
+        state._stream_host_locks.pop(old_did, None)
+    for cid in list(state.fleet_connections.keys()):
+        conn = state.fleet_connections.get(cid)
+        if not isinstance(conn, dict):
+            continue
+        src_id = str(conn.get("src_device_id") or "")
+        dst_id = str(conn.get("dst_device_id") or "")
+        if src_id != old_did and dst_id != old_did:
+            continue
+        state.fleet_connections.pop(cid, None)
+        new_src = new_did if src_id == old_did else src_id
+        new_dst = new_did if dst_id == old_did else dst_id
+        mode_val = str(conn.get("mode") or "mirror")
+        new_cid = f"conn:{new_src}->{new_dst}:{mode_val}"
+        migrated_conn = dict(conn)
+        migrated_conn["connection_id"] = new_cid
+        migrated_conn["src_device_id"] = new_src
+        migrated_conn["dst_device_id"] = new_dst
+        if new_cid not in state.fleet_connections:
+            state.fleet_connections[new_cid] = migrated_conn
+
+
 def _rekey_fleet_peer_locked(
     state: RelayState,
     old_did: str,
@@ -7385,31 +7442,7 @@ def _rekey_fleet_peer_locked(
             migrated["device_id"] = new_did
             state.fleet_peers[new_did] = migrated
         # Migrate or prune any stream_sessions / _stream_host_locks / fleet_connections entry from old_did.
-        if old_did in state.stream_sessions:
-            old_sess = state.stream_sessions.pop(old_did)
-            if new_did not in state.stream_sessions:
-                old_sess["host_device_id"] = new_did
-                state.stream_sessions[new_did] = old_sess
-            state._stream_host_locks.pop(old_did, None)
-        for cid in list(state.fleet_connections.keys()):
-            conn = state.fleet_connections.get(cid)
-            if not isinstance(conn, dict):
-                continue
-            src_id = str(conn.get("src_device_id") or "")
-            dst_id = str(conn.get("dst_device_id") or "")
-            if src_id != old_did and dst_id != old_did:
-                continue
-            state.fleet_connections.pop(cid, None)
-            new_src = new_did if src_id == old_did else src_id
-            new_dst = new_did if dst_id == old_did else dst_id
-            mode_val = str(conn.get("mode") or "mirror")
-            new_cid = f"conn:{new_src}->{new_dst}:{mode_val}"
-            migrated_conn = dict(conn)
-            migrated_conn["connection_id"] = new_cid
-            migrated_conn["src_device_id"] = new_src
-            migrated_conn["dst_device_id"] = new_dst
-            if new_cid not in state.fleet_connections:
-                state.fleet_connections[new_cid] = migrated_conn
+        _migrate_peer_did_refs_locked(state, old_did, new_did)
     # Also sweep any provisional `slot:<slot>:<nickname>` ghost pointing to this writer (or unowned & unpinned/matching SPKI).
     if slot and nickname:
         ghost_did = f"slot:{slot}:{nickname.strip().lower()}"
@@ -7425,6 +7458,7 @@ def _rekey_fleet_peer_locked(
                     migrated = dict(gpeer)
                     migrated["device_id"] = new_did
                     state.fleet_peers[new_did] = migrated
+                _migrate_peer_did_refs_locked(state, ghost_did, new_did)
             elif gw is None or gw.is_closing():
                 gpeer = state.fleet_peers.get(ghost_did)
                 g_spki = str((gpeer or {}).get("spki_sha256") or "").strip().lower()
@@ -11531,25 +11565,7 @@ async def _handle_devices_rename(
                 state.fleet_writers[synth_new_did] = state.fleet_writers.pop(synth_old_did)
             if synth_old_did in state.fleet_writer_identities:
                 state.fleet_writer_identities[synth_new_did] = state.fleet_writer_identities.pop(synth_old_did)
-            if synth_old_did in state.stream_sessions:
-                old_ss = state.stream_sessions.pop(synth_old_did)
-                old_ss["host_device_id"] = synth_new_did
-                state.stream_sessions[synth_new_did] = old_ss
-                state._stream_host_locks.pop(synth_old_did, None)
-            for cid in list(state.fleet_connections.keys()):
-                conn = state.fleet_connections.get(cid)
-                if not isinstance(conn, dict):
-                    continue
-                if conn.get("src_device_id") == synth_old_did or conn.get("dst_device_id") == synth_old_did:
-                    state.fleet_connections.pop(cid, None)
-                    ns = synth_new_did if conn.get("src_device_id") == synth_old_did else str(conn.get("src_device_id") or "")
-                    nd = synth_new_did if conn.get("dst_device_id") == synth_old_did else str(conn.get("dst_device_id") or "")
-                    ncid = f"conn:{ns}->{nd}:{conn.get('mode', 'mirror')}"
-                    mc = dict(conn)
-                    mc["connection_id"] = ncid
-                    mc["src_device_id"] = ns
-                    mc["dst_device_id"] = nd
-                    state.fleet_connections[ncid] = mc
+            _migrate_peer_did_refs_locked(state, synth_old_did, synth_new_did)
             effective_dev_id = synth_new_did
         if slot_name == "mobile" and old_nick in state.mobile_sessions:
             sess = state.mobile_sessions.pop(old_nick)
@@ -11645,13 +11661,17 @@ async def _handle_devices_rename(
                     state.fleet_writers[synth_new] = state.fleet_writers.pop(synth_old)
                 if synth_old in state.fleet_writer_identities:
                     state.fleet_writer_identities[synth_new] = state.fleet_writer_identities.pop(synth_old)
+                _migrate_peer_did_refs_locked(state, synth_old, synth_new)
                 if sess_did == synth_old:
                     sess["device_id"] = synth_new
+                    sess_did = synth_new
             elif sess_did and sess_did in state.fleet_peers:
                 state.fleet_peers[sess_did]["nickname"] = new_nick
             if req_target_nick == prim_nick or (target_w is not None and target_w is state.phone_writer):
                 state.devices["mobile"]["nickname"] = new_nick
                 state.devices["mobile"]["renamed_on_server"] = True
+                if state.devices["mobile"].get("device_id") == synth_old and sess_did == synth_new:
+                    state.devices["mobile"]["device_id"] = synth_new
                 if isinstance(state.phone_meta, dict):
                     state.phone_meta["nickname"] = new_nick
             await state.save_devices_state_async()

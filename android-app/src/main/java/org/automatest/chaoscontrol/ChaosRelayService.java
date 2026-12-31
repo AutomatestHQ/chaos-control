@@ -454,13 +454,19 @@ public final class ChaosRelayService extends Service {
         return ChaosEnvelopeVerifier.certGrantsOp(cert, requiredOp);
     }
 
-    static boolean requestPeerStreamCertIfNeeded(Context ctx, String targetHost) {
-        return !requestPeerStreamCertIfNeededWithId(ctx, targetHost).isEmpty();
+    static String nextStreamCertRequestId() {
+        byte[] nonceBytes = new byte[16];
+        STREAM_NONCE_RNG.nextBytes(nonceBytes);
+        return "cert-" + ChaosEnvelopeVerifier.sha256Hex(nonceBytes).substring(0, 16);
     }
 
-    static String requestPeerStreamCertIfNeededWithId(Context ctx, String targetHost) {
+    static boolean requestPeerStreamCertIfNeeded(Context ctx, String targetHost) {
+        return requestPeerStreamCertIfNeededWithId(ctx, targetHost, nextStreamCertRequestId());
+    }
+
+    static boolean requestPeerStreamCertIfNeededWithId(Context ctx, String targetHost, String explicitReqId) {
         if (ctx == null || activeSocketRef == null) {
-            return "";
+            return false;
         }
         final String canonicalTargetHost = (targetHost == null || targetHost.trim().isEmpty())
                 ? ""
@@ -468,7 +474,7 @@ public final class ChaosRelayService extends Service {
         try {
             if (hasValidPeerStreamCert(ctx, canonicalTargetHost)
                     && certGrantsFileTransfer(getStoredPeerStreamCert(ctx))) {
-                return "";
+                return false;
             }
             ChaosConfigStore cfg = ChaosConfigStore.get(ctx);
             byte[] e2eeKey = cfg.e2eeKeyBytesOrNull();
@@ -478,13 +484,15 @@ public final class ChaosRelayService extends Service {
                         AuditLogBuffer.Category.SECURITY,
                         AuditLogBuffer.Level.ERROR,
                         "Stream cert request failed: E2EE master key unavailable.");
-                return "";
+                return false;
             }
             KeyPair kp = getOrCreateDeviceStreamKeyPair();
             byte[] nonceBytes = new byte[16];
             STREAM_NONCE_RNG.nextBytes(nonceBytes);
             String nonceHex = ChaosEnvelopeVerifier.sha256Hex(nonceBytes).substring(0, 32);
-            String reqId = "cert-" + nonceHex.substring(0, 16);
+            String reqId = (explicitReqId != null && !explicitReqId.trim().isEmpty())
+                    ? explicitReqId.trim()
+                    : ("cert-" + nonceHex.substring(0, 16));
             JSONObject req = buildStreamCertRequest(
                     kp,
                     e2eeKey,
@@ -493,7 +501,7 @@ public final class ChaosRelayService extends Service {
                     reqId,
                     nonceHex,
                     System.currentTimeMillis());
-            return sendStreamMessageAsync(req) ? reqId : "";
+            return sendStreamMessageAsync(req);
         } catch (Throwable t) {
             Log.w(LOG_TAG, "Failed requesting peer_stream_cert: " + t.getClass().getSimpleName());
             ShizukuBridgeManager.get(ctx).appendLog(
@@ -501,7 +509,7 @@ public final class ChaosRelayService extends Service {
                     AuditLogBuffer.Level.ERROR,
                     "Stream cert request error: "
                             + MultiTransportFailover.redactSensitive(AuditLogBuffer.formatRedactedThrowable(t)));
-            return "";
+            return false;
         }
     }
 
@@ -2841,6 +2849,10 @@ public final class ChaosRelayService extends Service {
 
     private void ensureChannel() {
         NotificationManager nm = getSystemService(NotificationManager.class);
+        ensureBridgeChannel(nm);
+    }
+
+    private static void ensureBridgeChannel(NotificationManager nm) {
         if (nm == null) return;
         try {
             nm.deleteNotificationChannel(LEGACY_CHANNEL_ID);
@@ -2857,14 +2869,14 @@ public final class ChaosRelayService extends Service {
 
     /**
      * Surfaces an actionable reconnect notification and schedules a JobScheduler retry nudge
-     * when Android 15+ / One UI FGS start restrictions block MY_PACKAGE_REPLACED restart (#432).
+     * when Android 15+ / One UI FGS start restrictions block MY_PACKAGE_REPLACED or BOOT_COMPLETED restart (#432).
      */
     static void notifyPostUpdateRecovery(Context context, String action) {
         if (context == null) {
             return;
         }
         Context appCtx = context.getApplicationContext();
-        postRecoveryNotificationOnly(appCtx);
+        postRecoveryNotificationOnly(appCtx, action);
         try {
             JobScheduler scheduler = appCtx.getSystemService(JobScheduler.class);
             if (scheduler != null) {
@@ -2883,7 +2895,7 @@ public final class ChaosRelayService extends Service {
         }
     }
 
-    static void postRecoveryNotificationOnly(Context context) {
+    static void postRecoveryNotificationOnly(Context context, String action) {
         if (context == null) {
             return;
         }
@@ -2896,10 +2908,12 @@ public final class ChaosRelayService extends Service {
             if (nm == null) {
                 return;
             }
-            NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID, "ChaosControl Background Relay", NotificationManager.IMPORTANCE_DEFAULT);
-            ch.setDescription("Keeps the remote control & virtual display bridge reachable while screen sleeps.");
-            nm.createNotificationChannel(ch);
+            ensureBridgeChannel(nm);
+            boolean isBoot = PackageReplacedReceiver.ACTION_BOOT_COMPLETED.equals(action);
+            String title = isBoot ? "Chaos Control rebooted" : "Chaos Control updated";
+            String body = isBoot
+                    ? "Tap to resume background relay after device restart."
+                    : "Tap to resume background relay after update.";
             Intent openIntent = new Intent(appCtx, MainActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
             PendingIntent openPi = PendingIntent.getActivity(
@@ -2907,8 +2921,8 @@ public final class ChaosRelayService extends Service {
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             Notification notif = new Notification.Builder(appCtx, CHANNEL_ID)
                     .setSmallIcon(R.drawable.ic_stat_chaoscontrol)
-                    .setContentTitle("Chaos Control updated")
-                    .setContentText("Tap to resume background relay after update.")
+                    .setContentTitle(title)
+                    .setContentText(body)
                     .setContentIntent(openPi)
                     .setAutoCancel(true)
                     .build();

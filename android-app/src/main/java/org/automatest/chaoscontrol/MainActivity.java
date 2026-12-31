@@ -350,10 +350,24 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         inFlightMirrorDeviceId = "";
         connectAction.reset();
         activeConnectToken = -1L;
+        ChaosConfigStore resumeCfg = ChaosConfigStore.get(this);
+        if (resumeCfg.isPostUpdateRecoveryPending()) {
+            if (resumeCfg.isRelayEnabled() && PackageReplacedReceiver.hasValidRelayConfig(
+                    resumeCfg.wsUrl(), resumeCfg.tunnelWsUrl(), resumeCfg.lanWsUrl(),
+                    resumeCfg.ccb1Beacon(), resumeCfg.secretHex())) {
+                try {
+                    startForegroundService(new Intent(this, ChaosRelayService.class)
+                            .setAction(ChaosRelayService.ACTION_START));
+                } catch (RuntimeException ignored) {
+                }
+            } else {
+                ChaosRelayService.clearPostUpdateRecovery(this);
+            }
+        }
         int nightMode = currentSystemNightMode();
         if (nightMode != lastNightMode) {
             lastNightMode = nightMode;
-            if (ThemePalette.MODE_SYSTEM.equals(ChaosConfigStore.get(this).themeMode()) && rootScroll != null) {
+            if (ThemePalette.MODE_SYSTEM.equals(resumeCfg.themeMode()) && rootScroll != null) {
                 applyThemeInPlace();
                 ChaosGuideOverlayManager.get(this).refreshTheme(nightMode);
             } else {

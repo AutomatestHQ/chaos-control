@@ -36,7 +36,7 @@ public final class PostUpdateReconnectJobService extends JobService {
             ChaosRelayService.clearPostUpdateRecovery(this);
         } catch (RuntimeException exc) {
             Log.w(TAG, "Post-update reconnect job still FGS-restricted: " + exc.getClass().getSimpleName());
-            ChaosRelayService.postRecoveryNotificationOnly(this);
+            ChaosRelayService.postRecoveryNotificationOnly(this, PackageReplacedReceiver.ACTION_MY_PACKAGE_REPLACED);
         }
         return false;
     }

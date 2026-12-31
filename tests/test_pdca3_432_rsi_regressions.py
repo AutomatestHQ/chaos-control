@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -94,10 +96,22 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
             self.assertEqual(fleet_by_nick["op13"].get("app_version"), "4.20261231.13")
             self.assertEqual(fleet_by_nick["op13"].get("app_version_code"), 2026123113)
 
-            # Reject control chars / non-positive / bool version codes.
+            # Reject control chars / non-positive / bool / Unicode superscript version codes.
             self.assertIsNone(relay._sanitize_app_version("4.0\nBAD"))
             self.assertIsNone(relay._sanitize_app_version_code(True))
             self.assertIsNone(relay._sanitize_app_version_code(0))
+            self.assertIsNone(relay._sanitize_app_version_code("²"))
+            self.assertEqual(relay._sanitize_app_version_code("2026123113"), 2026123113)
+
+            # Disk persistence roundtrip: app_version and app_version_code must survive reload.
+            state.save_devices_state()
+            reloaded = relay.RelayState("a" * 64, devices_state_path=Path(td) / "devices.json")
+            r_mob = [d for d in reloaded.snapshot_devices() if d["slot"] == "mobile"][0]
+            self.assertEqual(r_mob.get("app_version"), "4.20261231.13")
+            self.assertEqual(r_mob.get("app_version_code"), 2026123113)
+            r_named = {d["nickname"]: d for d in reloaded.snapshot_named_mobile_devices()}
+            self.assertEqual(r_named["op13"].get("app_version"), "4.20261231.13")
+            self.assertEqual(r_named["op13"].get("app_version_code"), 2026123113)
 
     def test_02_relay_r2_edge_cases_rekey_connections_rename_synthetic_and_legacy_writer_guard(self) -> None:
         relay = _load_mod("cc_432_relay_r2", "relay-server/chaos_control_relay.py")
@@ -135,10 +149,17 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
             self.assertIn(migrated_cid, state.fleet_connections)
             self.assertEqual(state.fleet_connections[migrated_cid]["dst_device_id"], new_did)
 
-            # Renaming a synthetic slot:mobile:<old_nick> peer must rekey fleet_peers & fleet_writers.
+            # Renaming a synthetic slot:mobile:<old_nick> peer via device_id AND target_nickname
+            # must rekey fleet_peers, fleet_writers, fleet_connections, and return updated device_id.
             w_syn = _DummyWriter()
             state.fleet_peers["slot:mobile:tab1"] = {"device_id": "slot:mobile:tab1", "slot": "mobile", "nickname": "tab1", "platform": "android", "last_seen_ms": 100}
             state.fleet_writers["slot:mobile:tab1"] = w_syn
+            state.fleet_connections["conn:v1->slot:mobile:tab1:mirror"] = {
+                "connection_id": "conn:v1->slot:mobile:tab1:mirror",
+                "src_device_id": "v1",
+                "dst_device_id": "slot:mobile:tab1",
+                "mode": "mirror",
+            }
             sess = state._ensure_mobile_session("tab1", primary=False)
             sess["device_id"] = "slot:mobile:tab1"
             state.mobile_writers["tab1"] = w_syn
@@ -155,6 +176,24 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
             self.assertEqual(state.fleet_peers["slot:mobile:tab2"]["nickname"], "tab2")
             self.assertIs(state.fleet_writers.get("slot:mobile:tab2"), w_syn)
             self.assertEqual(state.mobile_sessions["tab2"]["device_id"], "slot:mobile:tab2")
+            self.assertIn("conn:v1->slot:mobile:tab2:mirror", state.fleet_connections)
+            self.assertEqual(state.fleet_connections["conn:v1->slot:mobile:tab2:mirror"]["dst_device_id"], "slot:mobile:tab2")
+
+            # Rename again via target_nickname branch and assert HTTP JSON body device_id updates.
+            http_w2 = _DummyWriter()
+            asyncio.run(
+                relay._handle_devices_rename(
+                    state,
+                    {"slot": "mobile", "target_nickname": "tab2", "new_nickname": "tab3"},
+                    http_w2,
+                )
+            )
+            raw_resp = b"".join(http_w2.sent).decode("utf-8", errors="replace")
+            resp_json = json.loads(raw_resp.split("\r\n\r\n", 1)[1])
+            self.assertTrue(resp_json.get("ok"))
+            self.assertEqual(resp_json.get("device_id"), "slot:mobile:tab3")
+            self.assertEqual(state.mobile_sessions["tab3"]["device_id"], "slot:mobile:tab3")
+            self.assertIn("conn:v1->slot:mobile:tab3:mirror", state.fleet_connections)
 
             # Legacy key in ("mobile", "desktop") fallback must check is_closing() and disconnected_by_user.
             state.phone_writer = _DummyWriter(closing=True)
@@ -167,9 +206,12 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
 
     def test_03_android_contracts_if_present_tap_fgs_recovery_mirror_doze_and_cert_corr(self) -> None:
         bg_src = (REPO / "android-app/src/main/java/org/automatest/chaoscontrol/ChaosBgUserService.java").read_text(encoding="utf-8")
-        self.assertIn('exactMatch = req.optBoolean("exact", false);', bg_src)
-        self.assertIn("boolean isClickable = Boolean.TRUE.equals(n.get(\"clickable\"));", bg_src)
-        self.assertIn("int score = (isExact ? 2 : 0) + (isClickable ? 1 : 0);", bg_src)
+        # assert-justified: exact boolean validation hardened to reject non-boolean values and matching logic moved to pure-JDK UiNodeMatcher.java
+        self.assertIn('req.opt("exact")', bg_src)
+        self.assertIn("UiNodeMatcher.findMatchingNode(", bg_src)
+        matcher_src = (REPO / "android-app/src/main/java/org/automatest/chaoscontrol/UiNodeMatcher.java").read_text(encoding="utf-8")
+        self.assertIn("boolean isClickable = Boolean.TRUE.equals(n.get(\"clickable\"));", matcher_src)
+        self.assertIn("int score = (isExact ? 2 : 0) + (isClickable ? 1 : 0);", matcher_src)
 
         recv_src = (REPO / "android-app/src/main/java/org/automatest/chaoscontrol/PackageReplacedReceiver.java").read_text(encoding="utf-8")
         self.assertIn("ChaosRelayService.notifyPostUpdateRecovery(context, action);", recv_src)
@@ -184,14 +226,87 @@ class TestPdca3432RsiRegressions(unittest.TestCase):
         self.assertIn("topBar.setTouchDelegate(null);", mirror_src)
         self.assertIn("pendingFileCertUpgradeReqId", mirror_src)
         self.assertIn("pendingStreamCertReqId", mirror_src)
+        self.assertIn("requestPeerStreamCertIfNeededWithId(", mirror_src)
 
         main_src = (REPO / "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java").read_text(encoding="utf-8")
         self.assertIn("DozeExemptionPolicy.OemFamily.OXYGEN_COLOR_OS", main_src)
         self.assertIn("if (oemFrozen || (!ignoring && isOxygenOrColorOs))", main_src)
+        self.assertIn("resumeCfg.isPostUpdateRecoveryPending()", main_src)
 
         ws05_src = (REPO / "tests/test_ws05_e2e_stream_and_codemirror_346_347_290_293.py").read_text(encoding="utf-8")
         self.assertIn('"--disable-dev-shm-usage"', ws05_src)
         self.assertIn("timeout=45", ws05_src)
+
+    def test_04_ui_node_matcher_jdk17_samsung_oneui_and_exact_ranking(self) -> None:
+        javac = shutil.which("javac")
+        java = shutil.which("java")
+        if not javac or not java:
+            self.skipTest("JDK not installed in this environment")
+        matcher_java = REPO / "android-app/src/main/java/org/automatest/chaoscontrol/UiNodeMatcher.java"
+        driver = """
+package org.automatest.chaoscontrol;
+import java.util.*;
+public final class UiNodeMatcherDriver {
+    private static Map<String, Object> node(String ref, String text, String resId, boolean clickable) {
+        Map<String, Object> m = new HashMap<>();
+        m.put("ref", ref);
+        m.put("text", text);
+        m.put("resource_id", resId);
+        m.put("clickable", clickable);
+        m.put("enabled", true);
+        return m;
+    }
+    public static void main(String[] args) {
+        List<Map<String, Object>> nodes = Arrays.asList(
+            node("n0", "Update this app?", "com.samsung.android.packageinstaller:id/alertTitle", false),
+            node("n1", "Chaos Terminal", "com.samsung.android.packageinstaller:id/app_name", false),
+            node("n2", "Cancel", "android:id/button2", true),
+            node("n3", "Update", "android:id/button1", true)
+        );
+        Map<String, Object> hitDefault = UiNodeMatcher.findMatchingNode(nodes, "Update", "", "", "", "", true, false);
+        if (hitDefault == null || !"n3".equals(hitDefault.get("ref"))) {
+            throw new AssertionError("Expected exact+clickable n3 (Update), got: " + hitDefault);
+        }
+        Map<String, Object> hitExactMiss = UiNodeMatcher.findMatchingNode(nodes, "Update this", "", "", "", "", true, true);
+        if (hitExactMiss != null) {
+            throw new AssertionError("Expected null for exact=true substring miss, got: " + hitExactMiss);
+        }
+        Map<String, Object> hitExactOk = UiNodeMatcher.findMatchingNode(nodes, "Update", "", "", "", "", true, true);
+        if (hitExactOk == null || !"n3".equals(hitExactOk.get("ref"))) {
+            throw new AssertionError("Expected n3 for exact=true, got: " + hitExactOk);
+        }
+        List<Map<String, Object>> resNodes = Arrays.asList(
+            node("r0", "Ok", "pkg:id/btn_ok_extra", true),
+            node("r1", "Ok", "pkg:id/btn_ok", true)
+        );
+        Map<String, Object> hitRes = UiNodeMatcher.findMatchingNode(resNodes, "", "pkg:id/btn_ok", "", "", "", true, false);
+        if (hitRes == null || !"r1".equals(hitRes.get("ref"))) {
+            throw new AssertionError("Expected exact resource_id r1, got: " + hitRes);
+        }
+        System.out.println("UI_NODE_MATCHER_OK");
+    }
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="cc_432_jdk_") as td:
+            pkg_dir = Path(td) / "org/automatest/chaoscontrol"
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(matcher_java, pkg_dir / "UiNodeMatcher.java")
+            (pkg_dir / "UiNodeMatcherDriver.java").write_text(driver, encoding="utf-8")
+            cp = subprocess.run(
+                [javac, "--release", "17", str(pkg_dir / "UiNodeMatcher.java"), str(pkg_dir / "UiNodeMatcherDriver.java")],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(cp.returncode, 0, msg=cp.stderr + cp.stdout)
+            run = subprocess.run(
+                [java, "-cp", td, "org.automatest.chaoscontrol.UiNodeMatcherDriver"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(run.returncode, 0, msg=run.stderr + run.stdout)
+            self.assertIn("UI_NODE_MATCHER_OK", run.stdout)
 
 
 if __name__ == "__main__":
