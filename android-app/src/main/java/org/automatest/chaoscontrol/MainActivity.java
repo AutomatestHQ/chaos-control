@@ -3924,7 +3924,11 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         if (pairDeviceBtn == null || p == null) {
             return;
         }
-        boolean otherPrimaryActive = connectToggleBtn != null && connectToggleBtn.getVisibility() == View.VISIBLE;
+        boolean shizukuPrimaryActive = grantShizukuBtn != null && grantShizukuBtn.getVisibility() == View.VISIBLE;
+        boolean connectPrimaryActive = connectToggleBtn != null
+                && connectToggleBtn.getVisibility() == View.VISIBLE
+                && "Start Agent Relay".equals(String.valueOf(connectToggleBtn.getText()));
+        boolean otherPrimaryActive = shizukuPrimaryActive || connectPrimaryActive;
         CaliberLayoutContract.Card3CtaRole role =
                 CaliberLayoutContract.resolvePairDeviceCtaRole(hasRemotePeers, otherPrimaryActive);
         if (role == CaliberLayoutContract.Card3CtaRole.PRIMARY_ACCENT) {

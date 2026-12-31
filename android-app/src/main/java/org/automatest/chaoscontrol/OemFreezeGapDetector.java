@@ -26,9 +26,11 @@ public final class OemFreezeGapDetector {
         }
     }
 
+    public static final int HEALTHY_TICKS_TO_CLEAR = 3;
     private final long thresholdMs;
     private long lastTickWallMs = -1L;
     private int freezeCount = 0;
+    private int consecutiveHealthyTicks = 0;
     private long lastFreezeGapMs = 0L;
     private long lastFreezeAtMs = 0L;
 
@@ -54,11 +56,19 @@ public final class OemFreezeGapDetector {
         // Ignore backward NTP clock adjustments; only flag forward jumps > thresholdMs.
         if (gap > thresholdMs) {
             freezeCount++;
+            consecutiveHealthyTicks = 0;
             lastFreezeGapMs = gap;
             lastFreezeAtMs = nowWallMs;
             return new GapResult(true, gap, ERROR_CODE);
         }
+        if (gap >= 0L) {
+            consecutiveHealthyTicks++;
+        }
         return new GapResult(false, Math.max(0L, gap), "");
+    }
+
+    public synchronized boolean shouldClearFreezeWarning() {
+        return consecutiveHealthyTicks >= HEALTHY_TICKS_TO_CLEAR;
     }
 
     public synchronized int freezeCount() {

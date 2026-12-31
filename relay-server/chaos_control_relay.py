@@ -509,6 +509,25 @@ def _sanitize_readiness(obj: Any, depth: int = 0) -> Any:
         return obj[:256]
     return None
 
+def _parse_positive_finite_float_env(
+    name: str,
+    default: float,
+    *,
+    min_val: float = 0.05,
+    max_val: float = 3600.0,
+) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if not math.isfinite(val) or val < min_val or val > max_val:
+        return default
+    return val
+
+
 DESKTOP_HEARTBEAT_TTL_MS = 45_000
 MOBILE_WS_PING_INTERVAL_S = 30.0
 MOBILE_WS_STALE_TIMEOUT_S = 50.0
@@ -3601,14 +3620,16 @@ class RelayState:
         self.desktop_heartbeat_ttl_ms: int = int(
             os.environ.get("CHAOS_DESKTOP_HEARTBEAT_TTL_MS", str(DESKTOP_HEARTBEAT_TTL_MS))
         )
-        self.mobile_ws_ping_interval_s: float = max(
-            0.05,
-            float(os.environ.get("CHAOS_MOBILE_WS_PING_INTERVAL_S", str(MOBILE_WS_PING_INTERVAL_S))),
+        self.mobile_ws_ping_interval_s: float = _parse_positive_finite_float_env(
+            "CHAOS_MOBILE_WS_PING_INTERVAL_S", MOBILE_WS_PING_INTERVAL_S, min_val=0.05, max_val=3600.0
         )
         self.mobile_ws_stale_timeout_s: float = max(
             self.mobile_ws_ping_interval_s + 0.05,
-            float(os.environ.get("CHAOS_MOBILE_WS_STALE_TIMEOUT_S", str(MOBILE_WS_STALE_TIMEOUT_S))),
+            _parse_positive_finite_float_env(
+                "CHAOS_MOBILE_WS_STALE_TIMEOUT_S", MOBILE_WS_STALE_TIMEOUT_S, min_val=0.10, max_val=7200.0
+            ),
         )
+        self._stream_host_locks: dict[str, asyncio.Lock] = {}
         self.campaign_ledger = CampaignLeaseLedger()
         self.passthrough_campaign_ledger = CampaignLeaseLedger()
         self._takeover_epoch: int = 1
@@ -7061,6 +7082,7 @@ async def _handle_ws(
     frag_opcode = 0
     last_mobile_rx_mono = time.monotonic()
     mobile_ping_sent = False
+    mobile_read_task: asyncio.Task[tuple[bool, int, bytes]] | None = None
 
     try:
         while True:
@@ -7073,32 +7095,62 @@ async def _handle_ws(
                     timeout=remaining,
                 )
             elif ws_slot == "mobile":
-                now_mono = time.monotonic()
-                elapsed_idle = max(0.0, now_mono - last_mobile_rx_mono)
-                ping_interval = float(getattr(state, "mobile_ws_ping_interval_s", MOBILE_WS_PING_INTERVAL_S))
-                stale_timeout = float(getattr(state, "mobile_ws_stale_timeout_s", MOBILE_WS_STALE_TIMEOUT_S))
-                if elapsed_idle >= stale_timeout:
-                    break
-                wait_s = (
-                    max(0.01, stale_timeout - elapsed_idle)
-                    if mobile_ping_sent
-                    else max(0.01, ping_interval - elapsed_idle)
-                )
-                try:
-                    fin, opcode, payload = await asyncio.wait_for(_ws_read_frame(reader), timeout=wait_s)
-                except asyncio.TimeoutError:
+                # Keep one _ws_read_frame task alive across ping timeouts so slow/chunked
+                # inbound frames are never cancelled mid-read (preserves RFC 6455 framing).
+                if mobile_read_task is None:
+                    mobile_read_task = asyncio.create_task(_ws_read_frame(reader))
+                while True:
+                    now_mono = time.monotonic()
+                    elapsed_idle = max(0.0, now_mono - last_mobile_rx_mono)
+                    ping_interval = float(getattr(state, "mobile_ws_ping_interval_s", MOBILE_WS_PING_INTERVAL_S))
+                    stale_timeout = float(getattr(state, "mobile_ws_stale_timeout_s", MOBILE_WS_STALE_TIMEOUT_S))
+                    if elapsed_idle >= stale_timeout:
+                        mobile_read_task.cancel()
+                        try:
+                            await mobile_read_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        mobile_read_task = None
+                        fin, opcode, payload = False, -1, b""
+                        break
+                    wait_s = (
+                        max(0.01, stale_timeout - elapsed_idle)
+                        if mobile_ping_sent
+                        else max(0.01, ping_interval - elapsed_idle)
+                    )
+                    done, _ = await asyncio.wait({mobile_read_task}, timeout=wait_s)
+                    if done:
+                        fin, opcode, payload = mobile_read_task.result()
+                        mobile_read_task = None
+                        last_mobile_rx_mono = time.monotonic()
+                        mobile_ping_sent = False
+                        break
                     now_after = time.monotonic()
                     if not mobile_ping_sent and (now_after - last_mobile_rx_mono) < stale_timeout:
                         mobile_ping_sent = True
                         try:
                             await _send_ws_frame_locked(state, writer, 0x9, b"cc-ping")
                         except (OSError, ConnectionError, RuntimeError):
+                            mobile_read_task.cancel()
+                            try:
+                                await mobile_read_task
+                            except (asyncio.CancelledError, Exception):
+                                pass
+                            mobile_read_task = None
+                            fin, opcode, payload = False, -1, b""
                             break
                         continue
                     # Mobile peer failed to answer RFC 6455 ping before stale timeout -> evict to OFFLINE.
+                    mobile_read_task.cancel()
+                    try:
+                        await mobile_read_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    mobile_read_task = None
+                    fin, opcode, payload = False, -1, b""
                     break
-                last_mobile_rx_mono = time.monotonic()
-                mobile_ping_sent = False
+                if opcode < 0:
+                    break
             else:
                 fin, opcode, payload = await _ws_read_frame(reader)
             if authed:
@@ -8170,6 +8222,12 @@ async def _handle_ws(
     except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, ValueError):
         pass
     finally:
+        if mobile_read_task is not None and not mobile_read_task.done():
+            mobile_read_task.cancel()
+            try:
+                await mobile_read_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if (pending_save is not None and not auth_committed) or needs_resave:
             needs_resave = False
             if not state._shutting_down:
@@ -9307,86 +9365,91 @@ async def _handle_ws_stream_message(
                 "active_viewers": len(sess["viewers"]),
                 "max_viewers": MAX_STREAM_VIEWERS_PER_SESSION,
             }
-        target_w = state.resolve_writer_for_device(host_id)
-        if target_w is None:
-            return {
-                "type": "stream.status",
-                "ok": False,
-                "error_code": "ERR_TARGET_OFFLINE",
-                "error": f"Target stream host {host_id!r} is offline",
-                "host_device_id": host_id,
-                "state": "OFFLINE",
-                "target_fps": 0,
-                "generation_epoch": sess["generation_epoch"],
-            }
         cid = f"conn:{viewer_id}->{host_id}:mirror"
-        if cid not in state.fleet_connections and len(state.fleet_connections) >= MAX_FLEET_CONNECTIONS:
-            return {"type": "stream.status", "ok": False, "error_code": "ERR_FLEET_CONNECTION_LIMIT_EXCEEDED"}
-        prev_viewers = list(sess["viewers"])
-        prev_writer = sess["active_writer_device_id"]
-        prev_state = sess["state"]
-        prev_target_fps = sess["target_fps"]
-        prev_requested_fps = sess["requested_fps"]
-        prev_conn = state.fleet_connections.get(cid)
-        if viewer_id not in sess["viewers"]:
-            sess["viewers"].append(viewer_id)
-        if req_ctrl:
-            sess["active_writer_device_id"] = viewer_id
-        sess["requested_fps"] = req_fps
-        sess["target_fps"] = 0
-        sess["state"] = "CONNECTING" if (visible and req_fps > 0) else "IDLE_LINK_REST"
-        sess["updated_at_ms"] = now_ms
-        state.fleet_connections[cid] = {
-            "connection_id": cid,
-            "src_device_id": viewer_id,
-            "dst_device_id": host_id,
-            "kind": "mirror",
-            "transport": "relay_wss_e2ee",
-            "state": sess["state"],
-            "active_writer_device_id": sess["active_writer_device_id"],
-            "generation_epoch": sess["generation_epoch"],
-            "fps": 0,
-            "updated_at_ms": now_ms,
-        }
-        if target_w is not sender_writer:
-            fwd = dict(msg)
-            fwd.pop("src_nickname", None)
-            fwd.pop("src_subslot_device_id", None)
-            fwd.pop("subslot_device_id", None)
-            fwd["src_device_id"] = viewer_id
-            fwd["viewer_device_id"] = viewer_id
-            fwd["dst_device_id"] = host_id
-            fwd["generation_epoch"] = sess["generation_epoch"]
-            if sender_slot == "mobile":
-                auth_nick = _resolve_mobile_authoritative_nickname(state, sender_writer, ws_nickname)
-                if auth_nick:
-                    fwd["src_nickname"] = auth_nick
-                subslot_id = _resolve_mobile_subslot_for_writer(state, sender_writer, ws_nickname)
-                if subslot_id:
-                    fwd["src_subslot_device_id"] = subslot_id
-            sent_ok = await _safe_send_ws_json(state, target_w, fwd)
-            if not sent_ok:
-                sess["viewers"] = prev_viewers
-                sess["active_writer_device_id"] = prev_writer
-                sess["state"] = prev_state
-                sess["target_fps"] = prev_target_fps
-                sess["requested_fps"] = prev_requested_fps
-                if prev_conn is None:
-                    state.fleet_connections.pop(cid, None)
-                else:
-                    state.fleet_connections[cid] = prev_conn
+        host_lock = state._stream_host_locks.setdefault(host_id, asyncio.Lock())
+        async with host_lock:
+            target_w = state.resolve_writer_for_device(host_id)
+            if target_w is None:
                 return {
                     "type": "stream.status",
                     "ok": False,
                     "error_code": "ERR_TARGET_OFFLINE",
-                    "error": f"Failed to deliver stream.start to host {host_id!r}",
+                    "error": f"Target stream host {host_id!r} is offline",
                     "host_device_id": host_id,
                     "state": "OFFLINE",
                     "target_fps": 0,
                     "generation_epoch": sess["generation_epoch"],
                 }
-        await state.save_devices_state_async()
-        return {"type": "stream.status", "ok": True, **dict(sess)}
+            if req_ctrl and sess["active_writer_device_id"] not in (None, viewer_id) and sess["active_writer_device_id"] not in allowed_src_ids:
+                return {
+                    "type": "stream.status",
+                    "ok": False,
+                    "error_code": "ERR_CONTROL_LOCK_HELD",
+                    "active_writer_device_id": sess["active_writer_device_id"],
+                    "generation_epoch": sess["generation_epoch"],
+                }
+            if viewer_id not in sess["viewers"] and len(sess["viewers"]) >= MAX_STREAM_VIEWERS_PER_SESSION:
+                return {
+                    "type": "stream.status",
+                    "ok": False,
+                    "error_code": "ERR_STREAM_VIEWER_LIMIT_EXCEEDED",
+                    "active_viewers": len(sess["viewers"]),
+                    "max_viewers": MAX_STREAM_VIEWERS_PER_SESSION,
+                }
+            if cid not in state.fleet_connections and len(state.fleet_connections) >= MAX_FLEET_CONNECTIONS:
+                return {"type": "stream.status", "ok": False, "error_code": "ERR_FLEET_CONNECTION_LIMIT_EXCEEDED"}
+
+            # Deliver stream.start to target host BEFORE committing session mutations (no torn state on send failure).
+            if target_w is not sender_writer:
+                fwd = dict(msg)
+                fwd.pop("src_nickname", None)
+                fwd.pop("src_subslot_device_id", None)
+                fwd.pop("subslot_device_id", None)
+                fwd["src_device_id"] = viewer_id
+                fwd["viewer_device_id"] = viewer_id
+                fwd["dst_device_id"] = host_id
+                fwd["generation_epoch"] = sess["generation_epoch"]
+                if sender_slot == "mobile":
+                    auth_nick = _resolve_mobile_authoritative_nickname(state, sender_writer, ws_nickname)
+                    if auth_nick:
+                        fwd["src_nickname"] = auth_nick
+                    subslot_id = _resolve_mobile_subslot_for_writer(state, sender_writer, ws_nickname)
+                    if subslot_id:
+                        fwd["src_subslot_device_id"] = subslot_id
+                sent_ok = await _safe_send_ws_json(state, target_w, fwd)
+                if not sent_ok:
+                    return {
+                        "type": "stream.status",
+                        "ok": False,
+                        "error_code": "ERR_TARGET_OFFLINE",
+                        "error": f"Failed to deliver stream.start to host {host_id!r}",
+                        "host_device_id": host_id,
+                        "state": "OFFLINE",
+                        "target_fps": 0,
+                        "generation_epoch": sess["generation_epoch"],
+                    }
+            if viewer_id not in sess["viewers"]:
+                sess["viewers"].append(viewer_id)
+            if req_ctrl:
+                sess["active_writer_device_id"] = viewer_id
+            sess["requested_fps"] = req_fps
+            sess["target_fps"] = 0
+            sess["state"] = "CONNECTING" if (visible and req_fps > 0) else "IDLE_LINK_REST"
+            sess["updated_at_ms"] = now_ms
+            state.fleet_connections[cid] = {
+                "connection_id": cid,
+                "src_device_id": viewer_id,
+                "dst_device_id": host_id,
+                "kind": "mirror",
+                "transport": "relay_wss_e2ee",
+                "state": sess["state"],
+                "active_writer_device_id": sess["active_writer_device_id"],
+                "generation_epoch": sess["generation_epoch"],
+                "fps": 0,
+                "updated_at_ms": now_ms,
+            }
+            await state.save_devices_state_async()
+            return {"type": "stream.status", "ok": True, **dict(sess)}
 
     if mtype == "stream.stop":
         viewer_id = src_id
@@ -9578,24 +9641,42 @@ async def _handle_ws_stream_message(
         targeted_non_viewer = bool(
             dst_id and dst_id != host_id and dst_id not in pre_viewers and dst_id != pre_writer
         )
-        if host_ok is False and not targeted_non_viewer:
-            sess["state"] = "ERROR"
-            sess["target_fps"] = 0
-            sess["active_writer_device_id"] = None
+        status_cmd = str(
+            msg.get("cmd") or (payload_obj.get("cmd") if payload_obj is not None else "") or ""
+        ).strip().lower()
+        status_state = str(
+            msg.get("state") or (payload_obj.get("state") if payload_obj is not None else "") or ""
+        ).strip()
+        is_input_cmd_status = status_cmd == "stream.input"
+        is_stop_or_idle_status = status_cmd == "stream.stop" or status_state == "IDLE_LINK_REST"
+
+        if host_ok is False and not targeted_non_viewer and not is_input_cmd_status:
             if dst_id and dst_id != host_id:
                 if dst_id in sess["viewers"]:
                     sess["viewers"].remove(dst_id)
+                if sess["active_writer_device_id"] == dst_id:
+                    sess["active_writer_device_id"] = None
                 state.fleet_connections.pop(f"conn:{dst_id}->{host_id}:mirror", None)
+                if not sess["viewers"]:
+                    sess["state"] = "ERROR"
+                    sess["target_fps"] = 0
             else:
+                sess["state"] = "ERROR"
+                sess["target_fps"] = 0
+                sess["active_writer_device_id"] = None
                 for vid in list(sess["viewers"]):
                     state.fleet_connections.pop(f"conn:{vid}->{host_id}:mirror", None)
                 sess["viewers"].clear()
             sess["updated_at_ms"] = now_ms
             await state.save_devices_state_async()
-        elif host_ok is True and not targeted_non_viewer and not bool(msg.get("takeover", False)):
+        elif host_ok is True and not targeted_non_viewer and not is_input_cmd_status and not bool(msg.get("takeover", False)):
             if bool(msg.get("flag_secure", False)) or (payload_obj is not None and bool(payload_obj.get("flag_secure", False))):
                 sess["state"] = "SECURE_SURFACE_PROTECTED"
                 sess["target_fps"] = 0
+            elif is_stop_or_idle_status:
+                if not sess["viewers"]:
+                    sess["state"] = "IDLE_LINK_REST"
+                    sess["target_fps"] = 0
             elif sess["viewers"]:
                 req_fps_val = int(sess.get("requested_fps") or 30)
                 raw_tfps = msg.get("target_fps")
@@ -9620,7 +9701,7 @@ async def _handle_ws_stream_message(
         if not targeted_non_viewer:
             if dst_id and dst_id != host_id and (dst_id in pre_viewers or dst_id == pre_writer):
                 recipients = [dst_id]
-            elif host_ok is False and not dst_id and pre_viewers:
+            elif host_ok is False and not dst_id and not is_input_cmd_status and pre_viewers:
                 recipients = pre_viewers
         for rid in recipients:
             tw = state.resolve_writer_for_device(rid)
@@ -9633,7 +9714,7 @@ async def _handle_ws_stream_message(
                     "dst_device_id": rid,
                     "generation_epoch": sess["generation_epoch"],
                 }
-                if host_ok is False:
+                if host_ok is False and not is_input_cmd_status:
                     fwd_status["ok"] = False
                     fwd_status["state"] = "ERROR"
                     fwd_status["target_fps"] = 0

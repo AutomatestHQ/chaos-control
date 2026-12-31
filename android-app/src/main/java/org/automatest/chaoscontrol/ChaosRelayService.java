@@ -1415,6 +1415,9 @@ public final class ChaosRelayService extends Service {
                                 ws.sendPing();
                                 return;
                             }
+                            if (mgr.hasOemFreezeDetected() && oemFreezeGapDetector.shouldClearFreezeWarning()) {
+                                mgr.clearOemFreezeDetected();
+                            }
                             if (ws.isStale(Rfc6455TlsWebSocket.STALE_IDLE_THRESHOLD_MS)) {
                                 staleClosed.set(true);
                                 mgr.appendLog(candidate.displayLabel()
@@ -2620,7 +2623,7 @@ public final class ChaosRelayService extends Service {
                             n,
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
                                     | ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-                } catch (SecurityException se) {
+                } catch (RuntimeException re) {
                     // Fallback cleanly if an older OEM build restricts remoteMessaging FGS type.
                     startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
                 }

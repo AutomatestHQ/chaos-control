@@ -117,19 +117,25 @@ async def _open_ws(
     return reader, writer, ack
 
 
-async def _ws_send_and_recv_json(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, msg: dict
+async def _ws_read_json(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, timeout_s: float = 3.0
 ) -> dict:
-    writer.write(_ws_client_frame(0x1, json.dumps(msg).encode("utf-8")))
-    await writer.drain()
     while True:
-        op, raw = await _ws_read_frame(reader)
+        op, raw = await _ws_read_frame(reader, timeout_s=timeout_s)
         if op == 0x9:
             writer.write(_ws_client_frame(0xA, raw))
             await writer.drain()
             continue
         if op == 0x1:
             return json.loads(raw.decode("utf-8"))
+
+
+async def _ws_send_and_recv_json(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, msg: dict
+) -> dict:
+    writer.write(_ws_client_frame(0x1, json.dumps(msg).encode("utf-8")))
+    await writer.drain()
+    return await _ws_read_json(reader, writer)
 
 
 class TestSliceB401ZeroDeformationAndAlignment(unittest.TestCase):
@@ -208,7 +214,7 @@ public class SliceBHarness {
             "DISPLAY_EXPIRED_RELAUNCH_REQUIRED", "DISPLAY_GROUP_0_ASLEEP", "MAIN_DISPLAY_LOCKED",
             "CAPTURE_ERROR", "OWNER_PAUSED", "BLOCKED_APP_VISIBLE", "UNKNOWN_VISIBLE_PACKAGES",
             "ERR_CONTROL_LOCK_HELD", "ERR_TARGET_OFFLINE", "STREAM_POP_INVALID",
-            "STREAM_AUTH_ERROR", "OEM_FREEZE_DETECTED"
+            "STREAM_AUTH_ERROR", "STREAM_CERT_VERIFY_FAILED", "OEM_FREEZE_DETECTED"
         };
         for (String code : safeCodes) {
             String redacted = CaliberAsyncAction.redactErrorCode(code);
@@ -248,6 +254,11 @@ public class SliceBHarness {
         ok(frozen.gapMs == 56_000L, "exact gapMs recorded");
         ok("OEM_FREEZE_DETECTED".equals(frozen.errorCode), "OEM_FREEZE_DETECTED code");
         ok(det.freezeCount() == 1 && det.hasDetectedFreeze(), "freezeCount == 1");
+        ok(!det.shouldClearFreezeWarning(), "freeze warning active right after freeze");
+        det.recordTick(1_141_000L);
+        det.recordTick(1_161_000L);
+        det.recordTick(1_181_000L);
+        ok(det.shouldClearFreezeWarning(), "freeze warning clears after 3 healthy ticks");
         // Backward NTP adjustment must NOT trigger false freeze
         ok(!det.recordTick(1_000_000L).freezeDetected, "backward clock jump ignored");
 
@@ -316,6 +327,19 @@ class TestSliceB403RelayStreamIntegrityAndReaper(unittest.TestCase):
     def test_mobile_ws_reaper_defaults_30s_ping_50s_stale(self) -> None:
         self.assertEqual(relay.MOBILE_WS_PING_INTERVAL_S, 30.0)
         self.assertEqual(relay.MOBILE_WS_STALE_TIMEOUT_S, 50.0)
+        for bad in ("nan", "inf", "-inf", "-5", "not-a-float"):
+            old = os.environ.get("CHAOS_MOBILE_WS_PING_INTERVAL_S")
+            try:
+                os.environ["CHAOS_MOBILE_WS_PING_INTERVAL_S"] = bad
+                self.assertEqual(
+                    relay._parse_positive_finite_float_env("CHAOS_MOBILE_WS_PING_INTERVAL_S", 30.0),
+                    30.0,
+                )
+            finally:
+                if old is None:
+                    os.environ.pop("CHAOS_MOBILE_WS_PING_INTERVAL_S", None)
+                else:
+                    os.environ["CHAOS_MOBILE_WS_PING_INTERVAL_S"] = old
 
     def test_live_loopback_offline_reject_host_error_reset_epoch_resync_and_reaper(self) -> None:
         secret = secrets.token_hex(24)
@@ -389,8 +413,7 @@ class TestSliceB403RelayStreamIntegrityAndReaper(unittest.TestCase):
                     self.assertEqual(res_confirm["target_fps"], 30)
                     self.assertEqual(res_confirm["generation_epoch"], 3)
                     # Viewer receives forwarded confirmation with synced epoch 3
-                    _, v_status_raw = await _ws_read_frame(r_viewer)
-                    v_status = json.loads(v_status_raw.decode("utf-8"))
+                    v_status = await _ws_read_json(r_viewer, w_viewer)
                     self.assertEqual(v_status["generation_epoch"], 3)
 
                     # 4. Viewer sends stream.input at synced epoch 3 -> accepted & routed (no USER_TAKEOVER_EPOCH_REVOKED!)
@@ -406,8 +429,75 @@ class TestSliceB403RelayStreamIntegrityAndReaper(unittest.TestCase):
                     )
                     self.assertTrue(res_in["ok"], res_in)
                     self.assertTrue(res_in["routed"])
-                    _, h_in_raw = await _ws_read_frame(r_host)
-                    self.assertEqual(json.loads(h_in_raw.decode("utf-8"))["type"], "stream.input")
+                    h_in = await _ws_read_json(r_host, w_host)
+                    self.assertEqual(h_in["type"], "stream.input")
+
+                    # 4b. Host sends non-lifecycle cmd="stream.input" error -> MUST NOT tear down session
+                    res_in_err = await _ws_send_and_recv_json(
+                        r_host,
+                        w_host,
+                        {
+                            "type": "stream.status",
+                            "host_device_id": "op13",
+                            "dst_device_id": fwd_start["viewer_device_id"],
+                            "payload": {"ok": False, "cmd": "stream.input", "error_code": "A11Y_UNSUPPORTED_CMD"},
+                        },
+                    )
+                    self.assertEqual(res_in_err["state"], "STREAMING_ZERO_BFRAME")
+                    self.assertEqual(res_in_err["active_writer_device_id"], fwd_start["viewer_device_id"])
+                    v_in_err = await _ws_read_json(r_viewer, w_viewer)
+                    self.assertEqual(v_in_err["payload"]["error_code"], "A11Y_UNSUPPORTED_CMD")
+
+                    # 4c. Multi-viewer isolation: viewer2 joins read-only; targeted error to viewer2 preserves viewer1 lock!
+                    r_v2, w_v2, _ = await _open_ws(
+                        port, secret, slot="mobile", nickname="tablet", device_id="dev-viewer-02"
+                    )
+                    writers.append(w_v2)
+                    res_v2_start = await _ws_send_and_recv_json(
+                        r_v2,
+                        w_v2,
+                        {"type": "stream.start", "host_device_id": "op13", "requested_fps": 30, "request_control": False},
+                    )
+                    self.assertTrue(res_v2_start["ok"])
+                    fwd_v2 = await _ws_read_json(r_host, w_host)
+                    res_v2_err = await _ws_send_and_recv_json(
+                        r_host,
+                        w_host,
+                        {
+                            "type": "stream.status",
+                            "host_device_id": "op13",
+                            "dst_device_id": fwd_v2["viewer_device_id"],
+                            "ok": False,
+                            "error_code": "CAPTURE_ERROR",
+                        },
+                    )
+                    self.assertEqual(res_v2_err["active_writer_device_id"], fwd_start["viewer_device_id"])
+                    self.assertIn(fwd_start["viewer_device_id"], res_v2_err["viewers"])
+                    self.assertNotIn(fwd_v2["viewer_device_id"], res_v2_err["viewers"])
+                    _ = await _ws_read_json(r_v2, w_v2)
+
+                    # 4d. Host sends slow split inbound frame spanning mobile WS ping timeout -> zero framing corruption!
+                    raw_status_frame = _ws_client_frame(
+                        0x1,
+                        json.dumps(
+                            {
+                                "type": "stream.status",
+                                "host_device_id": "op13",
+                                "payload": {"ok": True, "cmd": "stream.stop", "state": "IDLE_LINK_REST"},
+                            }
+                        ).encode("utf-8"),
+                    )
+                    split_at = len(raw_status_frame) // 2
+                    w_host.write(raw_status_frame[:split_at])
+                    await w_host.drain()
+                    # Wait for relay ping 0x9 while first half of frame is buffered in reader
+                    p_op, _ = await _ws_read_frame(r_host, timeout_s=1.0)
+                    self.assertEqual(p_op, 0x9)
+                    # Now send remaining half of the frame -> relay must decode intact without framing corruption!
+                    w_host.write(raw_status_frame[split_at:])
+                    await w_host.drain()
+                    ack_after_split = await _ws_read_json(r_host, w_host, timeout_s=1.0)
+                    self.assertTrue(ack_after_split["ok"], ack_after_split)
 
                     # 5. Host emits stream.status {ok: false, error_code: "SHIZUKU_UNAVAILABLE"} -> state=ERROR, fps=0, writer cleared, viewer gets exact code
                     res_err = await _ws_send_and_recv_json(
@@ -425,8 +515,7 @@ class TestSliceB403RelayStreamIntegrityAndReaper(unittest.TestCase):
                     self.assertEqual(res_err["target_fps"], 0)
                     self.assertIsNone(res_err["active_writer_device_id"])
                     self.assertEqual(res_err["viewers"], [])
-                    _, v_err_raw = await _ws_read_frame(r_viewer)
-                    v_err = json.loads(v_err_raw.decode("utf-8"))
+                    v_err = await _ws_read_json(r_viewer, w_viewer)
                     self.assertFalse(v_err["ok"])
                     self.assertEqual(v_err["error_code"], "SHIZUKU_UNAVAILABLE")
                     self.assertEqual(v_err["target_fps"], 0)
@@ -438,7 +527,7 @@ class TestSliceB403RelayStreamIntegrityAndReaper(unittest.TestCase):
                         {"type": "stream.start", "host_device_id": "op13", "requested_fps": 30, "request_control": True},
                     )
                     self.assertTrue(res_start2["ok"])
-                    _, _ = await _ws_read_frame(r_host)
+                    _ = await _ws_read_json(r_host, w_host)
                     w_host.close()
                     await w_host.wait_closed()
                     loop = asyncio.get_running_loop()

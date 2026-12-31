@@ -331,6 +331,7 @@ public final class CaliberAsyncAction {
         s.add("RelayOffline");
         s.add("StreamCertUnavailable");
         s.add("STREAM_CERT_REJECTED");
+        s.add("STREAM_CERT_VERIFY_FAILED");
         s.add("STREAM_CERT_EPOCH_REVOKED");
         s.add("STREAM_CERT_EXPIRED");
         s.add("STREAM_CERT_REVOKED");
@@ -509,6 +510,7 @@ public final class CaliberAsyncAction {
                 return "Control was reclaimed on the host device. Tap Retry to sync a fresh session.";
             case "STREAM_AUTH_ERROR":
             case "STREAM_CERT_REJECTED":
+            case "STREAM_CERT_VERIFY_FAILED":
             case "STREAM_CERT_EXPIRED":
             case "STREAM_CERT_REVOKED":
             case "STREAM_CERT_EPOCH_REVOKED":

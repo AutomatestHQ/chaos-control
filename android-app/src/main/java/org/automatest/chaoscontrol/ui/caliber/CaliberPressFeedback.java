@@ -28,12 +28,15 @@ public final class CaliberPressFeedback {
         } catch (Throwable ignored) {
         }
         view.setOnTouchListener((v, event) -> {
-            if (event == null || !v.isEnabled()) {
+            if (event == null) {
                 return false;
             }
             boolean reduced = reducedMotionSupplier != null && reducedMotionSupplier.getAsBoolean();
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
+                if (!v.isEnabled()) {
+                    return false;
+                }
                 applyCenterPivot(v);
                 int ms = CaliberLayoutContract.resolvePressDownMs(reduced);
                 v.animate().cancel();
