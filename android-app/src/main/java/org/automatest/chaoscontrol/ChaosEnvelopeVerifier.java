@@ -119,6 +119,44 @@ public final class ChaosEnvelopeVerifier {
         }
         return null;
     }
+
+    static boolean certGrantsOp(JSONObject cert, String requiredOp) {
+        if (cert == null || requiredOp == null || requiredOp.isEmpty()) {
+            return false;
+        }
+        String schema = cert.optString("schema", "");
+        Set<String> schemaPermitted = allowedOpsForPeerCertSchema(schema);
+        if (schemaPermitted == null || !schemaPermitted.contains(requiredOp)) {
+            return false;
+        }
+        JSONArray ops = cert.optJSONArray("allowed_ops");
+        if (ops == null || ops.length() == 0) {
+            return false;
+        }
+        boolean found = false;
+        for (int i = 0; i < ops.length(); i++) {
+            String op = ops.optString(i, "");
+            if (!schemaPermitted.contains(op)) {
+                return false;
+            }
+            if (requiredOp.equals(op)) {
+                found = true;
+            }
+        }
+        return found;
+    }
+
+    static boolean certGrantsAllFileTransferOps(JSONObject cert) {
+        if (cert == null || !PEER_STREAM_CERT_SCHEMA_V2.equals(cert.optString("schema", ""))) {
+            return false;
+        }
+        for (String required : FILE_CAPABILITY_ALLOWED_OPS) {
+            if (!certGrantsOp(cert, required)) {
+                return false;
+            }
+        }
+        return true;
+    }
     private static final Object STREAM_POP_REPLAY_LOCK = new Object();
     private static final LinkedHashMap<String, Long> STREAM_POP_NONCE_CACHE =
             new LinkedHashMap<String, Long>(STREAM_POP_NONCE_CAPACITY, 0.75f, false);
@@ -2058,7 +2096,7 @@ public final class ChaosEnvelopeVerifier {
         }
         boolean grantsCmd = false;
         for (int i = 0; i < allowedOps.size(); i++) {
-            String op = allowedOps.get(i).trim();
+            String op = allowedOps.get(i);
             if (!schemaPermittedOps.contains(op)) {
                 throw new SecurityException(
                         "STREAM_CERT_SCOPE_FORBIDDEN: cert allowed_ops contains disallowed op '" + op + "' for " + schema);

@@ -451,62 +451,293 @@ class TestPdca2Slice2Issues290And423(unittest.TestCase):
         adapter_src = (ANDROID_JAVA_DIR / "ShaftMcpMobileAdapter.java").read_text(encoding="utf-8")
         self.assertIn("MISSING_FIELD: key requires 'keycode'", adapter_src)
 
-        # 3. Pure-JDK ChaosEnvelopeVerifier parity for #423 (v1 stream-only rejects file.list; v2 accepts)
+        # 3. Pure-JDK runtime proof for #423 (real ECDSA P-256 v1/partial-v2/file-only-v2/full-v2 certs
+        # through ChaosEnvelopeVerifier.verifyPeerStreamAuth + buildAuthenticatedStreamMessage + certGrants*)
+        # and #290 MobileCommandHints runtime behavior (zero android.jar stub dependency).
         javac = shutil.which("javac")
         java = shutil.which("java")
         if not javac or not java:
             self.skipTest("JDK 17 (javac/java) not available")
         with tempfile.TemporaryDirectory(prefix="cc-423-jdk-") as td:
             tmp = Path(td)
+            stubs_dir = tmp / "stubs"
             out_dir = tmp / "classes"
             out_dir.mkdir()
+            (stubs_dir / "org" / "json").mkdir(parents=True)
+            (stubs_dir / "android" / "util").mkdir(parents=True)
+            (stubs_dir / "android" / "security" / "keystore").mkdir(parents=True)
+            (stubs_dir / "android" / "util" / "Log.java").write_text(
+                "package android.util; public final class Log { public static int w(String t, String m){return 0;} }\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "android" / "security" / "keystore" / "KeyProperties.java").write_text(
+                "package android.security.keystore; public final class KeyProperties {"
+                " public static final int PURPOSE_SIGN = 4; public static final int PURPOSE_VERIFY = 8;"
+                " public static final String DIGEST_SHA256 = \"SHA-256\";"
+                " public static final String KEY_ALGORITHM_EC = \"EC\"; }\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "android" / "security" / "keystore" / "KeyGenParameterSpec.java").write_text(
+                "package android.security.keystore; import java.security.spec.AlgorithmParameterSpec;"
+                " public final class KeyGenParameterSpec implements AlgorithmParameterSpec {"
+                " public static final class Builder {"
+                "  public Builder(String a, int p) {}"
+                "  public Builder setAlgorithmParameterSpec(AlgorithmParameterSpec s) { return this; }"
+                "  public Builder setDigests(String... d) { return this; }"
+                "  public Builder setIsStrongBoxBacked(boolean b) { return this; }"
+                "  public KeyGenParameterSpec build() { return new KeyGenParameterSpec(); }"
+                " } }\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "org" / "json" / "JSONException.java").write_text(
+                "package org.json; public class JSONException extends Exception {"
+                " public JSONException(String m){super(m);} }\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "org" / "json" / "JSONArray.java").write_text(
+                "package org.json; import java.util.*; public class JSONArray {"
+                " final List<Object> items = new ArrayList<>();"
+                " public JSONArray() {}"
+                " public JSONArray(Collection<?> c) { if (c != null) items.addAll(c); }"
+                " public int length() { return items.size(); }"
+                " public Object opt(int i) { return (i>=0 && i<items.size()) ? items.get(i) : null; }"
+                " public JSONObject optJSONObject(int i) { Object v = opt(i); return (v instanceof JSONObject) ? (JSONObject) v : null; }"
+                " public String optString(int i, String d) { Object v = opt(i); return v==null?d:String.valueOf(v); }"
+                " public JSONArray put(Object v) { items.add(v); return this; }"
+                " @Override public String toString() {"
+                "  StringBuilder sb = new StringBuilder(\"[\");"
+                "  for (int i=0;i<items.size();i++){ if(i>0) sb.append(',');"
+                "   Object v = items.get(i);"
+                "   if (v instanceof String) sb.append('\"').append(v).append('\"'); else sb.append(v); }"
+                "  return sb.append(']').toString(); } }\n",
+                encoding="utf-8",
+            )
+            (stubs_dir / "org" / "json" / "JSONObject.java").write_text(
+                "package org.json; import java.util.*;"
+                " public class JSONObject {"
+                " private final Map<String, Object> map = new LinkedHashMap<>();"
+                " public JSONObject() {}"
+                " public JSONObject(Map<?, ?> m) { for (Map.Entry<?,?> e : m.entrySet()) map.put(String.valueOf(e.getKey()), wrap(e.getValue())); }"
+                " @SuppressWarnings(\"unchecked\")"
+                " public JSONObject(String raw) throws JSONException {"
+                "  Object parsed = new MiniParse(raw).readVal();"
+                "  if (!(parsed instanceof Map)) throw new JSONException(\"not obj\");"
+                "  for (Map.Entry<String, Object> e : ((Map<String, Object>) parsed).entrySet()) map.put(e.getKey(), wrap(e.getValue())); }"
+                " private static final class MiniParse {"
+                "  final String s; int i = 0; MiniParse(String s) { this.s = s == null ? \"\" : s; }"
+                "  void ws() { while (i < s.length() && s.charAt(i) <= ' ') i++; }"
+                "  Object readVal() throws JSONException {"
+                "   ws(); if (i >= s.length()) throw new JSONException(\"eof\");"
+                "   char c = s.charAt(i);"
+                "   if (c == '{') { i++; Map<String,Object> m = new LinkedHashMap<>(); ws();"
+                "    if (i < s.length() && s.charAt(i) == '}') { i++; return m; }"
+                "    while (true) { ws(); String k = readStr(); ws(); if (i >= s.length() || s.charAt(i++) != ':') throw new JSONException(\":\");"
+                "     m.put(k, readVal()); ws(); if (i < s.length() && s.charAt(i) == ',') { i++; continue; }"
+                "     if (i < s.length() && s.charAt(i) == '}') { i++; return m; } throw new JSONException(\"}\"); } }"
+                "   if (c == '[') { i++; List<Object> a = new ArrayList<>(); ws();"
+                "    if (i < s.length() && s.charAt(i) == ']') { i++; return a; }"
+                "    while (true) { a.add(readVal()); ws(); if (i < s.length() && s.charAt(i) == ',') { i++; continue; }"
+                "     if (i < s.length() && s.charAt(i) == ']') { i++; return a; } throw new JSONException(\"]\"); } }"
+                "   if (c == '\"') return readStr();"
+                "   if (s.startsWith(\"true\", i)) { i += 4; return Boolean.TRUE; }"
+                "   if (s.startsWith(\"false\", i)) { i += 5; return Boolean.FALSE; }"
+                "   if (s.startsWith(\"null\", i)) { i += 4; return null; }"
+                "   int st = i; while (i < s.length() && \"-0123456789.eE+\".indexOf(s.charAt(i)) >= 0) i++;"
+                "   String num = s.substring(st, i);"
+                "   return (num.indexOf('.') >= 0 || num.indexOf('e') >= 0 || num.indexOf('E') >= 0) ? Double.valueOf(num) : Long.valueOf(num); }"
+                "  String readStr() throws JSONException {"
+                "   if (i >= s.length() || s.charAt(i++) != '\"') throw new JSONException(\"str\");"
+                "   StringBuilder sb = new StringBuilder();"
+                "   while (i < s.length()) { char c = s.charAt(i++); if (c == '\"') return sb.toString();"
+                "    if (c == '\\\\' && i < s.length()) { char e = s.charAt(i++);"
+                "     if (e == 'u' && i + 4 <= s.length()) { sb.append((char) Integer.parseInt(s.substring(i, i+4), 16)); i += 4; }"
+                "     else if (e == 'n') sb.append('\\n'); else if (e == 'r') sb.append('\\r'); else if (e == 't') sb.append('\\t'); else sb.append(e); }"
+                "    else sb.append(c); } throw new JSONException(\"unterminated\"); } }"
+                " private static Object wrap(Object v) {"
+                "  if (v instanceof Map) return new JSONObject((Map<?,?>) v);"
+                "  if (v instanceof List) { JSONArray a = new JSONArray(); for (Object x : (List<?>) v) a.put(wrap(x)); return a; }"
+                "  return v; }"
+                " public boolean has(String k) { return map.containsKey(k); }"
+                " public boolean isNull(String k) { return map.get(k) == null; }"
+                " public Iterator<String> keys() { return map.keySet().iterator(); }"
+                " public Object opt(String k) { return map.get(k); }"
+                " public Object get(String k) throws JSONException { if(!map.containsKey(k)) throw new JSONException(k); return map.get(k); }"
+                " public String getString(String k) throws JSONException { return String.valueOf(get(k)); }"
+                " public String optString(String k) { return optString(k, \"\"); }"
+                " public String optString(String k, String d) { Object v = map.get(k); return v==null?d:String.valueOf(v); }"
+                " public long optLong(String k, long d) { Object v = map.get(k); return (v instanceof Number)?((Number)v).longValue():d; }"
+                " public long getLong(String k) throws JSONException { return ((Number)get(k)).longValue(); }"
+                " public int optInt(String k, int d) { return (int)optLong(k, d); }"
+                " public boolean optBoolean(String k, boolean d) { Object v = map.get(k); return (v instanceof Boolean)?(Boolean)v:d; }"
+                " public JSONArray optJSONArray(String k) { Object v = map.get(k); return (v instanceof JSONArray)?(JSONArray)v:null; }"
+                " public JSONObject optJSONObject(String k) { Object v = map.get(k); return (v instanceof JSONObject)?(JSONObject)v:null; }"
+                " public JSONObject put(String k, Object v) { map.put(k, v); return this; }"
+                " private static String fmt(Object v) {"
+                "  if (v == null) return \"null\";"
+                "  if (v instanceof String) return '\"' + ((String)v).replace(\"\\\\\", \"\\\\\\\\\").replace(\"\\\"\", \"\\\\\\\"\") + '\"';"
+                "  if (v instanceof JSONObject || v instanceof JSONArray) return v.toString();"
+                "  return String.valueOf(v); }"
+                " @Override public String toString() {"
+                "  StringBuilder sb = new StringBuilder(\"{\"); boolean first = true;"
+                "  for (Map.Entry<String,Object> e : map.entrySet()) { if (!first) sb.append(','); first = false;"
+                "   sb.append(fmt(e.getKey())).append(':').append(fmt(e.getValue())); }"
+                "  return sb.append('}').toString(); } }\n",
+                encoding="utf-8",
+            )
             harness = tmp / "TestHarness423.java"
             harness.write_text(
                 r"""package org.automatest.chaoscontrol;
 
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.Signature;
+import java.security.spec.ECGenParameterSpec;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collections;
 import java.util.Set;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public final class TestHarness423 {
     private static void ok(boolean cond, String msg) {
         if (!cond) throw new AssertionError("FAILED: " + msg);
     }
 
-    public static void main(String[] args) {
+    private static JSONObject signCert(
+            KeyPair ownerKp, byte[] viewerSpkiDer, String schema, String[] ops, long nowMs
+    ) throws Exception {
+        byte[] ownerSpkiDer = ownerKp.getPublic().getEncoded();
+        JSONObject cert = new JSONObject()
+                .put("schema", schema)
+                .put("cert_epoch", 1)
+                .put("issued_at_ms", nowMs - 1000L)
+                .put("expires_at_ms", nowMs + 3600_000L)
+                .put("host_scope", "*")
+                .put("owner_spki_sha256", ChaosEnvelopeVerifier.sha256Hex(ownerSpkiDer))
+                .put("viewer_device_spki_sha256", ChaosEnvelopeVerifier.sha256Hex(viewerSpkiDer))
+                .put("allowed_ops", new JSONArray(Arrays.asList(ops)));
+        String canonical = ChaosEnvelopeVerifier.canonicalPeerStreamCertJson(cert);
+        Signature s = Signature.getInstance("SHA256withECDSA");
+        s.initSign(ownerKp.getPrivate());
+        s.update(canonical.getBytes(StandardCharsets.UTF_8));
+        cert.put("signature_b64", Base64.getEncoder().encodeToString(s.sign()));
+        return cert;
+    }
+
+    public static void main(String[] args) throws Exception {
+        // 1. Schema allowlists
         Set<String> v1 = ChaosEnvelopeVerifier.allowedOpsForPeerCertSchema(ChaosEnvelopeVerifier.PEER_STREAM_CERT_SCHEMA);
         Set<String> v2 = ChaosEnvelopeVerifier.allowedOpsForPeerCertSchema(ChaosEnvelopeVerifier.PEER_STREAM_CERT_SCHEMA_V2);
         ok(v1 != null && v1.contains("stream.input") && !v1.contains("file.list"), "v1 must exclude file.*");
-        ok(v2 != null && v2.contains("stream.input") && v2.contains("file.list") && v2.contains("file.upload.commit"),
-                "v2 must include explicit file.* ops");
+        ok(v2 != null && v2.contains("stream.input") && v2.contains("file.list")
+                && v2.contains("file.upload.commit") && v2.contains("file.download.verify"),
+                "v2 must include all 8 explicit file.* ops");
         ok(!v2.contains("shell") && !v2.contains("tap"), "v2 must exclude shell/tap");
         ok(ChaosEnvelopeVerifier.allowedOpsForPeerCertSchema("chaos-peer-stream-cert/v99") == null, "unknown schema null");
-        System.out.println("JAVA_423_SCHEMA_PARITY_PASS");
+
+        // 2. Real ECDSA P-256 runtime proof across v1, partial-v2, file-only-v2, and full-v2
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("EC");
+        kpg.initialize(new ECGenParameterSpec("secp256r1"));
+        KeyPair ownerKp = kpg.generateKeyPair();
+        KeyPair viewerKp = kpg.generateKeyPair();
+        String ownerSpkiB64 = Base64.getEncoder().encodeToString(ownerKp.getPublic().getEncoded());
+        byte[] viewerSpkiDer = viewerKp.getPublic().getEncoded();
+        String expectedViewerSha = ChaosEnvelopeVerifier.sha256Hex(viewerSpkiDer);
+        long nowMs = System.currentTimeMillis();
+
+        JSONObject v1Cert = signCert(ownerKp, viewerSpkiDer, ChaosEnvelopeVerifier.PEER_STREAM_CERT_SCHEMA,
+                new String[]{"stream.start", "stream.stop", "stream.input"}, nowMs);
+        JSONObject partialV2 = signCert(ownerKp, viewerSpkiDer, ChaosEnvelopeVerifier.PEER_STREAM_CERT_SCHEMA_V2,
+                new String[]{"stream.start", "file.list"}, nowMs);
+        JSONObject fileOnlyV2 = signCert(ownerKp, viewerSpkiDer, ChaosEnvelopeVerifier.PEER_STREAM_CERT_SCHEMA_V2,
+                ChaosEnvelopeVerifier.FILE_CAPABILITY_ALLOWED_OPS.toArray(new String[0]), nowMs);
+        JSONObject fullV2 = signCert(ownerKp, viewerSpkiDer, ChaosEnvelopeVerifier.PEER_STREAM_CERT_SCHEMA_V2,
+                ChaosEnvelopeVerifier.PEER_CAPABILITY_ALLOWED_OPS_V2.toArray(new String[0]), nowMs);
+
+        // certGrantsOp / certGrantsAllFileTransferOps checks (R1 findings 1 & 2)
+        ok(!ChaosEnvelopeVerifier.certGrantsAllFileTransferOps(v1Cert), "v1 must not grant file transfer");
+        ok(ChaosEnvelopeVerifier.certGrantsOp(v1Cert, "stream.start"), "v1 grants stream.start");
+        ok(!ChaosEnvelopeVerifier.certGrantsOp(v1Cert, "file.list"), "v1 must not grant file.list");
+        ok(ChaosEnvelopeVerifier.certGrantsOp(partialV2, "file.list"), "partial v2 grants file.list");
+        ok(!ChaosEnvelopeVerifier.certGrantsAllFileTransferOps(partialV2), "partial v2 must trigger upgrade (missing upload/download)");
+        ok(ChaosEnvelopeVerifier.certGrantsAllFileTransferOps(fileOnlyV2), "file-only v2 grants all file.* ops");
+        ok(!ChaosEnvelopeVerifier.certGrantsOp(fileOnlyV2, "stream.start"), "file-only v2 does not grant stream.start");
+        ok(ChaosEnvelopeVerifier.certGrantsAllFileTransferOps(fullV2), "full v2 grants all file.* ops");
+
+        // Build & verify real ECDSA PoP: v1 MUST fail closed on file.list
+        JSONObject v1ListMsg = ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage(
+                v1Cert, viewerKp.getPrivate(), viewerSpkiDer, "file.list", "workstation", 1L,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nowMs, null);
+        boolean v1Denied = false;
+        try {
+            ChaosEnvelopeVerifier.verifyPeerStreamAuth(
+                    v1ListMsg.optJSONObject("peer_stream_cert"),
+                    v1ListMsg.optJSONObject("stream_pop"),
+                    ownerSpkiB64, "file.list", "workstation", Collections.emptySet(), 1, nowMs);
+        } catch (SecurityException ex) {
+            v1Denied = ex.getMessage() != null && ex.getMessage().contains("STREAM_CERT_SCOPE_FORBIDDEN");
+        }
+        ok(v1Denied, "v1 stream.input-only cert MUST be rejected with STREAM_CERT_SCOPE_FORBIDDEN on file.list");
+
+        // File-only v2 cert: MUST pass file.download.verify and MUST reject stream.start
+        JSONObject fileVerifyMsg = ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage(
+                fileOnlyV2, viewerKp.getPrivate(), viewerSpkiDer, "file.download.verify", "workstation", 1L,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", nowMs, null);
+        String verifiedSha = ChaosEnvelopeVerifier.verifyPeerStreamAuth(
+                fileVerifyMsg.optJSONObject("peer_stream_cert"),
+                fileVerifyMsg.optJSONObject("stream_pop"),
+                ownerSpkiB64, "file.download.verify", "workstation", Collections.emptySet(), 1, nowMs);
+        ok(expectedViewerSha.equals(verifiedSha), "file-only v2 cert must verify file.download.verify");
+
+        JSONObject fileStreamMsg = ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage(
+                fileOnlyV2, viewerKp.getPrivate(), viewerSpkiDer, "stream.start", "workstation", 1L,
+                "cccccccccccccccccccccccccccccccc", nowMs, null);
+        boolean fileOnlyStreamDenied = false;
+        try {
+            ChaosEnvelopeVerifier.verifyPeerStreamAuth(
+                    fileStreamMsg.optJSONObject("peer_stream_cert"),
+                    fileStreamMsg.optJSONObject("stream_pop"),
+                    ownerSpkiB64, "stream.start", "workstation", Collections.emptySet(), 1, nowMs);
+        } catch (SecurityException ex) {
+            fileOnlyStreamDenied = ex.getMessage() != null && ex.getMessage().contains("STREAM_CERT_SCOPE_FORBIDDEN");
+        }
+        ok(fileOnlyStreamDenied, "file-only v2 cert MUST reject stream.start");
+
+        // Full v2 cert passes both file.list and stream.start
+        JSONObject fullListMsg = ChaosEnvelopeVerifier.buildAuthenticatedStreamMessage(
+                fullV2, viewerKp.getPrivate(), viewerSpkiDer, "file.list", "workstation", 1L,
+                "dddddddddddddddddddddddddddddddd", nowMs, null);
+        ok(expectedViewerSha.equals(ChaosEnvelopeVerifier.verifyPeerStreamAuth(
+                fullListMsg.optJSONObject("peer_stream_cert"),
+                fullListMsg.optJSONObject("stream_pop"),
+                ownerSpkiB64, "file.list", "workstation", Collections.emptySet(), 1, nowMs)),
+                "full v2 cert must verify file.list");
+
+        // 3. #290 MobileCommandHints runtime checks
+        ok(MobileCommandHints.mobileCommandHint("long_press").contains("long_press_ms"), "long_press hint");
+        ok(MobileCommandHints.mobileCommandHint("replace_text").contains("replace_existing"), "replace_text hint");
+        ok(MobileCommandHints.mobileCommandHint("select_all").contains("select_all=true"), "select_all hint");
+        System.out.println("JAVA_423_RUNTIME_ECDSA_AND_290_HINTS_PASS");
     }
 }
 """,
                 encoding="utf-8",
             )
-            stub_dir = tmp / "stubs"
-            (stub_dir / "org" / "json").mkdir(parents=True)
-            # Compile just the schema constants helper via full ChaosEnvelopeVerifier? Check if org.json is needed.
-            # Instead compile a clean standalone verifier check only if android.jar is available, else verify source.
-            sdk_root = (
-                os.environ.get("ANDROID_SDK_ROOT")
-                or os.environ.get("ANDROID_HOME")
-                or str(Path.home() / "Android" / "Sdk")
-            )
-            android_jars = sorted((Path(sdk_root) / "platforms").glob("android-*/android.jar"))
-            if not android_jars:
-                self.skipTest("android.jar not available for ChaosEnvelopeVerifier compile")
-            android_jar = android_jars[-1]
             c = subprocess.run(
                 [
                     javac,
                     "--release",
                     "17",
-                    "-cp",
-                    str(android_jar),
                     "-d",
                     str(out_dir),
+                    str(stubs_dir / "android" / "util" / "Log.java"),
+                    str(stubs_dir / "android" / "security" / "keystore" / "KeyProperties.java"),
+                    str(stubs_dir / "android" / "security" / "keystore" / "KeyGenParameterSpec.java"),
+                    str(stubs_dir / "org" / "json" / "JSONException.java"),
+                    str(stubs_dir / "org" / "json" / "JSONArray.java"),
+                    str(stubs_dir / "org" / "json" / "JSONObject.java"),
                     str(ANDROID_JAVA_DIR / "SealedConfig.java"),
                     str(ANDROID_JAVA_DIR / "MobileCommandHints.java"),
                     str(ANDROID_JAVA_DIR / "SwipeValidator.java"),
@@ -519,13 +750,22 @@ public final class TestHarness423 {
             )
             self.assertEqual(c.returncode, 0, c.stderr + c.stdout)
             r = subprocess.run(
-                [java, "-cp", f"{out_dir}{os.pathsep}{android_jar}", "org.automatest.chaoscontrol.TestHarness423"],
+                [java, "-cp", str(out_dir), "org.automatest.chaoscontrol.TestHarness423"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-            self.assertIn("JAVA_423_SCHEMA_PARITY_PASS", r.stdout)
+            self.assertIn("JAVA_423_RUNTIME_ECDSA_AND_290_HINTS_PASS", r.stdout)
+
+        # Verify ChaosRelayService & LiveScreenMirrorActivity file-cert upgrade wiring (R1 findings 1 & 2)
+        relay_svc_src = (ANDROID_JAVA_DIR / "ChaosRelayService.java").read_text(encoding="utf-8")
+        self.assertIn("hasValidPeerCertForOp", relay_svc_src)
+        self.assertIn("ChaosEnvelopeVerifier.certGrantsAllFileTransferOps(cert)", relay_svc_src)
+        self.assertIn("if (!hasStreamStart && !hasFileOp)", relay_svc_src)
+        mirror_src = (ANDROID_JAVA_DIR / "LiveScreenMirrorActivity.java").read_text(encoding="utf-8")
+        self.assertIn("requestFileCertUpgradeSync(", mirror_src)
+        self.assertIn("hasValidPeerCertForOp(this, canonicalHost, verb)", mirror_src)
 
 
 if __name__ == "__main__":

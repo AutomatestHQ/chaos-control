@@ -82,12 +82,9 @@ public final class ChaosRelayService extends Service {
 
     private static final String LOG_TAG = "ChaosRelayService";
     private static final String KEY_PEER_STREAM_CERT_JSON = "peer_stream_cert_json";
-    private static final String PEER_STREAM_CERT_SCHEMA = "chaos-peer-stream-cert/v1";
     private static final long PEER_STREAM_CERT_MIN_REMAINING_MS = 60_000L;
     private static final long PEER_STREAM_CERT_MAX_TTL_MS = 30L * 24L * 60L * 60L * 1000L;
     private static final long PEER_STREAM_CERT_MAX_FUTURE_SKEW_MS = 60_000L;
-    private static final Set<String> STREAM_CERT_ALLOWED_OPS = new HashSet<>(
-            Arrays.asList("stream.start", "stream.stop", "stream.frame", "stream.input", "stream.status"));
     private static final SecureRandom STREAM_NONCE_RNG = new SecureRandom();
     private static volatile StreamListener activeStreamListener = null;
     private static volatile Rfc6455TlsWebSocket activeSocketRef = null;
@@ -286,16 +283,20 @@ public final class ChaosRelayService extends Service {
                 return false;
             }
             boolean hasStreamStart = false;
+            boolean hasFileOp = false;
             for (int i = 0; i < ops.length(); i++) {
-                String op = ops.optString(i, "").trim();
+                String op = ops.optString(i, "");
                 if (!schemaPermittedOps.contains(op)) {
                     return false;
                 }
                 if ("stream.start".equals(op)) {
                     hasStreamStart = true;
                 }
+                if (ChaosEnvelopeVerifier.FILE_CAPABILITY_ALLOWED_OPS.contains(op)) {
+                    hasFileOp = true;
+                }
             }
-            if (!hasStreamStart) {
+            if (!hasStreamStart && !hasFileOp) {
                 return false;
             }
             String sigB64 = cert.optString("signature_b64", "").trim();
@@ -340,6 +341,10 @@ public final class ChaosRelayService extends Service {
     }
 
     static boolean hasValidPeerStreamCert(Context ctx, String targetHost) {
+        return hasValidPeerCertForOp(ctx, targetHost, "stream.start");
+    }
+
+    static boolean hasValidPeerCertForOp(Context ctx, String targetHost, String requiredOp) {
         if (ctx == null) {
             return false;
         }
@@ -353,8 +358,12 @@ public final class ChaosRelayService extends Service {
                     ctx, cert, kp.getPublic().getEncoded(), targetHost, System.currentTimeMillis());
             if (!ok) {
                 clearStoredPeerStreamCert(ctx);
+                return false;
             }
-            return ok;
+            if (requiredOp != null && !requiredOp.isEmpty()) {
+                return ChaosEnvelopeVerifier.certGrantsOp(cert, requiredOp);
+            }
+            return true;
         } catch (Throwable ignored) {
             return false;
         }
@@ -421,20 +430,12 @@ public final class ChaosRelayService extends Service {
         return req;
     }
 
-    private static boolean certGrantsFileTransfer(JSONObject cert) {
-        if (cert == null || !ChaosEnvelopeVerifier.PEER_STREAM_CERT_SCHEMA_V2.equals(cert.optString("schema", ""))) {
-            return false;
-        }
-        JSONArray ops = cert.optJSONArray("allowed_ops");
-        if (ops == null) {
-            return false;
-        }
-        for (int i = 0; i < ops.length(); i++) {
-            if ("file.list".equals(ops.optString(i, "").trim())) {
-                return true;
-            }
-        }
-        return false;
+    static boolean certGrantsFileTransfer(JSONObject cert) {
+        return ChaosEnvelopeVerifier.certGrantsAllFileTransferOps(cert);
+    }
+
+    static boolean certGrantsOp(JSONObject cert, String requiredOp) {
+        return ChaosEnvelopeVerifier.certGrantsOp(cert, requiredOp);
     }
 
     static boolean requestPeerStreamCertIfNeeded(Context ctx, String targetHost) {
