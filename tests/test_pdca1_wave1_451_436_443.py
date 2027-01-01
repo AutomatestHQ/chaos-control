@@ -430,7 +430,7 @@ class TestIssue436FleetDoctor(unittest.TestCase):
                     {
                         "device_id": "dev-linux-222222222222",
                         "slot": "desktop",
-                        "nickname": "rog",
+                        "nickname": "workstation",
                         "platform": "linux",
                         "online": True,
                         "ws_connected": True,
@@ -626,14 +626,14 @@ class TestIssue443RsiDedupeDesktopCalVerAndR2Nits(unittest.TestCase):
                         app_version="4.20261231.17",
                         app_version_code=400364017,
                     )
-                    # Connect desktop peer rog emitting app_version & app_version_code
+                    # Connect desktop peer emitting app_version & app_version_code
                     exp_ver, exp_code = daemon_mod._resolve_daemon_app_version()
                     r3, w3, _ = await _ws_connect(
                         port,
                         secret=secret,
                         slot="desktop",
-                        nickname="rog",
-                        device_id="dev-linux-rog000000004",
+                        nickname="workstation",
+                        device_id="dev-linux-ws0000000004",
                         app_version=exp_ver,
                         app_version_code=exp_code,
                     )
@@ -663,11 +663,10 @@ class TestIssue443RsiDedupeDesktopCalVerAndR2Nits(unittest.TestCase):
                             break
                         await _ws_sync_ping(r2, w2, b"sync-drain")
                     legacy_mob = [d for d in state.snapshot_devices() if d["slot"] == "mobile"][0]
-                    self.assertEqual(legacy_mob["nickname"], "phone")
-                    self.assertTrue(legacy_mob["online"])
-                    # Fallback active mobile MUST NOT inherit offline primary's stale version or readiness
-                    self.assertEqual(legacy_mob.get("app_version"), "4.20261231.17")
-                    self.assertNotIn("shizuku_ready", legacy_mob.get("readiness") or {})
+                    # Legacy devices[0] preserves primary slot true offline state (#390 Part B)
+                    self.assertEqual(legacy_mob["nickname"], "op13")
+                    self.assertFalse(legacy_mob["online"])
+                    # fleet.slots["mobile"] prefers live online mobile peer over offline primary (#443)
                     fleet_after = state.snapshot_fleet()
                     self.assertEqual(fleet_after["slots"]["mobile"], "dev-android-s26u00000003")
 
@@ -703,22 +702,22 @@ class TestIssue443RsiDedupeDesktopCalVerAndR2Nits(unittest.TestCase):
                     self.assertNotIn("dev-android-pinned111111", state.fleet_peers)
 
                     # R1 heartbeat check: stale peer device_id with same nickname MUST NOT clobber primary desktop slot
-                    state.devices["desktop"]["device_id"] = "dev-linux-rog000000004"
-                    state.devices["desktop"]["nickname"] = "rog"
+                    state.devices["desktop"]["device_id"] = "dev-linux-ws0000000004"
+                    state.devices["desktop"]["nickname"] = "workstation"
                     state.devices["desktop"]["app_version"] = "4.20261231.17"
                     state.devices["desktop"]["disconnected_by_user"] = True
-                    state.fleet_peers["dev-linux-oldrog000000"] = {
-                        "device_id": "dev-linux-oldrog000000",
+                    state.fleet_peers["dev-linux-oldws0000000"] = {
+                        "device_id": "dev-linux-oldws0000000",
                         "slot": "desktop",
-                        "nickname": "rog",
+                        "nickname": "workstation",
                         "disconnected_by_user": False,
                         "last_seen_ms": 1,
                     }
                     hb_r, hb_w = await asyncio.open_connection("127.0.0.1", port)
                     hb_body = json.dumps({
-                        "device_id": "dev-linux-oldrog000000",
+                        "device_id": "dev-linux-oldws0000000",
                         "slot": "desktop",
-                        "nickname": "rog",
+                        "nickname": "workstation",
                         "app_version": "4.20261229.1",
                     }).encode("utf-8")
                     hb_w.write(

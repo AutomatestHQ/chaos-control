@@ -4023,59 +4023,22 @@ class RelayState:
     def snapshot_devices(self, now_ms: int | None = None) -> list[dict[str, Any]]:
         ts = self.now_ms() if now_ms is None else int(now_ms)
         mob = self.devices["mobile"]
-        prim_mob_nick = self.primary_mobile_nickname()
-        mob_nick = prim_mob_nick
-        online_map = self._active_mobile_writer_map()
-        if mob_nick not in online_map and online_map:
-            # Prefer a live online mobile peer over an offline/frozen primary slot (#443).
-            mob_nick = "phone" if "phone" in online_map else sorted(online_map.keys())[0]
-        is_primary_mob = (mob_nick == prim_mob_nick)
+        mob_nick = self.primary_mobile_nickname()
         mob_sess = self.mobile_sessions.get(mob_nick)
-        mob_plat = str(
-            (mob_sess or {}).get("platform")
-            or (mob.get("platform") if is_primary_mob else "android")
-            or "android"
-        )
+        online_map = self._active_mobile_writer_map()
+        mob_plat = str((mob_sess or {}).get("platform") or mob.get("platform") or "android")
         if mob_plat not in VALID_MOBILE_PLATFORMS:
             mob_plat = "android"
         mob_online = mob_nick in online_map
         mob_disc = bool(
             mob_sess.get("disconnected_by_user", False)
             if isinstance(mob_sess, dict)
-            else (mob.get("disconnected_by_user", False) if is_primary_mob else False)
+            else mob.get("disconnected_by_user", False)
         )
-        mob_last_seen = (
-            max(
-                int(mob.get("last_seen_ms", 0) or 0),
-                int((mob_sess or {}).get("last_seen_ms", 0) or 0),
-            )
-            if is_primary_mob
-            else int((mob_sess or {}).get("last_seen_ms", 0) or 0)
+        mob_last_seen = max(
+            int(mob.get("last_seen_ms", 0) or 0),
+            int((mob_sess or {}).get("last_seen_ms", 0) or 0),
         )
-        mob_dev_id = (
-            str((mob_sess or {}).get("device_id") or mob.get("device_id") or "")
-            if is_primary_mob
-            else str((mob_sess or {}).get("device_id") or "")
-        )
-        mob_peer_rec = self.fleet_peers.get(mob_dev_id) if mob_dev_id else None
-        if is_primary_mob:
-            mob_caps = list(mob.get("capabilities") or DEFAULT_MOBILE_CAPABILITIES)
-            mob_readiness = (
-                _sanitize_readiness(mob["readiness"])
-                if isinstance(mob.get("readiness"), dict)
-                else {"platform": mob_plat, "background_ready": mob_online, "guide_ready": True}
-            )
-        else:
-            mob_caps = list(
-                (mob_peer_rec or {}).get("capabilities")
-                or (mob_sess or {}).get("capabilities")
-                or DEFAULT_MOBILE_CAPABILITIES
-            )
-            mob_readiness = (
-                _sanitize_readiness(mob_sess["readiness"])
-                if isinstance((mob_sess or {}).get("readiness"), dict)
-                else {"platform": mob_plat, "background_ready": mob_online, "guide_ready": True}
-            )
         mob_entry: dict[str, Any] = {
             "slot": "mobile",
             "nickname": mob_nick,
@@ -4086,14 +4049,15 @@ class RelayState:
             "ws_connected": mob_online,
             "last_seen_ms": mob_last_seen,
             "disconnected_by_user": mob_disc,
-            "device_id": mob_dev_id,
-            "capabilities": mob_caps,
-            "readiness": mob_readiness,
+            "device_id": str((mob_sess or {}).get("device_id") or mob.get("device_id") or ""),
+            "capabilities": list(mob.get("capabilities") or DEFAULT_MOBILE_CAPABILITIES),
+            "readiness": (
+                _sanitize_readiness(mob["readiness"])
+                if isinstance(mob.get("readiness"), dict)
+                else {"platform": mob_plat, "background_ready": mob_online, "guide_ready": True}
+            ),
         }
-        if is_primary_mob:
-            _attach_optional_device_fields(mob_entry, mob, "mobile")
-        elif isinstance(mob_sess, dict):
-            _attach_optional_device_fields(mob_entry, mob_sess, "mobile")
+        _attach_optional_device_fields(mob_entry, mob, "mobile")
         if "hardware_model" not in mob_entry:
             mob_hw = str((mob_sess or {}).get("hardware_model") or "").strip()[:128]
             if mob_hw:
@@ -4106,11 +4070,7 @@ class RelayState:
             mob_vcode = _sanitize_app_version_code((mob_sess or {}).get("app_version_code"))
             if mob_vcode is not None:
                 mob_entry["app_version_code"] = mob_vcode
-        mob_spki = (
-            str((mob_sess or {}).get("device_spki_sha256") or mob.get("device_spki_sha256") or "").strip().lower()
-            if is_primary_mob
-            else str((mob_sess or {}).get("device_spki_sha256") or "").strip().lower()
-        )
+        mob_spki = str((mob_sess or {}).get("device_spki_sha256") or mob.get("device_spki_sha256") or "").strip().lower()
         if mob_spki:
             mob_entry["device_spki_sha256"] = mob_spki
 
@@ -4591,6 +4551,25 @@ class RelayState:
                     peers_by_id.pop(did, None)
                     if slot_ids.get(pslot) == did:
                         slot_ids[pslot] = live_did
+
+        # Active mobile slot selection in fleet.slots["mobile"] (#443): while legacy devices[0] preserves
+        # the primary mobile slot's true offline state (#390 Part B), fleet.slots["mobile"] prefers an
+        # actively connected mobile peer ("phone" first, else sorted nickname) over an offline primary.
+        cur_mob_slot_did = slot_ids.get("mobile")
+        cur_mob_peer = peers_by_id.get(cur_mob_slot_did) if cur_mob_slot_did else None
+        if not (isinstance(cur_mob_peer, dict) and bool(cur_mob_peer.get("ws_connected"))):
+            online_mob_peers = [
+                (
+                    0 if str(p.get("nickname") or "").strip().lower() == "phone" else 1,
+                    str(p.get("nickname") or "").strip().lower(),
+                    did,
+                )
+                for did, p in peers_by_id.items()
+                if str(p.get("slot") or "").strip().lower() == "mobile" and bool(p.get("ws_connected"))
+            ]
+            if online_mob_peers:
+                online_mob_peers.sort()
+                slot_ids["mobile"] = online_mob_peers[0][2]
 
         conns = [dict(self.fleet_connections[k]) for k in sorted(self.fleet_connections.keys())]
         return {

@@ -482,14 +482,14 @@ def run_fleet_doctor(
         secrets_dir=secrets_dir,
     )
     safe_url = ""
-    if resolved_url:
+    if not skip_relay and devices_payload is None and resolved_url:
         try:
             safe_url = _validate_relay_url(resolved_url)
         except ValueError as exc:
             findings.append({
                 "code": "INVALID_RELAY_URL",
                 "severity": "fail",
-                "detail": scrub_secret_text(exc),
+                "detail": f"Invalid relay URL ({type(exc).__name__})",
             })
 
     dev_doc = devices_payload
@@ -505,15 +505,21 @@ def run_fleet_doctor(
             dev_doc = getter(f"{safe_url}/devices", resolved_secret)
             relay_reachable = True
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, TimeoutError) as exc:
+            err_tag = (
+                f"HTTP {int(exc.code)}"
+                if isinstance(exc, urllib.error.HTTPError)
+                else type(exc).__name__
+            )
+            detail_msg = f"Failed querying /devices ({err_tag})"
             findings.append({
                 "code": "RELAY_UNREACHABLE",
                 "severity": "fail",
-                "detail": scrub_secret_text(f"Failed querying /devices: {exc}"),
+                "detail": detail_msg,
             })
             checks.append({
                 "name": "relay_devices",
                 "status": "fail",
-                "detail": scrub_secret_text(f"Failed querying /devices: {exc}"),
+                "detail": detail_msg,
             })
     elif dev_doc is not None:
         relay_reachable = True
