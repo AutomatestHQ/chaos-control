@@ -626,7 +626,13 @@ class TestPdca5CalverSealUpgradeAndCiAppleE2E(unittest.TestCase):
                 )
                 with state_lock:
                     relay_state.update({"online": True, "age_ms": 2_000, "version": "4.20261230.6"})
+                fake_home = ws / "fake-home"
+                fake_home.mkdir(exist_ok=True)
                 upg_env = dict(os.environ)
+                upg_env["HOME"] = str(fake_home)
+                upg_env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
+                upg_env["CHAOS_SKIP_SYSTEMCTL"] = "1"
+                upg_env["CHAOS_TEST_FORBID_LIVE_SYSTEMD"] = "1"
                 upg_env["CHAOS_RELAY_SECRET"] = relay_secret
                 upg_env["CHAOS_SKIP_VENV"] = "1"
                 upg_env["TMPDIR"] = str(ws)

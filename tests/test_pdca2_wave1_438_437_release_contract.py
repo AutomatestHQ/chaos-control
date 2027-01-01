@@ -704,13 +704,46 @@ class TestReleaseContractD25A(unittest.TestCase):
             bundle_dir = root / "bundle"
             dest_dir = root / "install"
             bin_dir = root / "bin"
+            fake_home = root / "home"
+            fake_xdg = fake_home / ".config"
+            fake_home.mkdir(parents=True, exist_ok=True)
+            fake_xdg.mkdir(parents=True, exist_ok=True)
             verify_desktop_bundle.build_desktop_bundle(REPO_ROOT, bundle_dir)
+
+            # Ephemeral /tmp/* install_dir MUST fail closed unless explicit opt-in flag is supplied (#461)
+            with self.assertRaises(ValueError):
+                release_contract.upgrade_local_desktop(
+                    bundle_dir,
+                    install_dir=dest_dir,
+                    bin_dir=bin_dir,
+                    restart_service=False,
+                    dry_run=False,
+                )
+            rc_ephem = release_contract.main([
+                "upgrade-local",
+                "--bundle-dir",
+                str(bundle_dir),
+                "--install-dir",
+                str(dest_dir),
+                "--bin-dir",
+                str(bin_dir),
+                "--json",
+            ])
+            self.assertEqual(rc_ephem, 1)
+
+            iso_env = dict(os.environ)
+            iso_env["HOME"] = str(fake_home)
+            iso_env["XDG_CONFIG_HOME"] = str(fake_xdg)
+            iso_env["CHAOS_SKIP_SYSTEMCTL"] = "1"
+            iso_env["CHAOS_TEST_FORBID_LIVE_SYSTEMD"] = "1"
             res = release_contract.upgrade_local_desktop(
                 bundle_dir,
                 install_dir=dest_dir,
                 bin_dir=bin_dir,
                 restart_service=False,
                 dry_run=False,
+                allow_ephemeral_install_dir=True,
+                env=iso_env,
             )
             self.assertTrue(res["ok"])
             self.assertFalse(res["dry_run"])

@@ -98,6 +98,8 @@ class DesktopUpgraderAndBundleTests(unittest.TestCase):
             bin_dir = tmp / "bin"
             env = dict(os.environ)
             env["HOME"] = str(fake_home)
+            env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
+            env["CHAOS_SKIP_SYSTEMCTL"] = "1"
 
             # Assert upgrade-desktop.sh contains zero systemctl/tmux/--delete commands in code lines
             code_lines = "\n".join(
@@ -291,7 +293,14 @@ class LegacyV1MigrationTests(unittest.TestCase):
             ws_root = tmp / "ws"
             ws_root.mkdir()
 
-            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": str(fake_home),
+                    "XDG_CONFIG_HOME": str(fake_home / ".config"),
+                    "CHAOS_SKIP_SYSTEMCTL": "1",
+                },
+            ):
                 # First without --migrate-legacy: pre-flight detects legacy artifacts
                 buf_pre = io.StringIO()
                 with redirect_stdout(buf_pre):
@@ -351,7 +360,14 @@ class LegacyV1MigrationTests(unittest.TestCase):
             self.assertTrue(terminal_unit.exists())
 
             # Regression: enroll-desktop --migrate-legacy (WITHOUT --reconnect) on already-enrolled desktop
-            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HOME": str(fake_home),
+                    "XDG_CONFIG_HOME": str(fake_home / ".config"),
+                    "CHAOS_SKIP_SYSTEMCTL": "1",
+                },
+            ):
                 relay_unit.write_text("[Unit]\nDescription=LegacyRelay\n", encoding="utf-8")
                 legacy_relay_dir.mkdir(parents=True)
                 buf_mig_only = io.StringIO()
@@ -425,7 +441,14 @@ class DoctorDiagnosticsTests(unittest.TestCase):
         os.chmod(inst_dir / "chaos-control", 0o755)
         (bin_dir / "chaos-control").symlink_to(inst_dir / "chaos-control")
 
-        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(fake_home),
+                "XDG_CONFIG_HOME": str(fake_home / ".config"),
+                "CHAOS_SKIP_SYSTEMCTL": "1",
+            },
+        ):
             with redirect_stdout(io.StringIO()):
                 rc = sealer_cli.main([
                     "enroll-desktop",
@@ -500,6 +523,8 @@ class DoctorDiagnosticsTests(unittest.TestCase):
                 os.environ,
                 {
                     "HOME": str(paths["home"]),
+                    "XDG_CONFIG_HOME": str(paths["home"] / ".config"),
+                    "CHAOS_SKIP_SYSTEMCTL": "1",
                     "PATH": f"{paths['bin_dir']}{os.pathsep}/usr/bin",
                     "GH_TOKEN": gh_sentinel,
                 },
@@ -666,6 +691,8 @@ class DoctorDiagnosticsTests(unittest.TestCase):
                 {
                     **clean_env,
                     "HOME": str(paths["home"]),
+                    "XDG_CONFIG_HOME": str(paths["home"] / ".config"),
+                    "CHAOS_SKIP_SYSTEMCTL": "1",
                     "PATH": f"{paths['bin_dir']}{os.pathsep}/usr/bin",
                 },
                 clear=True,
@@ -1145,6 +1172,8 @@ class BusPermissionsRenameAndVersionAlignmentTests(unittest.TestCase):
             fake_home.mkdir()
             env = dict(os.environ)
             env["HOME"] = str(fake_home)
+            env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
+            env["CHAOS_SKIP_SYSTEMCTL"] = "1"
 
             # 1. Symlink intermediate directory is refused without writing outside $DEST
             dest_sym_dir = tmp / "dest_sym_dir"

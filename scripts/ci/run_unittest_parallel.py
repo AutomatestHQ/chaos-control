@@ -128,6 +128,7 @@ def _run_unit(unit: Unit, verbosity: int) -> tuple[Unit, int, str]:
         env["CHAOS_SESSION_LOCK_DIR"] = str(state_root / "session-locks")
         env["CHAOS_CONTROL_OVERLAY_DIR"] = str(state_root / "overlay")
         env["CHAOS_CONTROL_HUD_STATUS_FILE"] = str(state_root / "terminal-hud.json")
+        env["CHAOS_TEST_FORBID_LIVE_SYSTEMD"] = "1"
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False, cwd=str(REPO))
     return unit, proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 

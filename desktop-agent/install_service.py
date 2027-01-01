@@ -17,6 +17,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
@@ -48,6 +49,92 @@ _V4_MANAGED_RELAY_UNITS: frozenset[str] = frozenset({
     "chaos-control-relay.service",
     "chaos-control-tunnel.service",
 })
+
+
+def _ephemeral_temp_roots() -> tuple[Path, ...]:
+    roots: list[Path] = []
+    candidates: list[str] = [tempfile.gettempdir()]
+    env_tmp = str(os.environ.get("TMPDIR") or "").strip()
+    if env_tmp:
+        candidates.append(env_tmp)
+    if os.name == "posix":
+        candidates.extend(["/tmp", "/var/tmp", "/private/tmp"])
+    seen: set[Path] = set()
+    for raw in candidates:
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _is_ephemeral_temp_path(path: str | Path) -> bool:
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except OSError:
+        resolved = Path(path)
+    for root in _ephemeral_temp_roots():
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
+def _real_live_systemd_user_dir() -> Path:
+    override = str(os.environ.get("CHAOS_LIVE_SYSTEMD_USER_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    real_home = Path.home().expanduser().resolve()
+    if os.name == "posix":
+        try:
+            import pwd
+
+            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+            if pw_dir:
+                real_home = Path(pw_dir).resolve()
+        except (ImportError, KeyError, OSError):
+            pass
+    return real_home / ".config" / "systemd" / "user"
+
+
+def _systemd_user_unit_dir(home_dir: Path | None = None) -> Path:
+    if home_dir is not None:
+        return home_dir.expanduser().resolve() / ".config" / "systemd" / "user"
+    if os.name == "posix":
+        xdg = str(os.environ.get("XDG_CONFIG_HOME") or "").strip()
+        if xdg:
+            xdg_path = Path(xdg).expanduser()
+            if xdg_path.is_absolute():
+                return xdg_path.resolve() / "systemd" / "user"
+    return Path.home().expanduser().resolve() / ".config" / "systemd" / "user"
+
+
+def _is_within_dir(target: Path, parent: Path) -> bool:
+    try:
+        rt = target.expanduser().resolve()
+        rp = parent.expanduser().resolve()
+    except OSError:
+        rt = target
+        rp = parent
+    return rt == rp or rp in rt.parents
+
+
+def _assert_systemd_unit_path_safe(target_path: Path) -> None:
+    """Fail closed during test runs if any systemd write resolves inside the live user unit dir (#461)."""
+    forbid_live = (
+        os.environ.get("CHAOS_TEST_FORBID_LIVE_SYSTEMD", "").strip() == "1"
+        or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    if not forbid_live:
+        return
+    live_dir = _real_live_systemd_user_dir()
+    if _is_within_dir(target_path, live_dir):
+        raise PermissionError(
+            "LIVE_SYSTEMD_MUTATION_FORBIDDEN_IN_TEST: refusing to access live systemd user "
+            f"directory {live_dir} via {target_path}"
+        )
 
 
 def is_v4_managed_systemd_unit(unit_path: Path) -> bool:
@@ -239,8 +326,9 @@ def write_workstation_relay_services(
     target_unit_dir = (
         Path(unit_dir).expanduser().resolve()
         if unit_dir is not None
-        else (Path.home() / ".config" / "systemd" / "user")
+        else _systemd_user_unit_dir()
     )
+    _assert_systemd_unit_path_safe(target_unit_dir)
     target_unit_dir.mkdir(parents=True, exist_ok=True)
 
     atomic_write_regular_file(
@@ -300,8 +388,9 @@ def enable_workstation_relay_service(
     systemctl_runner: Callable[[list[str]], Any] | None = None,
 ) -> dict[str, Any]:
     """Explicitly enable v4-managed chaos-control-relay.service under systemd --user (#451)."""
-    home = (home_dir or Path.home()).expanduser().resolve()
-    relay_unit = home / ".config" / "systemd" / "user" / "chaos-control-relay.service"
+    unit_dir = _systemd_user_unit_dir(home_dir)
+    _assert_systemd_unit_path_safe(unit_dir)
+    relay_unit = unit_dir / "chaos-control-relay.service"
     if not is_v4_managed_systemd_unit(relay_unit):
         return {
             "ok": True,
@@ -574,7 +663,7 @@ def default_service_manifest_path(platform_name: str, home_dir: Path | None = No
     home = (home_dir or Path.home()).expanduser().resolve()
     plat = platform_name.strip().lower()
     if plat == "linux":
-        return home / ".config" / "systemd" / "user" / "chaos-control-desktop.service"
+        return _systemd_user_unit_dir(home_dir) / "chaos-control-desktop.service"
     if plat == "macos":
         return home / "Library" / "LaunchAgents" / "org.automatest.chaoscontrol.desktop.plist"
     if plat == "windows":
@@ -687,6 +776,8 @@ def render_service_manifest(
             f'--secrets-dir "{sec_dir}" --workspace-root "{ws_root}"{relay_tail}\n'
             "MemoryHigh=512M\n"
             "MemoryMax=1G\n"
+            "MemorySwapMax=256M\n"
+            "OOMPolicy=kill\n"
             "Restart=on-failure\n"
             "RestartSec=5\n"
             "NoNewPrivileges=true\n"
@@ -786,6 +877,8 @@ def write_service_manifest(
         if output_path is not None
         else default_service_manifest_path(platform_name)
     )
+    if platform_name.strip().lower() == "linux":
+        _assert_systemd_unit_path_safe(target)
     content = render_service_manifest(
         platform_name,
         nickname=nickname,
@@ -802,10 +895,23 @@ def write_service_manifest(
     }
 
 
+def _assert_live_systemctl_allowed(cmd: list[str]) -> None:
+    """Fail closed if a test attempts to run real live systemctl --user without a mock or CHAOS_SKIP_SYSTEMCTL=1 (#461)."""
+    forbid_live = (
+        os.environ.get("CHAOS_TEST_FORBID_LIVE_SYSTEMD", "").strip() == "1"
+        or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    if forbid_live:
+        raise PermissionError(
+            "LIVE_SYSTEMD_MUTATION_FORBIDDEN_IN_TEST: refusing to execute live "
+            f"{' '.join(cmd)} during tests without mocked systemctl_runner or CHAOS_SKIP_SYSTEMCTL=1"
+        )
+
+
 def detect_legacy_v1_artifacts(home_dir: Path | None = None) -> dict[str, Any]:
     """Detect legacy ChaosControl v1.0.0 systemd user units and relay data directory."""
     home = (home_dir or Path.home()).expanduser().resolve()
-    unit_dir = home / ".config" / "systemd" / "user"
+    unit_dir = _systemd_user_unit_dir(home_dir)
     found_units: list[str] = []
     found_unit_names: list[str] = []
     for unit_name in LEGACY_V1_SYSTEMD_UNITS:
@@ -836,6 +942,9 @@ def _invoke_systemctl(
         res = systemctl_runner(cmd)
         rc = getattr(res, "returncode", 0) if res is not None else 0
         return {"cmd": cmd, "returncode": int(rc) if isinstance(rc, int) else 0}
+    if os.environ.get("CHAOS_SKIP_SYSTEMCTL", "").strip() == "1":
+        return {"cmd": cmd, "returncode": 0, "skipped": "chaos_skip_systemctl"}
+    _assert_live_systemctl_allowed(cmd)
     if shutil.which("systemctl") is None:
         return {"cmd": cmd, "returncode": None, "skipped": "systemctl_not_found"}
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -859,8 +968,11 @@ def migrate_legacy_v1_artifacts(
     tmux, ~/.chaos-control/secrets, and ~/.config/chaos-control/.secrets/.
     """
     home = (home_dir or Path.home()).expanduser().resolve()
-    detected = detect_legacy_v1_artifacts(home_dir=home)
-    unit_dir = home / ".config" / "systemd" / "user"
+    detected = detect_legacy_v1_artifacts(home_dir=home_dir)
+    unit_dir = _systemd_user_unit_dir(home_dir)
+    if not dry_run:
+        _assert_systemd_unit_path_safe(unit_dir)
+    skip_sc = os.environ.get("CHAOS_SKIP_SYSTEMCTL", "").strip() == "1"
 
     removed_units: list[str] = []
     systemctl_calls: list[dict[str, Any]] = []
@@ -874,7 +986,7 @@ def migrate_legacy_v1_artifacts(
         if unit_name in _V4_MANAGED_RELAY_UNITS and is_v4_managed_systemd_unit(unit_path):
             continue
         if not dry_run:
-            if run_systemctl:
+            if run_systemctl and not skip_sc:
                 systemctl_calls.append(
                     _invoke_systemctl(
                         ["systemctl", "--user", "stop", unit_name],
@@ -891,7 +1003,7 @@ def migrate_legacy_v1_artifacts(
         removed_units.append(str(unit_path))
 
     daemon_reloaded = False
-    if removed_units and run_systemctl and not dry_run:
+    if removed_units and run_systemctl and not skip_sc and not dry_run:
         systemctl_calls.append(
             _invoke_systemctl(
                 ["systemctl", "--user", "daemon-reload"],
@@ -931,9 +1043,10 @@ def refresh_systemd_user_unit(
     systemctl_runner: Callable[[list[str]], Any] | None = None,
 ) -> dict[str, Any]:
     """Refresh an existing non-symlink chaos-control-desktop.service with CalVer, cgroup bounds, X11 env, and venv python."""
-    home = (home_dir or Path.home()).expanduser().resolve()
     dest = Path(install_home).expanduser().resolve()
-    unit_path = home / ".config" / "systemd" / "user" / "chaos-control-desktop.service"
+    unit_dir = _systemd_user_unit_dir(home_dir)
+    unit_path = unit_dir / "chaos-control-desktop.service"
+    _assert_systemd_unit_path_safe(unit_path)
     if not unit_path.exists() or unit_path.is_symlink():
         return {"ok": True, "skipped": True, "reason": "unit_absent_or_symlink", "unit_path": str(unit_path)}
 
@@ -946,6 +1059,14 @@ def refresh_systemd_user_unit(
     )
     venv_py = default_daemon_venv_python(dest)
     use_venv_py = str(venv_py) if (venv_py.is_file() and _python_has_compiled_cryptography(str(venv_py))) else ""
+    if (
+        (_is_ephemeral_temp_path(dest) or (use_venv_py and _is_ephemeral_temp_path(use_venv_py)))
+        and _is_within_dir(unit_path, _real_live_systemd_user_dir())
+        and os.environ.get("CHAOS_ALLOW_EPHEMERAL_UNIT_VENV", "").strip() != "1"
+    ):
+        raise ValueError(
+            f"Refusing to refresh live systemd unit {unit_path} from ephemeral install/venv path: {use_venv_py or dest}"
+        )
     safe_display, safe_xauth = _detect_safe_x11_env()
 
     raw_unit = read_regular_file(unit_path, limit=65_536)
@@ -957,11 +1078,13 @@ def refresh_systemd_user_unit(
     saw_desc = False
     saw_mem_high = False
     saw_mem_max = False
+    saw_mem_swap_max = False
+    saw_oom_policy = False
     saw_display = False
     saw_xauth = False
 
     def _flush_service_additions() -> None:
-        nonlocal saw_mem_high, saw_mem_max, saw_display, saw_xauth
+        nonlocal saw_mem_high, saw_mem_max, saw_mem_swap_max, saw_oom_policy, saw_display, saw_xauth
         if safe_display and not saw_display:
             out_lines.append(f'Environment="DISPLAY={safe_display}"')
             saw_display = True
@@ -974,6 +1097,12 @@ def refresh_systemd_user_unit(
         if not saw_mem_max:
             out_lines.append("MemoryMax=1G")
             saw_mem_max = True
+        if not saw_mem_swap_max:
+            out_lines.append("MemorySwapMax=256M")
+            saw_mem_swap_max = True
+        if not saw_oom_policy:
+            out_lines.append("OOMPolicy=kill")
+            saw_oom_policy = True
 
     for raw_line in lines:
         stripped = raw_line.strip()
@@ -995,6 +1124,14 @@ def refresh_systemd_user_unit(
             if stripped.startswith("MemoryMax="):
                 out_lines.append("MemoryMax=1G")
                 saw_mem_max = True
+                continue
+            if stripped.startswith("MemorySwapMax="):
+                out_lines.append("MemorySwapMax=256M")
+                saw_mem_swap_max = True
+                continue
+            if stripped.startswith("OOMPolicy="):
+                out_lines.append("OOMPolicy=kill")
+                saw_oom_policy = True
                 continue
             if safe_display and re.fullmatch(r'Environment="?DISPLAY=[^"]*"?', stripped):
                 out_lines.append(f'Environment="DISPLAY={safe_display}"')
@@ -1030,7 +1167,7 @@ def refresh_systemd_user_unit(
     skip_sc = os.environ.get("CHAOS_SKIP_SYSTEMCTL", "").strip() == "1"
     if run_systemctl and not skip_sc:
         calls.append(_invoke_systemctl(["systemctl", "--user", "daemon-reload"], systemctl_runner=systemctl_runner))
-        relay_unit_path = home / ".config" / "systemd" / "user" / "chaos-control-relay.service"
+        relay_unit_path = unit_dir / "chaos-control-relay.service"
         if is_v4_managed_systemd_unit(relay_unit_path):
             en_relay = _invoke_systemctl(
                 ["systemctl", "--user", "enable", "chaos-control-relay.service"],

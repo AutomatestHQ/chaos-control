@@ -64,8 +64,10 @@ class TestDaemonReliabilityAndWorkerParity349(unittest.TestCase):
             )
             self.assertIn("MemoryHigh=512M", rendered)
             self.assertIn("MemoryMax=1G", rendered)
+            self.assertIn("MemorySwapMax=256M", rendered)
+            self.assertIn("OOMPolicy=kill", rendered)
 
-            # Migration of an existing unit lacking MemoryHigh/MemoryMax must enforce both.
+            # Migration of an existing unit lacking MemoryHigh/MemoryMax/MemorySwapMax/OOMPolicy must enforce all.
             unit_dir = home / ".config" / "systemd" / "user"
             unit_dir.mkdir(parents=True)
             unit_file = unit_dir / "chaos-control-desktop.service"
@@ -84,6 +86,8 @@ class TestDaemonReliabilityAndWorkerParity349(unittest.TestCase):
             updated = unit_file.read_text(encoding="utf-8")
             self.assertIn("MemoryHigh=512M", updated)
             self.assertIn("MemoryMax=1G", updated)
+            self.assertIn("MemorySwapMax=256M", updated)
+            self.assertIn("OOMPolicy=kill", updated)
             self.assertNotIn("MemoryHigh=999M", updated)
 
     def test_compiled_cryptography_fail_loud_when_blocked(self) -> None:

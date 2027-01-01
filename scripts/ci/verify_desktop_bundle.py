@@ -727,6 +727,8 @@ def run_verify_temp(repo_root: Path) -> dict[str, Any]:
         bin_dir = tmp / "bin"
         env = dict(os.environ)
         env["HOME"] = str(fake_home)
+        env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
+        env["CHAOS_SKIP_SYSTEMCTL"] = "1"
 
         for pass_num in (1, 2):
             p_inst = subprocess.run(

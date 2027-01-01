@@ -156,6 +156,8 @@ class SyncProtocolManifestDesktopOnlyTests(unittest.TestCase):
             fake_home.mkdir()
             env = dict(os.environ)
             env["HOME"] = str(fake_home)
+            env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
+            env["CHAOS_SKIP_SYSTEMCTL"] = "1"
 
             def _run_upgrade(src: Path, dest: Path, bin_dir: Path, *, verify_only: bool = False):
                 cmd = [
