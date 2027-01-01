@@ -1340,16 +1340,9 @@ public final class DualKeyDriver {
     }
 }
 """
-        from cryptography.hazmat.primitives import serialization
-        v_priv_der = serialization.load_pem_private_key(v_priv.encode("ascii"), password=None).private_bytes(
-            serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-        )
-        h1_tee_priv_der = serialization.load_pem_private_key(h1_tee_priv.encode("ascii"), password=None).private_bytes(
-            serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-        )
-        h2_tee_priv_der = serialization.load_pem_private_key(h2_tee_priv.encode("ascii"), password=None).private_bytes(
-            serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
-        )
+        def _pem_to_b64(pem: str) -> str:
+            return "".join(ln.strip() for ln in pem.splitlines() if ln.strip() and not ln.startswith("-----"))
+
         with tempfile.TemporaryDirectory(prefix="cc_dual_key_jdk_") as td:
             td_path = Path(td)
             stubs = _org_json_stubs(td_path)
@@ -1372,11 +1365,11 @@ public final class DualKeyDriver {
                         "h1_enrolled_sha": h1_enrolled_sha,
                         "h2_enrolled_sha": h2_enrolled_sha,
                         "v_spki_b64": base64.b64encode(v_der).decode("ascii"),
-                        "v_priv_b64": base64.b64encode(v_priv_der).decode("ascii"),
+                        "v_priv_b64": _pem_to_b64(v_priv),
                         "h1_tee_spki_b64": base64.b64encode(h1_tee_der).decode("ascii"),
-                        "h1_tee_priv_b64": base64.b64encode(h1_tee_priv_der).decode("ascii"),
+                        "h1_tee_priv_b64": _pem_to_b64(h1_tee_priv),
                         "h2_tee_spki_b64": base64.b64encode(h2_tee_der).decode("ascii"),
-                        "h2_tee_priv_b64": base64.b64encode(h2_tee_priv_der).decode("ascii"),
+                        "h2_tee_priv_b64": _pem_to_b64(h2_tee_priv),
                     }
                 ),
                 encoding="utf-8",
