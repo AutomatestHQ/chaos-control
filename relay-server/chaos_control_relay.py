@@ -3937,8 +3937,12 @@ class RelayState:
 
     def seed_named_mobile_devices(self, entries: list[dict[str, Any]]) -> int:
         """Pre-seed enrolled mobile fleet peers (offline until connected) so GET /devices shows full fleet immediately."""
+        max_seeded_devices = 64
         seeded = 0
+        primary_nick = self.primary_mobile_nickname()
         for item in entries:
+            if seeded >= max_seeded_devices:
+                break
             if not isinstance(item, dict):
                 continue
             nick = str(item.get("nickname") or "").strip().lower()
@@ -3954,26 +3958,15 @@ class RelayState:
                 last_seen_ms = raw_last_seen
             raw_spki = str(item.get("device_spki_sha256") or "").strip().lower()
             spki_hex = raw_spki if re.fullmatch(r"[0-9a-f]{64}", raw_spki) else ""
-            self.mobile_sessions[nick] = {
-                "nickname": nick,
-                "device_id": str(item.get("device_id") or "").strip()[:96],
-                "hardware_model": str(item.get("hardware_model") or "").strip()[:96],
-                "subslot_device_id": str(item.get("subslot_device_id") or "").strip()[:96],
-                "device_spki_sha256": spki_hex,
-                "platform": plat,
-                "device_profile": str(item.get("device_profile") or "").strip()[:64],
-                "online": False,
-                "disconnected_by_user": False,
-                "bg_display_active": False,
-                "last_activity": 0.0,
-                "connected_at_ms": 0,
-                "disconnect_epoch": int(self._mobile_disconnect_epoch.get(nick, 0) or 0),
-                "takeover_epoch": 1,
-                "last_seen_ms": last_seen_ms,
-                "task_lock": asyncio.Lock(),
-                "active_runs": 0,
-                "renamed_on_server": False,
-            }
+            sess = self._ensure_mobile_session(nick, primary=(nick == primary_nick))
+            sess["device_id"] = str(item.get("device_id") or "").strip()[:96]
+            sess["hardware_model"] = str(item.get("hardware_model") or "").strip()[:96]
+            sess["subslot_device_id"] = str(item.get("subslot_device_id") or "").strip()[:96]
+            sess["device_spki_sha256"] = spki_hex
+            sess["platform"] = plat
+            sess["device_profile"] = str(item.get("device_profile") or "").strip()[:64]
+            sess["connected_at_ms"] = 0
+            sess["last_seen_ms"] = last_seen_ms
             seeded += 1
         return seeded
 
@@ -3993,9 +3986,16 @@ class RelayState:
                 try:
                     st = os.fstat(fd)
                     if stat.S_ISREG(st.st_mode) and st.st_size <= 65536:
-                        raw_bytes = os.read(fd, 65537)
-                        if len(raw_bytes) <= 65536:
-                            raw_json = raw_bytes.decode("utf-8")
+                        chunks: list[bytes] = []
+                        total = 0
+                        while total <= 65536:
+                            chunk = os.read(fd, 65537 - total)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            total += len(chunk)
+                        if total <= 65536:
+                            raw_json = b"".join(chunks).decode("utf-8")
                 finally:
                     os.close(fd)
             except (OSError, UnicodeDecodeError):
@@ -4007,7 +4007,12 @@ class RelayState:
         except ValueError:
             return 0
         if isinstance(parsed, dict):
-            parsed = parsed.get("named_devices") or parsed.get("devices") or []
+            if "named_devices" in parsed:
+                parsed = parsed["named_devices"]
+            elif "devices" in parsed:
+                parsed = parsed["devices"]
+            else:
+                parsed = []
         return self.seed_named_mobile_devices(parsed) if isinstance(parsed, list) else 0
 
     def snapshot_named_mobile_devices(self, now_ms: int | None = None) -> list[dict[str, Any]]:

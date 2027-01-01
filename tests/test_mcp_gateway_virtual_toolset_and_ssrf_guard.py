@@ -17,7 +17,9 @@ class TestMcpGatewayGuard(unittest.TestCase):
         blocked = [
             "127.0.0.1",
             "169.254.169.254",
+            "168.63.129.16",
             "100.64.0.1",
+            "192.0.2.1",
             "::ffff:127.0.0.1",
             "::ffff:0:127.0.0.1",
             "64:ff9b::10.0.0.1",
@@ -43,6 +45,9 @@ class TestMcpGatewayGuard(unittest.TestCase):
         self.assertFalse(guard.validate_loopback_proxy_request("127.0.0.1", "http://127.0.0.1.evil.example", tok))
         self.assertFalse(guard.validate_loopback_proxy_request("127.0.0.1", "http://localhost.evil.example", tok))
         self.assertFalse(guard.validate_loopback_proxy_request("127.0.0.1", "http://user@127.0.0.1:6274", tok))
+        self.assertFalse(guard.validate_loopback_proxy_request("127.0.0.1", "http://127.0.0.1:99999", tok))
+        self.assertFalse(guard.validate_loopback_proxy_request("127.0.0.1", "http://127.0.0.1:6274\r\n", tok))
+        self.assertFalse(guard.validate_loopback_proxy_request("127.0.0.1", "http://127.0.0.1:6274", tok + "\r\n"))
         self.assertFalse(guard.validate_loopback_proxy_request("127.0.0.1", "http://127.0.0.1:6274", "short"))
 
     def test_confined_root_prefix_collision_and_symlink(self) -> None:
@@ -61,9 +66,11 @@ class TestMcpGatewayGuard(unittest.TestCase):
             self.assertFalse(guard.is_path_within_confined_roots(str(evil_file), [str(allow)]))
             self.assertFalse(guard.is_path_within_confined_roots(str(link), [str(allow)]))
             self.assertFalse(guard.is_path_within_confined_roots(str(good_file) + "\x00", [str(allow)]))
+            # Bare str allowed_roots must fail closed (never iterate '/')
+            self.assertFalse(guard.is_path_within_confined_roots("/etc/passwd", str(allow)))
 
-    def test_jti_replay_and_propagate_identity_default_false(self) -> None:
-        g = guard.IdentityAndJtiGuard(max_entries=10)
+    def test_jti_replay_cache_full_crlf_and_propagate_identity_default_false(self) -> None:
+        g = guard.IdentityAndJtiGuard(max_entries=2)
         hdrs = g.build_upstream_headers(
             incoming_headers={"Authorization": "Bearer opaque-test-token"},
             jti="jti-1",
@@ -87,6 +94,26 @@ class TestMcpGatewayGuard(unittest.TestCase):
             now_ms=2000,
         )
         self.assertEqual(hdrs_opt["Authorization"], "Bearer opaque-test-token")
+        # Cache full with unexpired entries must fail closed (no FIFO eviction replay!)
+        with self.assertRaises(ValueError):
+            g.build_upstream_headers(
+                incoming_headers={},
+                jti="jti-3",
+                expires_at_ms=9999,
+                now_ms=2000,
+            )
+        # Once expired, old entries purge and fresh JTI succeeds; CRLF headers/JTIs rejected
+        g.build_upstream_headers(incoming_headers={}, jti="jti-3", expires_at_ms=20000, now_ms=10000)
+        with self.assertRaises(ValueError):
+            g.build_upstream_headers(incoming_headers={}, jti="bad\r\njti", expires_at_ms=20000, now_ms=10000)
+        with self.assertRaises(ValueError):
+            g.build_upstream_headers(
+                incoming_headers={"Authorization": "Bearer bad\r\nX-Injected: 1"},
+                propagate_identity=True,
+                jti="jti-4",
+                expires_at_ms=20000,
+                now_ms=10000,
+            )
 
     def test_virtual_toolset_locks_constants_and_aliases(self) -> None:
         res = guard.compose_virtual_toolset(

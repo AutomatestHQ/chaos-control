@@ -53,6 +53,7 @@ class WsReconnectAndNamedDevicesSeedTest(unittest.TestCase):
         self.assertEqual(decoded["id"], "req-1")
         self.assertFalse(decoded["result"]["ok"])
         self.assertEqual(decoded["result"]["error"], "RPC_RESULT_TOO_LARGE")
+        self.assertEqual(decoded["result"]["error_code"], "RPC_RESULT_TOO_LARGE")
         self.assertEqual(decoded["result"]["max_bytes"], 8 * 1024 * 1024)
 
     def test_ws_auth_readiness_non_blocking_cached_and_busy_fallback(self) -> None:
@@ -132,7 +133,23 @@ class WsReconnectAndNamedDevicesSeedTest(unittest.TestCase):
                 self.assertIn("task_lock", st.mobile_sessions["primary-mobile"])
                 self.assertFalse(st.mobile_sessions["primary-mobile"]["online"])
 
+                # Primary mobile nickname seeded must share st.task_lock (not a fresh Lock)
+                os.environ.pop("CHAOS_NAMED_DEVICES_FILE", None)
+                os.environ["CHAOS_NAMED_DEVICES_JSON"] = json.dumps(
+                    [{"nickname": "phone", "device_id": "dev-prim", "platform": "android"}]
+                )
+                st_prim = relay_mod.RelayState("a" * 64)
+                self.assertIs(st_prim.mobile_sessions["phone"]["task_lock"], st_prim.task_lock)
+
+                # Explicit empty named_devices key must not fall through to devices key
+                os.environ["CHAOS_NAMED_DEVICES_JSON"] = json.dumps(
+                    {"named_devices": [], "devices": [{"nickname": "fallback-mob"}]}
+                )
+                st_empty = relay_mod.RelayState("a" * 64)
+                self.assertNotIn("fallback-mob", st_empty.mobile_sessions)
+
                 # Symlink target must be rejected via O_NOFOLLOW
+                os.environ.pop("CHAOS_NAMED_DEVICES_JSON", None)
                 sym = Path(td) / "seed-link.json"
                 os.symlink(seed_file, sym)
                 os.environ["CHAOS_NAMED_DEVICES_FILE"] = str(sym)

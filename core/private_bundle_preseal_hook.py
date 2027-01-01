@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from core import skill_evaluator_bundle_guard as guard
 
@@ -33,6 +33,7 @@ def build_preseal_bundle_from_export(
     exported_skills: Sequence[dict[str, Any]],
     *,
     target_nickname: str = "desktop",
+    raw_skill_markdowns: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Convert private_skill_bundle_exporter skill records into a pre-seal validation bundle."""
     entries: list[dict[str, Any]] = []
@@ -41,15 +42,28 @@ def build_preseal_bundle_from_export(
         files = skill.get("files") if isinstance(skill.get("files"), dict) else {}
         skill_md = str(files.get("SKILL.md") or "")
         entry_path = f"{rel_dir}/SKILL.md" if rel_dir else "SKILL.md"
+        # Validate description against raw pre-normalization SKILL.md when supplied so YAML-required
+        # indicator quoting added by normalize_skill_markdown does not false-positive as QUOTED_DESC.
+        desc_source = (
+            raw_skill_markdowns.get(rel_dir, skill_md)
+            if raw_skill_markdowns is not None
+            else skill_md
+        )
+        extra_contents = [
+            str(content)
+            for fname, content in sorted(files.items())
+            if fname != "SKILL.md" and isinstance(content, str)
+        ]
         entries.append(
             {
                 "name": str(skill.get("name") or ""),
                 "path": entry_path,
-                "description": _extract_description_from_skill_md(skill_md),
-                "content": skill_md,
-                "tier1_score": float(skill.get("tier1_score", 100.0)),
-                "not_loaded_hosts": int(skill.get("not_loaded_hosts", 0) or 0),
-                "degraded_hosts": int(skill.get("degraded_hosts", 0) or 0),
+                "description": _extract_description_from_skill_md(desc_source),
+                "content": desc_source,
+                "extra_contents": extra_contents,
+                "tier1_score": skill.get("tier1_score", 100.0),
+                "not_loaded_hosts": skill.get("not_loaded_hosts", 0),
+                "degraded_hosts": skill.get("degraded_hosts", 0),
             }
         )
     return {

@@ -10,24 +10,43 @@ from typing import Any, Sequence
 
 MAX_APPROVALS = 1
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-F]{6}$")
+_NUMERIC_LABEL_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|[0-9]+)$", re.IGNORECASE)
 _BLOCKED_FLAG_TOKENS: tuple[str, ...] = (
     "--cookie-file",
     "--key",
+    "--remote-debugging-address",
+    "ws://",
     "wss://",
-    "--remote-debugging-address=0.0.0.0",
 )
-_NPX_TOKEN_RE = re.compile(r"(?:^|[\s'\"=])npx(?:$|[\s@/'\"])", re.IGNORECASE)
-_METADATA_HOSTS = frozenset(
+_NPX_TOKEN_RE = re.compile(
+    r"(?:^|[\s'\"=/\\])npx(?:\.(?:cmd|exe))?(?:$|[\s@/'\"\\])",
+    re.IGNORECASE,
+)
+_DENIED_EXACT_HOSTS = frozenset(
     {
         "169.254.169.254",
+        "168.63.129.16",
         "100.100.100.200",
         "fd00:ec2::254",
+        "metadata",
         "metadata.google.internal",
         "localhost",
         "localhost.localdomain",
     }
 )
+_DENIED_HOST_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".arpa",
+)
+_AZURE_WIRESERVER_IP = ipaddress.IPv4Address("168.63.129.16")
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+_RFC1918_NETS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
 _SIIT_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
 _NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
@@ -59,10 +78,26 @@ def _extract_embedded_v4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | N
     return None
 
 
+def _is_non_canonical_numeric_ipv4(host: str) -> bool:
+    """Detect decimal-int, hex, octal, or shorthand numeric IPv4 literals (e.g. 2130706433, 0177.0.0.1, 127.1)."""
+    if ":" in host:
+        return False
+    labels = host.split(".")
+    if not labels or not all(_NUMERIC_LABEL_RE.fullmatch(lbl) for lbl in labels):
+        return False
+    try:
+        canon = str(ipaddress.IPv4Address(host))
+    except ValueError:
+        return True
+    return canon != host
+
+
 def _check_ip_target(host: str, *, allow_rfc1918: bool) -> None:
     clean = host.strip("[]")
     if "%" in clean:
         raise ValueError(f"Blocked IPv6 zone identifier in host: {host!r}")
+    if _is_non_canonical_numeric_ipv4(clean):
+        raise ValueError(f"Blocked non-canonical numeric IPv4 host: {host!r}")
     try:
         ip = ipaddress.ip_address(clean)
     except ValueError:
@@ -73,11 +108,11 @@ def _check_ip_target(host: str, *, allow_rfc1918: bool) -> None:
             raise ValueError(f"Blocked local NAT64 IP: {host}")
         if ip.teredo is not None:
             for teredo_v4 in ip.teredo:
-                _check_ip_target(str(teredo_v4), allow_rfc1918=allow_rfc1918)
+                _check_ip_target(str(teredo_v4), allow_rfc1918=False)
         else:
             embedded = _extract_embedded_v4(ip)
             if embedded is not None:
-                _check_ip_target(str(embedded), allow_rfc1918=allow_rfc1918)
+                _check_ip_target(str(embedded), allow_rfc1918=False)
 
     if (
         ip.is_link_local
@@ -85,13 +120,15 @@ def _check_ip_target(host: str, *, allow_rfc1918: bool) -> None:
         or ip.is_multicast
         or ip.is_unspecified
         or ip.is_reserved
+        or ip == _AZURE_WIRESERVER_IP
     ):
         raise ValueError(f"Blocked special IP: {host}")
     if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
         raise ValueError(f"Blocked CGNAT IP: {host}")
-    if ip.is_private:
-        if not allow_rfc1918 or not isinstance(ip, ipaddress.IPv4Address):
-            raise ValueError(f"Blocked unapproved RFC1918 IP: {host}")
+    if allow_rfc1918 and isinstance(ip, ipaddress.IPv4Address) and any(ip in net for net in _RFC1918_NETS):
+        return
+    if ip.is_private or not ip.is_global:
+        raise ValueError(f"Blocked unapproved private or non-global IP: {host}")
 
 
 def validate_extraction_target(
@@ -103,16 +140,26 @@ def validate_extraction_target(
     """Fail-closed SSRF and supply-chain fence for headless DOM extraction."""
     if not isinstance(url, str):
         raise ValueError("URL must be a string")
+    if isinstance(args, (str, bytes)):
+        raise ValueError("args must be a sequence of strings, not str/bytes")
     raw = url.strip()
+    if not raw or "\\" in raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in raw):
+        raise ValueError("Blocked URL containing backslash, whitespace, or control characters")
     parsed = urllib.parse.urlparse(raw)
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"Blocked URL scheme: {parsed.scheme!r}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Blocked URL userinfo credentials")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid URL port: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Blocked out-of-range URL port: {port}")
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise ValueError("Missing hostname")
-    if host in _METADATA_HOSTS or host.endswith(".localhost") or host.endswith(".internal"):
+    if host in _DENIED_EXACT_HOSTS or host.endswith(_DENIED_HOST_SUFFIXES):
         raise ValueError(f"Blocked cloud metadata or local host: {host}")
     _check_ip_target(host, allow_rfc1918=allow_rfc1918)
 
@@ -135,7 +182,8 @@ def cluster_60_30_10_css_samples(samples: Sequence[dict[str, Any]]) -> dict[str,
     for sample in samples:
         if not isinstance(sample, dict):
             continue
-        color = str(sample.get("color", "")).strip().upper()
+        raw_color = sample.get("color")
+        color = raw_color.strip().upper() if isinstance(raw_color, str) else ""
         raw_area = sample.get("area_ratio", 0.0)
         area = 0.0
         if not isinstance(raw_area, bool) and isinstance(raw_area, (int, float)):
@@ -144,10 +192,12 @@ def cluster_60_30_10_css_samples(samples: Sequence[dict[str, Any]]) -> dict[str,
                 area = cand_area
         if _HEX_COLOR_RE.fullmatch(color) and area > 0.0:
             weights[color] = weights.get(color, 0.0) + area
-        font = str(sample.get("font_family", "")).strip()
+        raw_font = sample.get("font_family")
+        font = raw_font.strip() if isinstance(raw_font, str) else ""
         if font:
             fonts.add(font)
-        vp = str(sample.get("viewport", "")).strip()
+        raw_vp = sample.get("viewport")
+        vp = raw_vp.strip() if isinstance(raw_vp, str) else ""
         if vp:
             viewports.add(vp)
 

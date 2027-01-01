@@ -43,12 +43,18 @@ class SkillEvaluatorBundleGuardTest(unittest.TestCase):
             {
                 "name": "bad",
                 "description": '"Quoted"',
-                "content": f"---\nname: bad\nname: dup\n---\ntok={synthetic_pat}\u200b",
+                "content": f'---\n"Name": bad\nname: dup\n---\ntok={synthetic_pat}\u200b',
             },
             {
                 "name": "folded",
-                "description": ">-\nfolded",
+                "description": ">2+\r\nfolded",
                 "content": "ok\u202e",
+            },
+            {
+                "name": "extra-bidi",
+                "description": "Clean description",
+                "content": "# Clean",
+                "extra_contents": ["helper script\u2066"],
             },
         ]
         errs = guard.validate_skill_sync_bundle(b)
@@ -58,6 +64,7 @@ class SkillEvaluatorBundleGuardTest(unittest.TestCase):
         self.assertIn("SECRET_LEAK:bad", errs)
         self.assertIn("BLOCK_SCALAR_DESC:folded", errs)
         self.assertIn("UTS39_ZERO_WIDTH:folded", errs)
+        self.assertIn("UTS39_ZERO_WIDTH:extra-bidi", errs)
 
         scrubbed = guard.scrub_unicode_and_pii(f"hi\u200b {synthetic_pat}\U000e0001")
         self.assertNotIn("\u200b", scrubbed)
@@ -89,9 +96,19 @@ class SkillEvaluatorBundleGuardTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             guard.build_rootless_bwrap_eval_cmd("../escape.py")
         with self.assertRaises(ValueError):
+            guard.build_rootless_bwrap_eval_cmd("/etc/escape.py")
+        with self.assertRaises(ValueError):
             guard.build_rootless_bwrap_eval_cmd("--flag-inject")
         with self.assertRaises(ValueError):
+            guard.build_rootless_bwrap_eval_cmd("run_eval.py", workdir="/")
+        with self.assertRaises(ValueError):
+            guard.build_rootless_bwrap_eval_cmd("run_eval.py", workdir="/tmp")
+        with self.assertRaises(ValueError):
             guard.build_rootless_bwrap_eval_spec("run_eval.py", vram_ceiling_mib=5000)
+        with self.assertRaises(ValueError):
+            guard.build_rootless_bwrap_eval_spec("run_eval.py", nice=True)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            guard.build_rootless_bwrap_eval_spec("run_eval.py", max_cpu_threads=0)
 
 
 if __name__ == "__main__":

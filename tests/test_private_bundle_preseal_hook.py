@@ -117,11 +117,12 @@ class PrivateBundlePresealHookTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "BUNDLE_SKILL_EVAL_FAILED")
             self.assertFalse(out_file.exists())
 
-            # Now add the required upstream skill and verify pre-seal passes
+            # Now add the required upstream skill (including punctuation/colons that normalize_skill_markdown
+            # quotes in YAML!) and verify pre-seal passes without false-positiving on QUOTED_DESC.
             s2 = repo / "brand" / "automatest" / "skills" / "automatest-motion-graphics"
             s2.mkdir(parents=True)
             (s2 / "SKILL.md").write_text(
-                "---\nname: automatest-motion-graphics\ndescription: Produce Caliber motion graphics.\n---\n# MG\n",
+                "---\nname: automatest-motion-graphics\ndescription: Produce Caliber v2.1: fast, clean motion graphics.\n---\n# MG\n",
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
@@ -136,6 +137,21 @@ class PrivateBundlePresealHookTest(unittest.TestCase):
             )
             self.assertTrue(exported["changed"])
             self.assertTrue(out_file.is_file())
+
+            # Non-SKILL.md file containing UTS #39 bidi char must fail pre-seal
+            (s2 / "helper.py").write_text("x = 'bad\u202e'\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add bidi helper"], cwd=str(repo), check=True)
+            with self.assertRaises(exporter.SkillBundleError) as ctx_bidi:
+                exporter.export_skill_bundle(
+                    repo_slug="AutomatestHQ/automatest-brain",
+                    repo_dir=repo,
+                    state_file=state_file,
+                    out_file=out_file,
+                    verify_preseal=True,
+                )
+            self.assertEqual(ctx_bidi.exception.code, "BUNDLE_SKILL_EVAL_FAILED")
+            self.assertIn("UTS39_ZERO_WIDTH", str(ctx_bidi.exception))
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import time
 import urllib.parse
 from collections import OrderedDict
 from pathlib import Path
@@ -19,13 +20,18 @@ MAX_APPROVALS = 1
 CANONICAL_DEVICE_ALIASES = frozenset({"phone", "desktop", "mobile", "workstation"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
+AZURE_WIRESERVER_IP = ipaddress.IPv4Address("168.63.129.16")
 CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 SIIT_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
 NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
-TEREDO_NET = ipaddress.IPv6Network("2001::/32")
-SIX_TO_FOUR_NET = ipaddress.IPv6Network("2002::/16")
 IPV4_COMPAT_NET = ipaddress.IPv6Network("::/96")
+
+_EPOCH_MS_THRESHOLD = 1_000_000_000_000
+
+
+def _has_control_or_nul(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
 def _extract_embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
@@ -60,7 +66,7 @@ def is_ssrf_blocked_ip(raw_ip: str) -> bool:
             embedded = _extract_embedded_ipv4(ip)
             if embedded is not None and is_ssrf_blocked_ip(str(embedded)):
                 return True
-    if isinstance(ip, ipaddress.IPv4Address) and ip in CGNAT_NET:
+    if isinstance(ip, ipaddress.IPv4Address) and (ip in CGNAT_NET or ip == AZURE_WIRESERVER_IP):
         return True
     return (
         ip.is_private
@@ -69,6 +75,7 @@ def is_ssrf_blocked_ip(raw_ip: str) -> bool:
         or ip.is_multicast
         or ip.is_reserved
         or ip.is_unspecified
+        or not ip.is_global
     )
 
 
@@ -78,16 +85,29 @@ def validate_loopback_proxy_request(bind_host: str, origin: str | None, bearer_t
         return False
     if not isinstance(bearer_token, str):
         return False
-    tok = bearer_token.strip()
-    if len(tok) < 16 or any(ch.isspace() or ord(ch) < 0x20 for ch in tok):
+    if _has_control_or_nul(bearer_token) or any(ch.isspace() for ch in bearer_token):
+        return False
+    if len(bearer_token) < 16:
         return False
     if origin is not None:
-        if not isinstance(origin, str) or not origin.strip():
+        if (
+            not isinstance(origin, str)
+            or not origin
+            or "\\" in origin
+            or _has_control_or_nul(origin)
+            or any(ch.isspace() for ch in origin)
+        ):
             return False
-        parsed = urllib.parse.urlparse(origin.strip())
+        parsed = urllib.parse.urlparse(origin)
         if parsed.scheme != "http":
             return False
         if parsed.username is not None or parsed.password is not None:
+            return False
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        if port is not None and not (1 <= port <= 65535):
             return False
         if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
             return False
@@ -99,6 +119,8 @@ def validate_loopback_proxy_request(bind_host: str, origin: str | None, bearer_t
 
 def is_path_within_confined_roots(candidate_path: str, allowed_roots: Sequence[str]) -> bool:
     """Separator-bounded realpath confinement (blocks CVE-2025-53109 / CVE-2025-53110)."""
+    if isinstance(allowed_roots, (str, bytes)):
+        return False
     if not isinstance(candidate_path, str) or not candidate_path or "\x00" in candidate_path:
         return False
     real_cand = Path(os.path.realpath(candidate_path))
@@ -117,7 +139,7 @@ def is_path_within_confined_roots(candidate_path: str, allowed_roots: Sequence[s
 
 
 class IdentityAndJtiGuard:
-    """Per-upstream propagate_identity=False default + bounded JTI replay cache (CVE-2026-110278)."""
+    """Per-upstream propagate_identity=False default + fail-closed bounded JTI replay cache (CVE-2026-110278)."""
 
     def __init__(self, max_entries: int = 1024) -> None:
         if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
@@ -134,28 +156,38 @@ class IdentityAndJtiGuard:
         expires_at_ms: int,
         now_ms: int | None = None,
     ) -> dict[str, str]:
-        norm_jti = jti.strip() if isinstance(jti, str) else ""
-        if not norm_jti:
-            raise ValueError("Missing or empty JTI (CWE-294)")
-        if isinstance(expires_at_ms, bool) or not isinstance(expires_at_ms, int):
+        if not isinstance(jti, str) or not jti.strip() or _has_control_or_nul(jti):
+            raise ValueError("Missing, empty, or unsafe JTI (CWE-294)")
+        norm_jti = jti.strip()
+        if isinstance(expires_at_ms, bool) or not isinstance(expires_at_ms, int) or expires_at_ms <= 0:
             raise ValueError(f"Invalid expires_at_ms: {expires_at_ms!r}")
-        if now_ms is not None:
-            if isinstance(now_ms, bool) or not isinstance(now_ms, int):
-                raise ValueError(f"Invalid now_ms: {now_ms!r}")
-            expired = [k for k, exp in self._seen.items() if exp <= now_ms]
+
+        effective_now_ms: int | None = now_ms
+        if effective_now_ms is not None:
+            if isinstance(effective_now_ms, bool) or not isinstance(effective_now_ms, int):
+                raise ValueError(f"Invalid now_ms: {effective_now_ms!r}")
+        elif expires_at_ms >= _EPOCH_MS_THRESHOLD:
+            effective_now_ms = int(time.time() * 1000)
+
+        if effective_now_ms is not None:
+            expired = [k for k, exp in self._seen.items() if exp <= effective_now_ms]
             for k in expired:
                 self._seen.pop(k, None)
-            if expires_at_ms <= now_ms:
+            if expires_at_ms <= effective_now_ms:
                 raise ValueError(f"Expired JTI rejected (CWE-294): {norm_jti}")
+
         if norm_jti in self._seen:
             raise ValueError(f"JTI replay rejected (CWE-294): {norm_jti}")
+        if len(self._seen) >= self._max_entries:
+            raise ValueError("JTI replay cache full (CWE-294)")
         self._seen[norm_jti] = expires_at_ms
-        while len(self._seen) > self._max_entries:
-            self._seen.popitem(last=False)
+
         out: dict[str, str] = {"X-Request-JTI": norm_jti}
         if propagate_identity:
             for k, v in incoming_headers.items():
                 if k.lower() == "authorization":
+                    if not isinstance(v, str) or _has_control_or_nul(v):
+                        raise ValueError("Unsafe Authorization header value rejected")
                     out["Authorization"] = v
                     break
         return out

@@ -19,6 +19,16 @@ class TestCdpExtractorGuard(unittest.TestCase):
             "http://localhost:9222/json",
             "http://sub.localhost/test",
             "https://user:pass@example.com/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0177.0.0.1/",
+            "http://127.1/",
+            "http://2852039166/",
+            "http://168.63.129.16/",
+            "http://metadata/",
+            "http://printer.local/",
+            "http://169.254.169.254\\latest/meta-data/",
+            "https://example.com\r\nX-Injected: 1",
         ):
             with self.assertRaises(ValueError, msg=f"Expected blocked: {bad_url}"):
                 guard.validate_extraction_target(bad_url)
@@ -36,23 +46,39 @@ class TestCdpExtractorGuard(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"Expected blocked: {bad_url}"):
                 guard.validate_extraction_target(bad_url)
 
-        # Explicit allow_rfc1918 allows pure RFC1918 IPv4 but still blocks loopback/metadata
+        # Explicit allow_rfc1918 allows pure RFC1918 IPv4 but blocks loopback, 0.0.0.1, TEST-NET, NAT64/SIIT
         ok_lan = guard.validate_extraction_target("http://10.0.0.5:3000/", allow_rfc1918=True)
         self.assertTrue(ok_lan["ok"])
-        with self.assertRaises(ValueError):
-            guard.validate_extraction_target("http://127.0.0.1:3000/", allow_rfc1918=True)
+        for still_blocked in (
+            "http://127.0.0.1:3000/",
+            "http://0.0.0.1/",
+            "http://192.0.2.1/",
+            "http://[64:ff9b::10.0.0.1]/",
+            "http://[::ffff:0:10.0.0.1]/",
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected blocked even with allow_rfc1918: {still_blocked}"):
+                guard.validate_extraction_target(still_blocked, allow_rfc1918=True)
 
     def test_reject_unsafe_flags(self) -> None:
-        for flag in (
-            "--cookie-file /tmp/c",
-            "--key token-val",
-            "wss://evil.example/mcp",
-            "npx evil-pkg",
-            "npx",
-            "--remote-debugging-address=0.0.0.0",
+        for flag_args in (
+            ["--cookie-file /tmp/c"],
+            ["--key token-val"],
+            ["wss://evil.example/mcp"],
+            ["ws://evil.example/mcp"],
+            ["npx evil-pkg"],
+            ["npx"],
+            ["/usr/bin/npx", "evil-pkg"],
+            ["./npx"],
+            ["npx.cmd"],
+            ["--remote-debugging-address=0.0.0.0"],
+            ["--remote-debugging-address", "0.0.0.0"],
+            ["--remote-debugging-address=::"],
         ):
-            with self.assertRaises(ValueError, msg=f"Expected blocked flag: {flag}"):
-                guard.validate_extraction_target("https://example.com", [flag])
+            with self.assertRaises(ValueError, msg=f"Expected blocked args: {flag_args}"):
+                guard.validate_extraction_target("https://example.com", flag_args)
+        # Bare str args must fail closed instead of splitting char-by-char
+        with self.assertRaises(ValueError):
+            guard.validate_extraction_target("https://example.com", "--key secret")  # type: ignore[arg-type]
 
     def test_allow_public_https_and_max_approvals(self) -> None:
         res = guard.validate_extraction_target("https://docs.automatest.org/")
@@ -77,10 +103,13 @@ class TestCdpExtractorGuard(unittest.TestCase):
         self.assertEqual(out["max_approvals"], 1)
 
     def test_omit_unverified_fields(self) -> None:
-        out = guard.cluster_60_30_10_css_samples([{"color": "#0F172A", "area_ratio": 1.0}])
+        out = guard.cluster_60_30_10_css_samples(
+            [{"color": "#0F172A", "area_ratio": 1.0, "font_family": None, "viewport": None}]
+        )
         self.assertNotIn("accent_10", out["dtcg_tokens"]["color"])
         self.assertIn("Omitted (no verified font)", out["design_md"])
         self.assertIn("Omitted (no viewport data)", out["design_md"])
+        self.assertNotIn("None", out["design_md"])
 
 
 if __name__ == "__main__":

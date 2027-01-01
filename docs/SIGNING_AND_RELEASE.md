@@ -40,13 +40,15 @@ python3 scripts/ci/check_single_approval_law.py
 python3 scripts/ci/check_caliber_ui_theme.py
 
 # 2. Stamp CalVer on the isolated release worktree
-python3 scripts/release/bump_version.py --from-git
+python3 scripts/release/bump_version.py --derive-from-git
 
 # 3. Build & sign APK with permanent RSA-4096 PKCS#12 cert (zero argv passwords)
-CHAOS_KEYSTORE_FILE="$HOME/.config/chaos-control/.secrets/chaos-control-release-signing.p12" \
-CHAOS_KEY_ALIAS="chaoscontrol" \
-CHAOS_KEYSTORE_PASS_FILE="$HOME/.config/chaos-control/.secrets/chaos-control-release-signing.pass" \
-  bash android-app/build-apk.sh --release
+SIGNING_P12_PATH="$HOME/.config/chaos-control/.secrets/chaos-control-release-signing.p12" \
+SIGNING_KS_ALIAS="chaoscontrol" \
+SIGNING_KS_PASS="$(cat "$HOME/.config/chaos-control/.secrets/chaos-control-release-signing.pass")" \
+  bash android-app/build-apk.sh
+# Unsigned verification-only build (no keystore required):
+# bash android-app/build-apk.sh --verify-only
 
 apksigner verify --verbose --print-certs "dist/chaos-control-<device>-v${CALVER}-${SHA8}.apk"
 rm -f dist/*.idsig

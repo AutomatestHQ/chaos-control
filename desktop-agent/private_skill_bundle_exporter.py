@@ -1004,9 +1004,18 @@ def export_skill_bundle(
         exported_skills = [_export_single_skill(repo_path, sdir) for sdir in skill_dirs]
 
         if verify_preseal:
+            raw_skill_markdowns: dict[str, str] = {}
+            for sdir, skill in zip(skill_dirs, exported_skills):
+                raw_md_bytes = _open_read_nofollow_regular(
+                    sdir / "SKILL.md",
+                    MAX_FILE_BYTES,
+                    repo_dir=repo_path,
+                )
+                raw_skill_markdowns[str(skill.get("rel_dir") or "").strip().strip("/")] = raw_md_bytes.decode("utf-8")
             preseal_bundle = private_bundle_preseal_hook.build_preseal_bundle_from_export(
                 exported_skills,
                 target_nickname=target_nickname,
+                raw_skill_markdowns=raw_skill_markdowns,
             )
             verdict = private_bundle_preseal_hook.verify_private_repo_export_preseal(
                 slug,

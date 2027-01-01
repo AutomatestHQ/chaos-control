@@ -21,16 +21,31 @@ _ZERO_WIDTH_BIDI_TAG_RE = re.compile(
 _CREDENTIAL_TOKEN_RE = re.compile(
     r"(?:"
     + "gh"
-    + r"p_[A-Za-z0-9]{20,}|"
+    + r"[pousr]_[A-Za-z0-9]{16,}|"
     + "github_"
-    + r"pat_[A-Za-z0-9_]{20,}|"
+    + r"pat_[A-Za-z0-9_]{16,}|"
     + "AI"
     + r"za[0-9A-Za-z\-_]{20,}|"
+    + "GOC"
+    + r"SPX-[A-Za-z0-9_-]{10,}|"
+    + "AK"
+    + r"IA[0-9A-Z]{16}|"
+    + "AS"
+    + r"IA[0-9A-Z]{16}|"
+    + "gl"
+    + r"pat-[A-Za-z0-9_-]{16,}|"
+    + "xo"
+    + r"x[baprs]-[A-Za-z0-9-]{16,}|"
+    + "sk_"
+    + r"(?:live|test)_[A-Za-z0-9]{16,}|"
     + "BEGIN "
-    + r"[A-Z0-9 ]*PRIVATE KEY)"
+    + r"[A-Z0-9 ]{0,64}PRIVATE KEY)"
 )
-_BLOCK_SCALAR_PREFIXES = (">", ">-", "|", "|-")
-_FM_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+)\s*:")
+_BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9]*[+-]?(?:[ \t]*(?:#.*)?)?(?:\r?\n|$)")
+_FM_KEY_RE = re.compile(r"""^["']?([A-Za-z0-9_-]+)["']?\s*:""")
+_FORBIDDEN_WORKDIR_ROOTS = frozenset(
+    {"/", "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/var", "/proc", "/sys", "/dev", "/root", "/boot"}
+)
 
 
 def scrub_unicode_and_pii(text: str) -> str:
@@ -43,17 +58,22 @@ def _find_duplicate_frontmatter_keys(content: str) -> list[str]:
     lines = content.splitlines()
     if len(lines) < 3 or lines[0].strip() != "---":
         return []
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
+            break
+    if end_idx is None:
+        return []
     seen: set[str] = set()
     dups: list[str] = []
-    for line in lines[1:]:
-        if line.strip() == "---":
-            break
+    for line in lines[1:end_idx]:
         if line[:1].isspace():
             continue
         match = _FM_KEY_RE.match(line)
         if not match:
             continue
-        key = match.group(1)
+        key = match.group(1).lower()
         if key in seen and key not in dups:
             dups.append(key)
         seen.add(key)
@@ -100,14 +120,24 @@ def validate_skill_sync_bundle(
         stripped_desc = desc.strip()
         if len(stripped_desc) >= 2 and stripped_desc[0] == stripped_desc[-1] and stripped_desc[0] in ("'", '"'):
             errors.append(f"QUOTED_DESC:{key}")
-        if stripped_desc in _BLOCK_SCALAR_PREFIXES or stripped_desc.startswith((">\n", ">-\n", "|\n", "|-\n")):
+        if _BLOCK_SCALAR_RE.match(stripped_desc):
             errors.append(f"BLOCK_SCALAR_DESC:{key}")
         text = str(item.get("content", ""))
+        extra_files = item.get("extra_contents", ())
+        extra_texts = [str(x) for x in extra_files] if isinstance(extra_files, (list, tuple)) else []
         for dup_key in _find_duplicate_frontmatter_keys(text):
             errors.append(f"DUPLICATE_YAML_KEY:{key}:{dup_key}")
-        if _ZERO_WIDTH_BIDI_TAG_RE.search(text) or _ZERO_WIDTH_BIDI_TAG_RE.search(desc):
+        if (
+            _ZERO_WIDTH_BIDI_TAG_RE.search(text)
+            or _ZERO_WIDTH_BIDI_TAG_RE.search(desc)
+            or any(_ZERO_WIDTH_BIDI_TAG_RE.search(x) for x in extra_texts)
+        ):
             errors.append(f"UTS39_ZERO_WIDTH:{key}")
-        if _CREDENTIAL_TOKEN_RE.search(text) or _CREDENTIAL_TOKEN_RE.search(desc):
+        if (
+            _CREDENTIAL_TOKEN_RE.search(text)
+            or _CREDENTIAL_TOKEN_RE.search(desc)
+            or any(_CREDENTIAL_TOKEN_RE.search(x) for x in extra_texts)
+        ):
             errors.append(f"SECRET_LEAK:{key}")
 
     if isinstance(estimated_vram_mib, bool) or not isinstance(estimated_vram_mib, int) or estimated_vram_mib < 0:
@@ -122,24 +152,35 @@ def validate_skill_sync_bundle(
     return errors
 
 
-def _validate_eval_path_token(raw: str, label: str, *, require_abs: bool = False) -> str:
+def _validate_eval_path_token(
+    raw: str,
+    label: str,
+    *,
+    require_abs: bool = False,
+    forbid_abs: bool = False,
+) -> str:
     if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
         raise ValueError(f"Invalid {label}: {raw!r}")
     val = raw.strip()
     if val.startswith("-"):
         raise ValueError(f"Option-like {label} rejected: {val!r}")
-    parts = Path(val).parts
-    if ".." in parts:
+    p = Path(val)
+    if ".." in p.parts:
         raise ValueError(f"Path traversal in {label} rejected: {val!r}")
-    if require_abs and not Path(val).is_absolute():
+    if require_abs and not p.is_absolute():
         raise ValueError(f"{label} must be an absolute path: {val!r}")
+    if forbid_abs and p.is_absolute():
+        raise ValueError(f"{label} must be relative to workdir: {val!r}")
     return val
 
 
 def build_rootless_bwrap_eval_cmd(eval_script: str, *, workdir: str = "/tmp/eval") -> list[str]:
     """Construct rootless zero-network bwrap command for Tier-3 skill eval."""
-    safe_script = _validate_eval_path_token(eval_script, "eval_script", require_abs=False)
+    safe_script = _validate_eval_path_token(eval_script, "eval_script", forbid_abs=True)
     safe_workdir = _validate_eval_path_token(workdir, "workdir", require_abs=True)
+    norm_wd = str(Path(safe_workdir))
+    if norm_wd in _FORBIDDEN_WORKDIR_ROOTS or len(Path(norm_wd).parts) < 3:
+        raise ValueError(f"Refusing broad or system-root workdir: {safe_workdir!r}")
     return [
         "bwrap",
         "--unshare-net",
@@ -149,10 +190,10 @@ def build_rootless_bwrap_eval_cmd(eval_script: str, *, workdir: str = "/tmp/eval
         "/usr",
         "/usr",
         "--bind",
-        safe_workdir,
-        safe_workdir,
+        norm_wd,
+        norm_wd,
         "--chdir",
-        safe_workdir,
+        norm_wd,
         "--",
         "python3",
         safe_script,
@@ -169,8 +210,18 @@ def build_rootless_bwrap_eval_spec(
     max_cpu_threads: int = 7,
 ) -> dict[str, Any]:
     """Build complete Docker-free Tier-3 rootless bwrap eval spec with workstation ceilings."""
-    if isinstance(vram_ceiling_mib, bool) or not isinstance(vram_ceiling_mib, int) or not (0 <= vram_ceiling_mib <= WORKSTATION_VRAM_CEILING_MIB):
-        raise ValueError(f"vram_ceiling_mib exceeds workstation ceiling ({WORKSTATION_VRAM_CEILING_MIB}): {vram_ceiling_mib!r}")
+    if (
+        isinstance(vram_ceiling_mib, bool)
+        or not isinstance(vram_ceiling_mib, int)
+        or not (0 <= vram_ceiling_mib <= WORKSTATION_VRAM_CEILING_MIB)
+    ):
+        raise ValueError(
+            f"vram_ceiling_mib exceeds workstation ceiling ({WORKSTATION_VRAM_CEILING_MIB}): {vram_ceiling_mib!r}"
+        )
+    if isinstance(nice, bool) or not isinstance(nice, int) or not (0 <= nice <= 19):
+        raise ValueError(f"Invalid nice priority (expected 0..19): {nice!r}")
+    if isinstance(max_cpu_threads, bool) or not isinstance(max_cpu_threads, int) or not (1 <= max_cpu_threads <= 64):
+        raise ValueError(f"Invalid max_cpu_threads (expected 1..64): {max_cpu_threads!r}")
     ports: list[int] = []
     for port in loopback_ports:
         if isinstance(port, bool) or not isinstance(port, int) or not (1024 <= port <= 65535):
@@ -182,8 +233,8 @@ def build_rootless_bwrap_eval_spec(
         "loopback_bridge_host": "127.0.0.1",
         "loopback_bridge_ports": tuple(ports),
         "vram_ceiling_mib": vram_ceiling_mib,
-        "nice": int(nice),
-        "max_cpu_threads": int(max_cpu_threads),
+        "nice": nice,
+        "max_cpu_threads": max_cpu_threads,
         "max_approvals": MAX_APPROVALS,
         "cmd": build_rootless_bwrap_eval_cmd(eval_script, workdir=workdir),
     }

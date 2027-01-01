@@ -2518,6 +2518,7 @@ class DesktopRelayWsClient:
                 "result": {
                     "ok": False,
                     "error": "RPC_RESULT_TOO_LARGE",
+                    "error_code": "RPC_RESULT_TOO_LARGE",
                     "detail": (
                         f"Serialized rpc_result ({len(encoded)} B) exceeds "
                         f"{_MAX_WS_MESSAGE_BYTES} B WebSocket cap"
@@ -2532,11 +2533,26 @@ class DesktopRelayWsClient:
     async def _resolve_ws_auth_readiness(self) -> dict[str, Any]:
         cached = getattr(self.daemon, "_cached_ws_readiness", None)
         wait_cap = min(2.0, max(0.25, float(self.auth_timeout_s) * 0.2))
-        try:
-            fresh = await asyncio.wait_for(
-                self.daemon._run_on_exec_thread(self.daemon.executor.get_readiness),
-                timeout=wait_cap,
+        inflight = getattr(self, "_inflight_readiness_task", None)
+        if inflight is None or inflight.done():
+            inflight = asyncio.ensure_future(
+                self.daemon._run_on_exec_thread(self.daemon.executor.get_readiness)
             )
+            self._inflight_readiness_task = inflight
+
+            def _on_readiness_done(fut: asyncio.Future[Any]) -> None:
+                try:
+                    if not fut.cancelled():
+                        res = fut.result()
+                        if isinstance(res, dict):
+                            self.daemon._cached_ws_readiness = dict(res)
+                except Exception as exc:
+                    _log_diag("ws_auth_readiness_bg_failed", exc)
+
+            inflight.add_done_callback(_on_readiness_done)
+
+        try:
+            fresh = await asyncio.wait_for(asyncio.shield(inflight), timeout=wait_cap)
             if isinstance(fresh, dict):
                 self.daemon._cached_ws_readiness = dict(fresh)
                 return dict(fresh)
@@ -2643,14 +2659,21 @@ class DesktopRelayWsClient:
             if auth_resp.get("type") != "authed":
                 raise ConnectionError(f"Relay rejected WS auth: {scrub_sensitive_telemetry(str(auth_resp.get('error') or auth_resp))}")
             eff_nick = str(auth_resp.get("nickname") or "").strip()
-            if eff_nick and eff_nick != self.daemon.nickname:
+            with self.daemon._state_lock:
+                cur_nick = self.daemon.nickname
+            if eff_nick and eff_nick != cur_nick:
+                nick_task = asyncio.create_task(
+                    asyncio.to_thread(self.daemon.update_local_nickname, eff_nick)
+                )
                 try:
-                    await asyncio.wait_for(
-                        self.daemon._run_on_exec_thread(self.daemon.update_local_nickname, eff_nick),
-                        timeout=2.0,
-                    )
+                    await asyncio.wait_for(asyncio.shield(nick_task), timeout=2.0)
                 except asyncio.TimeoutError as exc:
                     _log_diag("ws_auth_nickname_sync_deferred", exc)
+                    nick_task.add_done_callback(
+                        lambda t: _log_diag("ws_auth_nickname_sync_failed", t.exception())
+                        if not t.cancelled() and t.exception() is not None
+                        else None
+                    )
             self._relay_device_id = (
                 str(auth_resp.get("device_id") or "").strip()
                 or f"slot:desktop:{eff_nick or self.daemon.nickname}"
