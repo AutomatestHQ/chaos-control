@@ -3770,6 +3770,7 @@ class RelayState:
         )
         if should_load:
             self._load_devices_state()
+        self.seed_named_mobile_devices_from_env()
 
     def now_ms(self) -> int:
         return int(self._clock_ms())
@@ -3933,6 +3934,86 @@ class RelayState:
 
     def is_mobile_online(self) -> bool:
         return bool(self._active_mobile_writer_map())
+
+    def seed_named_mobile_devices(self, entries: list[dict[str, Any]]) -> int:
+        """Pre-seed enrolled mobile fleet peers (offline until connected) so GET /devices shows full fleet immediately."""
+        max_seeded_devices = 64
+        seeded = 0
+        primary_nick = self.primary_mobile_nickname()
+        for item in entries:
+            if seeded >= max_seeded_devices:
+                break
+            if not isinstance(item, dict):
+                continue
+            nick = str(item.get("nickname") or "").strip().lower()
+            if not nick or not DEVICE_NICKNAME_RE.fullmatch(nick) or nick in self.mobile_sessions:
+                continue
+            plat = str(item.get("platform") or "android").strip().lower()
+            if plat not in VALID_MOBILE_PLATFORMS:
+                plat = "android"
+            raw_last_seen = item.get("last_seen_ms", 0)
+            if isinstance(raw_last_seen, bool) or not isinstance(raw_last_seen, int) or raw_last_seen < 0:
+                last_seen_ms = 0
+            else:
+                last_seen_ms = raw_last_seen
+            raw_spki = str(item.get("device_spki_sha256") or "").strip().lower()
+            spki_hex = raw_spki if re.fullmatch(r"[0-9a-f]{64}", raw_spki) else ""
+            sess = self._ensure_mobile_session(nick, primary=(nick == primary_nick))
+            sess["device_id"] = str(item.get("device_id") or "").strip()[:96]
+            sess["hardware_model"] = str(item.get("hardware_model") or "").strip()[:96]
+            sess["subslot_device_id"] = str(item.get("subslot_device_id") or "").strip()[:96]
+            sess["device_spki_sha256"] = spki_hex
+            sess["platform"] = plat
+            sess["device_profile"] = str(item.get("device_profile") or "").strip()[:64]
+            sess["connected_at_ms"] = 0
+            sess["last_seen_ms"] = last_seen_ms
+            seeded += 1
+        return seeded
+
+    def seed_named_mobile_devices_from_env(self) -> int:
+        raw_json = os.environ.get("CHAOS_NAMED_DEVICES_JSON", "").strip()
+        file_path = os.environ.get("CHAOS_NAMED_DEVICES_FILE", "").strip()
+        if not raw_json and file_path:
+            p = Path(file_path).expanduser()
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                fd = os.open(str(p), flags)
+                try:
+                    st = os.fstat(fd)
+                    if stat.S_ISREG(st.st_mode) and st.st_size <= 65536:
+                        chunks: list[bytes] = []
+                        total = 0
+                        while total <= 65536:
+                            chunk = os.read(fd, 65537 - total)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            total += len(chunk)
+                        if total <= 65536:
+                            raw_json = b"".join(chunks).decode("utf-8")
+                finally:
+                    os.close(fd)
+            except (OSError, UnicodeDecodeError):
+                return 0
+        if not raw_json or len(raw_json.encode("utf-8", errors="ignore")) > 65536:
+            return 0
+        try:
+            parsed = json.loads(raw_json)
+        except ValueError:
+            return 0
+        if isinstance(parsed, dict):
+            if "named_devices" in parsed:
+                parsed = parsed["named_devices"]
+            elif "devices" in parsed:
+                parsed = parsed["devices"]
+            else:
+                parsed = []
+        return self.seed_named_mobile_devices(parsed) if isinstance(parsed, list) else 0
 
     def snapshot_named_mobile_devices(self, now_ms: int | None = None) -> list[dict[str, Any]]:
         _ = now_ms

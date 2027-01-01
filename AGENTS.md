@@ -2,7 +2,7 @@
 
 Slim L0 contract for AI agents working in `AutomatestHQ/chaos-control`.
 
-**Pointers:** [llms.txt](llms.txt) · [README.md](README.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CI (.github/workflows/ci.yml)](.github/workflows/ci.yml) · [Apple CI (.github/workflows/ci-apple.yml)](.github/workflows/ci-apple.yml)
+**Pointers:** [llms.txt](llms.txt) · [README.md](README.md) · [docs/SIGNING_AND_RELEASE.md](docs/SIGNING_AND_RELEASE.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CI (.github/workflows/ci.yml)](.github/workflows/ci.yml) · [Apple CI (.github/workflows/ci-apple.yml)](.github/workflows/ci-apple.yml)
 
 ## Architecture Summary
 

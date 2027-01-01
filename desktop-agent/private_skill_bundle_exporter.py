@@ -32,7 +32,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from core import learning_engine, linear_jwt_scrubber, safe_fs
+from core import learning_engine, linear_jwt_scrubber, private_bundle_preseal_hook, safe_fs
 
 SCHEMA_VERSION = "chaoscontrol-skill-sync-bundle/v1"
 MAX_APPROVALS = 1
@@ -678,7 +678,12 @@ def _discover_skill_dirs(repo_dir: Path) -> list[Path]:
     return skill_dirs
 
 
-def _export_single_skill(repo_dir: Path, skill_dir: Path) -> dict[str, Any]:
+def _export_single_skill(
+    repo_dir: Path,
+    skill_dir: Path,
+    *,
+    raw_skill_markdowns: dict[str, str] | None = None,
+) -> dict[str, Any]:
     rel_dir = skill_dir.relative_to(repo_dir).as_posix()
     fallback_name = skill_dir.name if rel_dir != "." else repo_dir.name
     entry_count = 0
@@ -747,6 +752,8 @@ def _export_single_skill(repo_dir: Path, skill_dir: Path) -> dict[str, Any]:
             audit_content_for_secrets(text, f"{rel_dir}/{rel_file}")
             if rel_file == "SKILL.md":
                 norm_rel = rel_file
+                if raw_skill_markdowns is not None:
+                    raw_skill_markdowns[rel_dir.strip("/")] = text
                 skill_name = _extract_normalized_name(text, fallback_name)
                 norm_text = normalize_skill_markdown(text, fallback_name)
             else:
@@ -968,6 +975,8 @@ def export_skill_bundle(
     out_file: Path,
     full: bool = False,
     allowed_targets: Sequence[str] = DEFAULT_ALLOWED_SKILL_SYNC_TARGETS,
+    verify_preseal: bool = False,
+    target_nickname: str = "desktop",
 ) -> dict[str, Any]:
     """Export a delta-only or full portable skill bundle and update the 0600 state ledger."""
     slug = validate_repo_slug(repo_slug, allowed_targets=allowed_targets)
@@ -999,7 +1008,28 @@ def export_skill_bundle(
         baseline_tree_sha = baseline_tree_shas.get(slug)
 
         skill_dirs = _discover_skill_dirs(repo_path)
-        exported_skills = [_export_single_skill(repo_path, sdir) for sdir in skill_dirs]
+        raw_skill_markdowns: dict[str, str] | None = {} if verify_preseal else None
+        exported_skills = [
+            _export_single_skill(repo_path, sdir, raw_skill_markdowns=raw_skill_markdowns)
+            for sdir in skill_dirs
+        ]
+
+        if verify_preseal:
+            preseal_bundle = private_bundle_preseal_hook.build_preseal_bundle_from_export(
+                exported_skills,
+                target_nickname=target_nickname,
+                raw_skill_markdowns=raw_skill_markdowns,
+            )
+            verdict = private_bundle_preseal_hook.verify_private_repo_export_preseal(
+                slug,
+                preseal_bundle,
+                approvals_used=MAX_APPROVALS,
+            )
+            if not verdict["allow_seal"]:
+                raise SkillBundleError(
+                    "BUNDLE_SKILL_EVAL_FAILED",
+                    "; ".join(str(err) for err in verdict["errors"]),
+                )
 
         changed_skills: dict[str, dict[str, Any]] = {}
         for skill in exported_skills:
@@ -1077,6 +1107,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-file", required=True, help="Path to 0600 baseline_shas JSON ledger")
     parser.add_argument("--out-file", required=True, help="Path to output portable bundle JSON")
     parser.add_argument("--full", action="store_true", help="Emit full skill payloads even if unchanged")
+    parser.add_argument(
+        "--verify-preseal",
+        action="store_true",
+        help="Run fail-closed SkillEvaluator pre-seal validation before writing output bundle",
+    )
+    parser.add_argument(
+        "--target-nickname",
+        default="desktop",
+        help="Canonical target device nickname for pre-seal bundle validation",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1086,6 +1126,8 @@ def main(argv: list[str] | None = None) -> int:
             state_file=Path(args.state_file),
             out_file=Path(args.out_file),
             full=bool(args.full),
+            verify_preseal=bool(args.verify_preseal),
+            target_nickname=str(args.target_nickname),
         )
     except (SkillBundleError, ValueError, OSError) as exc:
         print(f"[BLOCKED] {exc}", file=sys.stderr)
