@@ -493,13 +493,18 @@ class EphemeralVoiceClipGuard:
                 flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
                 fd = os.open(fname, flags, 0o600, dir_fd=dfd)
                 created = True
+                fd_to_close: int | None = fd
                 try:
                     os.fchmod(fd, 0o600)
                     fst = os.fstat(fd)
                     expected_id = (fst.st_dev, fst.st_ino)
+                    # os.fdopen takes ownership of fd immediately (and closes it on error in CPython);
+                    # clear fd_to_close before calling so except never double-closes a reused fd (#443/#424).
+                    fd_to_close = None
                     fh = os.fdopen(fd, "wb")
                 except BaseException:
-                    os.close(fd)
+                    if fd_to_close is not None:
+                        os.close(fd_to_close)
                     raise
                 with fh:
                     fh.write(self._clip_bytes)
@@ -515,14 +520,17 @@ class EphemeralVoiceClipGuard:
             expected_id = None
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
             fd = os.open(str(target), flags, 0o600)
+            fd_to_close_fallback: int | None = fd
             try:
                 if hasattr(os, "fchmod"):
                     os.fchmod(fd, 0o600)
                 fst = os.fstat(fd)
                 expected_id = (fst.st_dev, fst.st_ino)
+                fd_to_close_fallback = None
                 fh = os.fdopen(fd, "wb")
             except BaseException:
-                os.close(fd)
+                if fd_to_close_fallback is not None:
+                    os.close(fd_to_close_fallback)
                 self._zeroize_and_unlink(target, expected_id=expected_id)
                 raise
             try:

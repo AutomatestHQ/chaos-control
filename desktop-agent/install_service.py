@@ -179,6 +179,9 @@ def write_workstation_relay_services(
     python_executable: str | None = None,
     cloudflared_bin: str = "cloudflared",
     minimal_healthz: bool = True,
+    enable_service: bool = False,
+    run_systemctl: bool = True,
+    systemctl_runner: Callable[[list[str]], Any] | None = None,
 ) -> dict[str, Any]:
     """Write 0600 relay env file and v4-managed relay/tunnel systemd user unit files."""
     clean_secret = _validate_no_ctrl(relay_secret or "", "relay_secret")
@@ -226,6 +229,19 @@ def write_workstation_relay_services(
     tunnel_unit_path = target_unit_dir / "chaos-control-tunnel.service"
     atomic_write_regular_file(relay_unit_path, relay_unit_text.encode("utf-8"), mode=0o600)
     atomic_write_regular_file(tunnel_unit_path, tunnel_unit_text.encode("utf-8"), mode=0o600)
+    systemctl_calls: list[dict[str, Any]] = []
+    relay_service_enabled = False
+    skip_sc = os.environ.get("CHAOS_SKIP_SYSTEMCTL", "").strip() == "1"
+    if enable_service and run_systemctl and not skip_sc:
+        systemctl_calls.append(
+            _invoke_systemctl(["systemctl", "--user", "daemon-reload"], systemctl_runner=systemctl_runner)
+        )
+        en_res = _invoke_systemctl(
+            ["systemctl", "--user", "enable", "chaos-control-relay.service"],
+            systemctl_runner=systemctl_runner,
+        )
+        systemctl_calls.append(en_res)
+        relay_service_enabled = en_res.get("returncode") == 0
     return {
         "ok": True,
         "env_file": str(target_env),
@@ -233,6 +249,46 @@ def write_workstation_relay_services(
         "tunnel_unit_path": str(tunnel_unit_path),
         "local_relay_url": f"http://127.0.0.1:{port}",
         "mode": str(mode or "quick").strip().lower(),
+        "relay_service_enabled": relay_service_enabled,
+        "systemctl_calls": systemctl_calls,
+    }
+
+
+def enable_workstation_relay_service(
+    *,
+    home_dir: Path | None = None,
+    run_systemctl: bool = True,
+    systemctl_runner: Callable[[list[str]], Any] | None = None,
+) -> dict[str, Any]:
+    """Explicitly enable v4-managed chaos-control-relay.service under systemd --user (#451)."""
+    home = (home_dir or Path.home()).expanduser().resolve()
+    relay_unit = home / ".config" / "systemd" / "user" / "chaos-control-relay.service"
+    if not is_v4_managed_systemd_unit(relay_unit):
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": "relay_unit_absent_or_unmanaged",
+            "unit_path": str(relay_unit),
+            "enabled": False,
+            "systemctl_calls": [],
+        }
+    calls: list[dict[str, Any]] = []
+    enabled = False
+    skip_sc = os.environ.get("CHAOS_SKIP_SYSTEMCTL", "").strip() == "1"
+    if run_systemctl and not skip_sc:
+        calls.append(_invoke_systemctl(["systemctl", "--user", "daemon-reload"], systemctl_runner=systemctl_runner))
+        en_res = _invoke_systemctl(
+            ["systemctl", "--user", "enable", "chaos-control-relay.service"],
+            systemctl_runner=systemctl_runner,
+        )
+        calls.append(en_res)
+        enabled = en_res.get("returncode") == 0
+    return {
+        "ok": True,
+        "skipped": not (run_systemctl and not skip_sc),
+        "unit_path": str(relay_unit),
+        "enabled": enabled,
+        "systemctl_calls": calls,
     }
 
 
@@ -931,9 +987,18 @@ def refresh_systemd_user_unit(
     atomic_write_regular_file(unit_path, updated_text.encode("utf-8"), mode=0o600)
 
     calls: list[dict[str, Any]] = []
+    relay_service_enabled = False
     skip_sc = os.environ.get("CHAOS_SKIP_SYSTEMCTL", "").strip() == "1"
     if run_systemctl and not skip_sc:
         calls.append(_invoke_systemctl(["systemctl", "--user", "daemon-reload"], systemctl_runner=systemctl_runner))
+        relay_unit_path = home / ".config" / "systemd" / "user" / "chaos-control-relay.service"
+        if is_v4_managed_systemd_unit(relay_unit_path):
+            en_relay = _invoke_systemctl(
+                ["systemctl", "--user", "enable", "chaos-control-relay.service"],
+                systemctl_runner=systemctl_runner,
+            )
+            calls.append(en_relay)
+            relay_service_enabled = en_relay.get("returncode") == 0
         is_act = _invoke_systemctl(
             ["systemctl", "--user", "is-active", "--quiet", "chaos-control-desktop.service"],
             systemctl_runner=systemctl_runner,
@@ -954,6 +1019,7 @@ def refresh_systemd_user_unit(
         "venv_python": use_venv_py or None,
         "display": safe_display,
         "xauthority": safe_xauth,
+        "relay_service_enabled": relay_service_enabled,
         "systemctl_calls": calls,
     }
 
@@ -965,6 +1031,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="ChaosControl desktop service installer helpers")
     ap.add_argument("--provision-venv", action="store_true", help="Provision/verify dedicated daemon venv")
     ap.add_argument("--refresh-installed-unit", action="store_true", help="Refresh existing systemd user unit")
+    ap.add_argument("--enable-relay-unit", action="store_true", help="Explicitly enable v4-managed chaos-control-relay.service")
     ap.add_argument("--install-home", default=str(Path.home() / ".local" / "share" / "chaos-control"))
     ap.add_argument("--no-pip", action="store_true", help="Skip pip install fallback during venv provisioning")
     args = ap.parse_args(argv)
@@ -974,6 +1041,8 @@ def main(argv: list[str] | None = None) -> int:
         out["venv"] = provision_daemon_venv(dest / "venv", allow_pip=not args.no_pip)
     if args.refresh_installed_unit:
         out["unit_refresh"] = refresh_systemd_user_unit(Path(args.install_home))
+    if args.enable_relay_unit:
+        out["relay_enable"] = enable_workstation_relay_service()
     print(json.dumps(out, sort_keys=True))
     return 0
 

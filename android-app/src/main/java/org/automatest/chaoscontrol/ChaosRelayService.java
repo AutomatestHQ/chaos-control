@@ -195,9 +195,9 @@ public final class ChaosRelayService extends Service {
                 ChaosConfigStore cfg = ChaosConfigStore.get(ctx);
                 minEpoch = Math.max(1, cfg.minStreamCertEpoch());
                 revoked = cfg.revokedSpkis();
-            } catch (Throwable ignored) {
-                minEpoch = 1;
-                revoked = null;
+            } catch (Throwable t) {
+                Log.w(LOG_TAG, "Fail-closed peer stream cert policy load error: " + t.getClass().getSimpleName());
+                return false;
             }
         }
         return isPeerStreamCertValidForKey(

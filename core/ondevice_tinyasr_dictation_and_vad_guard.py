@@ -28,7 +28,8 @@ LITERT_GPU_MAX_TEMP_C = 42.0
 CPU_INT4_MIN_RAM_MIB = 160
 CPU_INT4_RAM_BUDGET_MIB = 120
 
-_BCP47_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$")
+_BCP47_RE = re.compile(r"^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,6}$")
+_MAX_BCP47_LEN = 35
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _TOKEN_RE = re.compile(
     r"(?:"
@@ -54,12 +55,25 @@ def _is_excluded_package(foreground_package: str, excluded_packages: Any) -> boo
         return True
     effective_excluded: set[str] = {p.strip().lower() for p in DEFAULT_EXCLUDED_PACKAGES}
     for excluded in excluded_packages:
-        if isinstance(excluded, str) and excluded.strip():
-            effective_excluded.add(excluded.strip().lower())
+        if not isinstance(excluded, str) or "\x00" in excluded:
+            # Fail closed on malformed/non-str exclusion entries (#443/#407).
+            return True
+        clean_ex = excluded.strip().lower()
+        if clean_ex:
+            effective_excluded.add(clean_ex)
     for ex in effective_excluded:
         if ex and (pkg == ex or pkg.startswith((ex + ".", ex + ":", ex + "/"))):
             return True
     return False
+
+
+def _is_finite_real(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _finite_unit_prob(value: Any) -> float | None:
@@ -67,7 +81,7 @@ def _finite_unit_prob(value: Any) -> float | None:
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(parsed) or parsed < 0.0 or parsed > 1.0:
         return None
@@ -108,7 +122,7 @@ def evaluate_vad_speech_only_lid_gate(
         lang = frame.get("tinylid") or frame.get("lang")
         if isinstance(lang, str):
             norm_lang = lang.strip().lower()
-            if _BCP47_RE.fullmatch(norm_lang):
+            if len(norm_lang) <= _MAX_BCP47_LEN and _BCP47_RE.fullmatch(norm_lang):
                 counts[norm_lang] += 1
 
     if not speech_frames or not counts:
@@ -275,16 +289,8 @@ def select_mobile_litert_or_rust_pack(
     gpu_delegate_available: bool,
 ) -> dict:
     """Select LiteRT 2.5.0 FP16 GPU, 4-thread INT4 CPU/.tzf.gz, or backpressure."""
-    valid_ram = (
-        not isinstance(ram_free_mib, bool)
-        and isinstance(ram_free_mib, (int, float))
-        and math.isfinite(ram_free_mib)
-    )
-    valid_temp = (
-        not isinstance(battery_temp_c, bool)
-        and isinstance(battery_temp_c, (int, float))
-        and math.isfinite(battery_temp_c)
-    )
+    valid_ram = _is_finite_real(ram_free_mib)
+    valid_temp = _is_finite_real(battery_temp_c)
     if (
         gpu_delegate_available is True
         and valid_ram

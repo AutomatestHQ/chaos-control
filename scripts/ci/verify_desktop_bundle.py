@@ -35,6 +35,7 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "mcp_server.py",
     "scripts/chaos_control.py",
     "scripts/chaos_control_tunnel.py",
+    "scripts/fleet_doctor.py",
     "core/device_registry.py",
     "core/protocol_manifest.json",
     "core/version.py",

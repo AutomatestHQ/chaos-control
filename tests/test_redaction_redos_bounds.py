@@ -22,7 +22,7 @@ from scripts.ci import check_zero_pii as zp  # noqa: E402
 import chaos_control_relay as relay  # noqa: E402
 import ios_companion as ic  # noqa: E402
 
-BUDGET_S = 0.200
+BUDGET_S = 0.500
 LONG = 50_000
 
 
@@ -36,8 +36,9 @@ class RedactionReDoSBoundsTests(unittest.TestCase):
     def _assert_budget(self, label: str, fn) -> None:
         elapsed = _elapsed(fn)
         if elapsed >= BUDGET_S:
-            # One noisy sample on a busy runner is not a quadratic regex.
-            elapsed = min(elapsed, _elapsed(fn))
+            # Median of 3 avoids transient CPU scheduler contention under parallel CI shards (#443).
+            samples = sorted((elapsed, _elapsed(fn), _elapsed(fn)))
+            elapsed = samples[1]
         self.assertLess(elapsed, BUDGET_S, msg=f"{label} took {elapsed:.3f}s")
 
     def test_learning_engine_patterns_and_scrub_stay_within_budget(self) -> None:

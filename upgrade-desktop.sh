@@ -582,6 +582,11 @@ if [[ -f "$DEST/desktop-agent/install_service.py" ]]; then
       echo "[WARN] Failed to refresh existing chaos-control-desktop.service unit: ${UNIT_ERR//$'\n'/ }" >&2
     fi
   fi
+  if [[ -f "${HOME}/.config/systemd/user/chaos-control-relay.service" && ! -L "${HOME}/.config/systemd/user/chaos-control-relay.service" ]] && grep -qxF "# X-ChaosControl-Managed: v4" "${HOME}/.config/systemd/user/chaos-control-relay.service" 2>/dev/null; then
+    if ! RELAY_EN_ERR="$(PYTHONDONTWRITEBYTECODE=1 python3 -B "$DEST/desktop-agent/install_service.py" --enable-relay-unit --install-home "$DEST" 2>&1 >/dev/null)"; then
+      echo "[WARN] Failed to enable v4-managed chaos-control-relay.service unit: ${RELAY_EN_ERR//$'\n'/ }" >&2
+    fi
+  fi
 fi
 
 LEGACY_UNIT_DIR="${HOME}/.config/systemd/user"

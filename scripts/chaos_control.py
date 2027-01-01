@@ -2067,8 +2067,14 @@ def _seal_secondary_mobile_device(
     verify_only: bool = False,
     bundle_sealed_source: bool = False,
     rotate: bool = False,
+    reuse_device_key: bool = False,
 ) -> dict[str, Any]:
     """Enroll and seal an isolated secondary named mobile device without touching primary `slots['mobile']`."""
+    if reuse_device_key and rotate:
+        raise cc.ChaosSecurityError(
+            "CONFLICTING_FLAGS",
+            "--reuse-device-key and --rotate are mutually exclusive",
+        )
     secrets_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(secrets_dir, 0o700)
@@ -2102,31 +2108,103 @@ def _seal_secondary_mobile_device(
     eff_lan_ws = transports["lan_ws_url"]
     relay_secret_hex = _resolve_relay_secret_hex(secrets_dir, relay_secret_env)
 
-    # Generate fresh per-device P-256 hardware keypair (or verify caller-supplied SPKI)
-    if (device_spki_b64 or "").strip():
-        eff_spki_b64 = device_spki_b64.strip()
-        dev_priv_pem: str | None = None
-    else:
-        dev_priv_pem, dev_spki_der = cc.generate_p256_keypair()
-        eff_spki_b64 = base64.b64encode(dev_spki_der).decode("ascii")
-
     # Enforce uniqueness against primary slots & other named devices without touching slots["mobile"]
-    entry = registry.register_named_device(
-        slot="mobile",
-        nickname=clean_nick,
-        platform=platform,
-        device_spki_b64=eff_spki_b64,
-        subslot_device_id=subslot_device_id or clean_nick,
-        aliases=aliases,
-        rotate=rotate,
-    )
-    device_spki_sha = str(entry["spki_sha256"]).strip().lower()
-    if dev_priv_pem is not None:
-        _write_0600(secrets_dir / f"device_ecdh_key_{clean_nick}.pem", dev_priv_pem)
-        _write_0600(secrets_dir / f"device_ecdh_pub_{clean_nick}.spki.b64", eff_spki_b64 + "\n")
+    per_device_vault_path = secrets_dir / f"mobile_pairing_vault_{clean_nick}.json"
+    if reuse_device_key:
+        entry = registry.verify_reusable_named_device(
+            slot="mobile",
+            nickname=clean_nick,
+            platform=platform,
+        )
+        eff_spki_b64 = str(entry["device_spki_b64"]).strip()
+        device_spki_sha = str(entry["spki_sha256"]).strip().lower()
+        if (device_spki_b64 or "").strip():
+            _, supplied_sha = registry._validate_spki_and_sha(device_spki_b64.strip())
+            if supplied_sha != device_spki_sha:
+                raise cc.ChaosSecurityError(
+                    "SPKI_MISMATCH",
+                    "--device-spki-b64 does not match the active enrolled SPKI under --reuse-device-key",
+                )
+        dev_priv_pem = None
+        fresh_e2ee_hex = ""
+        eff_ccb1_beacon = (ccb1_beacon or "").strip()
+        eff_ccb1_seq = 0
+        if per_device_vault_path.is_symlink():
+            raise cc.ChaosSecurityError(
+                "SYMLINK_FORBIDDEN",
+                f"Refusing symlink per-device pairing vault under --reuse-device-key: {per_device_vault_path}",
+            )
+        if per_device_vault_path.exists():
+            try:
+                prev_doc = _read_strict_json_safe(
+                    per_device_vault_path, limit=65_536, label="existing secondary mobile pairing vault"
+                )
+            except Exception as exc:
+                raise cc.ChaosSecurityError(
+                    "VAULT_UNREADABLE",
+                    f"Existing pairing vault {per_device_vault_path.name} is unreadable or corrupt under --reuse-device-key: {exc}",
+                ) from exc
+            if (
+                not isinstance(prev_doc, dict)
+                or prev_doc.get("owner_hash") != vault["owner_hash"]
+                or prev_doc.get("device_nickname") != clean_nick
+                or str(prev_doc.get("device_spki_sha256") or "").strip().lower() != device_spki_sha
+            ):
+                raise cc.ChaosSecurityError(
+                    "VAULT_IDENTITY_MISMATCH",
+                    f"Existing pairing vault {per_device_vault_path.name} does not match active enrolled identity for '{clean_nick}'",
+                )
+            cand_e2ee = str(prev_doc.get("e2ee_master_key_hex") or "").strip().lower()
+            if len(cand_e2ee) != 64 or not all(c in "0123456789abcdef" for c in cand_e2ee):
+                raise cc.ChaosSecurityError(
+                    "VAULT_E2EE_KEY_INVALID",
+                    f"Existing pairing vault {per_device_vault_path.name} has invalid e2ee_master_key_hex under --reuse-device-key",
+                )
+            fresh_e2ee_hex = cand_e2ee
+            if (
+                not eff_ccb1_beacon
+                and isinstance(prev_doc.get("ccb1_beacon"), str)
+                and prev_doc["ccb1_beacon"].startswith("CCB1.")
+                and prev_doc.get("relay_http_url", "") == eff_relay_http
+                and prev_doc.get("relay_ws_url", "") == eff_relay_ws
+                and prev_doc.get("tunnel_http_url", "") == eff_tunnel_http
+                and prev_doc.get("tunnel_ws_url", "") == eff_tunnel_ws
+                and prev_doc.get("lan_http_url", "") == eff_lan_http
+                and prev_doc.get("lan_ws_url", "") == eff_lan_ws
+            ):
+                eff_ccb1_beacon = prev_doc["ccb1_beacon"]
+                raw_seq = prev_doc.get("ccb1_seq", 0)
+                if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0:
+                    eff_ccb1_seq = raw_seq
+        if not fresh_e2ee_hex:
+            fresh_e2ee_hex = _generate_distinct_e2ee_key_hex(str(vault.get("e2ee_master_key_hex") or ""))
+    else:
+        eff_ccb1_seq = 0
+        # Generate fresh per-device P-256 hardware keypair (or verify caller-supplied SPKI)
+        if (device_spki_b64 or "").strip():
+            eff_spki_b64 = device_spki_b64.strip()
+            dev_priv_pem = None
+        else:
+            dev_priv_pem, dev_spki_der = cc.generate_p256_keypair()
+            eff_spki_b64 = base64.b64encode(dev_spki_der).decode("ascii")
 
-    fresh_e2ee_hex = _generate_distinct_e2ee_key_hex(str(vault.get("e2ee_master_key_hex") or ""))
-    eff_ccb1_beacon = (ccb1_beacon or "").strip()
+        entry = registry.register_named_device(
+            slot="mobile",
+            nickname=clean_nick,
+            platform=platform,
+            device_spki_b64=eff_spki_b64,
+            subslot_device_id=subslot_device_id or clean_nick,
+            aliases=aliases,
+            rotate=rotate,
+        )
+        device_spki_sha = str(entry["spki_sha256"]).strip().lower()
+        if dev_priv_pem is not None:
+            _write_0600(secrets_dir / f"device_ecdh_key_{clean_nick}.pem", dev_priv_pem)
+            _write_0600(secrets_dir / f"device_ecdh_pub_{clean_nick}.spki.b64", eff_spki_b64 + "\n")
+
+        fresh_e2ee_hex = _generate_distinct_e2ee_key_hex(str(vault.get("e2ee_master_key_hex") or ""))
+        eff_ccb1_beacon = (ccb1_beacon or "").strip()
+
     if not eff_ccb1_beacon and (eff_tunnel_ws or eff_lan_ws or eff_relay_ws):
         eff_ccb1_beacon = _encode_initial_sealed_ccb1_beacon(
             e2ee_key_hex=fresh_e2ee_hex,
@@ -2159,8 +2237,7 @@ def _seal_secondary_mobile_device(
         per_device_vault["lan_ws_url"] = eff_lan_ws
     if eff_ccb1_beacon:
         per_device_vault["ccb1_beacon"] = eff_ccb1_beacon
-        per_device_vault["ccb1_seq"] = 0
-    per_device_vault_path = secrets_dir / f"mobile_pairing_vault_{clean_nick}.json"
+        per_device_vault["ccb1_seq"] = eff_ccb1_seq
     _write_0600(per_device_vault_path, json.dumps(per_device_vault, indent=2, sort_keys=True) + "\n")
 
     relay_pin, relay_next_pin = _resolve_relay_spki_pins(secrets_dir, relay_spki_pin, relay_next_spki_pin)
@@ -2333,6 +2410,7 @@ def _seal_secondary_mobile_device(
         "built_signed_apk": built_signed_apk,
         "javac_verified": javac_verified,
         "verify_only": bool(verify_only),
+        "reused_device_key": bool(reuse_device_key),
     }
 
 
@@ -2364,6 +2442,7 @@ def cmd_seal_secondary_mobile(args: argparse.Namespace) -> int:
             verify_only=bool(getattr(args, "verify_only", False)),
             bundle_sealed_source=bool(getattr(args, "bundle_sealed_source", False)),
             rotate=bool(getattr(args, "rotate", False)),
+            reuse_device_key=bool(getattr(args, "reuse_device_key", False)),
         )
         print(json.dumps(result, indent=2, sort_keys=True))
     return 0
@@ -2372,6 +2451,8 @@ def cmd_seal_secondary_mobile(args: argparse.Namespace) -> int:
 def cmd_init_and_seal(args: argparse.Namespace) -> int:
     secrets_dir = Path(args.secrets_dir).expanduser().resolve()
     named_dev_override = (getattr(args, "named_device", "") or "").strip()
+    reuse_key_flag = bool(getattr(args, "reuse_device_key", False))
+    rotate_flag = bool(getattr(args, "rotate", False))
     if bool(getattr(args, "secondary_mobile", False)) or named_dev_override:
         raw_nick = named_dev_override or (getattr(args, "device_nickname", "") or "")
         if not raw_nick:
@@ -2397,9 +2478,13 @@ def cmd_init_and_seal(args: argparse.Namespace) -> int:
                 output_path=out_p,
                 verify_only=bool(getattr(args, "verify_only", False)),
                 bundle_sealed_source=bool(getattr(args, "bundle_sealed_source", False)),
+                rotate=rotate_flag,
+                reuse_device_key=reuse_key_flag,
             )
         print(json.dumps(result, indent=2, sort_keys=True))
         return 0
+    if reuse_key_flag or rotate_flag:
+        raise SystemExit("--reuse-device-key and --rotate on init-and-seal require --named-device or --secondary-mobile.")
 
     secrets_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -3239,6 +3324,7 @@ def cmd_setup_workstation_relay(args: argparse.Namespace) -> int:
         unit_dir=args.unit_dir or None,
         env_file_path=args.env_file or None,
         cloudflared_bin=str(args.cloudflared_bin or "cloudflared"),
+        enable_service=(not bool(args.unit_dir)),
     )
 
     desk_cfg_path = secrets_dir / "desktop_relay_config.json"
@@ -5007,6 +5093,19 @@ def cmd_browser_setup(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    if bool(getattr(args, "fleet", False)):
+        from scripts import fleet_doctor as _fleet_doctor  # noqa: PLC0415
+
+        report = _fleet_doctor.run_fleet_doctor(
+            relay_url=getattr(args, "relay_url", "") or "",
+            relay_secret_env=getattr(args, "relay_secret_env", "CHAOS_RELAY_SECRET") or "CHAOS_RELAY_SECRET",
+            secrets_dir=args.secrets_dir or None,
+            expected_version=getattr(args, "expected_version", "") or None,
+            skip_relay=bool(getattr(args, "skip_relay", False)),
+            skip_process_check=bool(getattr(args, "skip_process_check", False)),
+        )
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report.get("ok") else 1
     try:
         report = run_doctor_checks(
             secrets_dir=args.secrets_dir or None,
@@ -5447,6 +5546,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--device-nickname", default="phone", help="Nickname for the mobile slot in registry.json (default: phone)")
     p_init.add_argument("--secondary-mobile", action="store_true", help="Enroll and seal as an isolated named secondary mobile device without modifying primary slots['mobile']")
     p_init.add_argument("--named-device", default="", help="Named secondary mobile device nickname (implies --secondary-mobile)")
+    init_key_grp = p_init.add_mutually_exclusive_group()
+    init_key_grp.add_argument(
+        "--reuse-device-key",
+        action="store_true",
+        help="Re-seal an active named secondary device in place with its existing SPKI and zero registry.json mutation",
+    )
+    init_key_grp.add_argument(
+        "--rotate",
+        action="store_true",
+        help="Rotate an existing named secondary device keypair and tombstone the prior SPKI in revoked_spkis",
+    )
     p_init.add_argument("--drive-queue-id", default="", help="Optional private cloud Drive queue folder ID")
     p_init.add_argument("--drive-results-id", default="", help="Optional private cloud Drive results folder ID")
     p_init.add_argument("--relay-spki-pin", default="", help="Optional 64-char SHA-256 hex leaf SPKI pin of relay")
@@ -5512,7 +5622,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sec_mob.add_argument("--subslot-device-id", default="", help="Optional logical subslot_device_id (defaults to normalized nickname)")
     p_sec_mob.add_argument("--device-spki-b64", default="", help="Optional caller-supplied hardware SPKI DER (base64); generated fresh if omitted")
     p_sec_mob.add_argument("--aliases", default="", help="Comma-separated custom aliases")
-    p_sec_mob.add_argument("--rotate", action="store_true", help="Rotate existing named mobile device and tombstone old SPKI")
+    sec_mob_key_grp = p_sec_mob.add_mutually_exclusive_group()
+    sec_mob_key_grp.add_argument(
+        "--reuse-device-key",
+        action="store_true",
+        help="Re-seal an active named mobile device in place with its existing SPKI and zero registry.json mutation",
+    )
+    sec_mob_key_grp.add_argument(
+        "--rotate",
+        action="store_true",
+        help="Rotate existing named mobile device and tombstone old SPKI",
+    )
     p_sec_mob.add_argument("--owner-email", default="", help="Optional owner email if initializing a new vault")
     p_sec_mob.add_argument("--relay-url", default=os.environ.get("CHAOS_RELAY_URL", ""), help="HTTPS URL of relay (or inherited from primary mobile vault)")
     p_sec_mob.add_argument("--relay-ws-url", default="", help="Optional explicit WSS endpoint")
@@ -5619,6 +5739,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--bin-dir", default="", help="CLI wrapper bin dir (default: $CHAOS_CONTROL_BIN_DIR or ~/.local/bin)")
     p_doc.add_argument("--service-manifest", default="", help="Optional path to desktop systemd user service manifest")
     p_doc.add_argument("--skip-systemd", action="store_true", help="Skip systemd user unit activation check")
+    p_doc.add_argument("--fleet", action="store_true", help="Run read-only fleet doctor (CalVer parity, Shizuku/A11y/AllowMainScreen, OEM freeze, single-cloudflared)")
+    p_doc.add_argument("--relay-url", default="", help="Relay HTTP(S) base URL for --fleet checks")
+    p_doc.add_argument("--relay-secret-env", default="CHAOS_RELAY_SECRET", help="Env var holding Relay Bearer secret for --fleet checks")
+    p_doc.add_argument("--expected-version", default="", help="Override expected CalVer version for --fleet checks")
+    p_doc.add_argument("--skip-relay", action="store_true", help="Skip live relay query under --fleet")
+    p_doc.add_argument("--skip-process-check", action="store_true", help="Skip cloudflared process scan under --fleet")
     p_doc.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_bsetup = sub.add_parser(

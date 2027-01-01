@@ -583,6 +583,20 @@ public final class CaliberAsyncAction {
         s.add("ERR_SENDER_IDENTITY_UNBOUND");
         s.add("IO_ERROR");
         s.add("OEM_FREEZE_DETECTED");
+        s.add("HOST_CERT_UNAVAILABLE");
+        s.add("KEX_VERIFY_FAILED");
+        s.add("KEX_OFFER_INVALID");
+        s.add("KEX_OFFER_SIG_INVALID");
+        s.add("KEX_RESPONSE_SIG_INVALID");
+        s.add("KEX_HOST_IDENTITY_MISMATCH");
+        s.add("KEX_VIEWER_AUTH_REQUIRED");
+        s.add("KEX_SESSION_MISMATCH");
+        s.add("KEX_HOST_KEY_MISSING");
+        s.add("KEX_KEY_INVALID");
+        s.add("KEX_AAD_INVALID");
+        s.add("KEX_IV_INVALID");
+        s.add("KEX_ECDH_INVALID");
+        s.add("KEX_HOST_INVALID");
         return Collections.unmodifiableSet(s);
     }
 

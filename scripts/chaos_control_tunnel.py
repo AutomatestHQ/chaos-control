@@ -1158,6 +1158,7 @@ def try_adopt_running_tunnel(
     local_port: int,
     mode: str,
     named_https_url: str = "",
+    token_file: str | Path | None = None,
     proc_cmdline_fn: Callable[[int], list[str] | None] | None = None,
     pid_alive_fn: Callable[[int], bool] | None = None,
     health_check_fn: Callable[[str, int], bool] | None = None,
@@ -1198,7 +1199,7 @@ def try_adopt_running_tunnel(
     if not eff_alive(raw_pid):
         return None
     cmdline = eff_cmdline(raw_pid)
-    if not _is_valid_cloudflared_cmdline(cmdline, mode=mode, local_port=local_port):
+    if not _is_valid_cloudflared_cmdline(cmdline, mode=mode, local_port=local_port, token_file=token_file):
         return None
     if not eff_health(raw_url, local_port):
         return None
@@ -1364,6 +1365,7 @@ def run_tunnel_supervisor(
         local_port=local_port,
         mode=norm_mode,
         named_https_url=named_https_url,
+        token_file=token_file,
         proc_cmdline_fn=proc_cmdline_fn,
         pid_alive_fn=eff_pid_alive,
         health_check_fn=health_check_fn,

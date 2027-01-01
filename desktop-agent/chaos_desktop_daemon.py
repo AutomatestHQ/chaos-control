@@ -70,6 +70,27 @@ from core.version_resolver import (  # noqa: E402
     resolve_runtime_version,
     version_to_android_code,
 )
+
+_CACHED_DAEMON_VERSION: tuple[str, int] | None = None
+
+
+def _resolve_daemon_app_version() -> tuple[str, int]:
+    """Resolve and cache commit-derived CalVer `(app_version, app_version_code)` for desktop peer reporting (#443)."""
+    global _CACHED_DAEMON_VERSION
+    if _CACHED_DAEMON_VERSION is not None:
+        return _CACHED_DAEMON_VERSION
+    try:
+        info = resolve_runtime_version(
+            repo_root=REPO_ROOT,
+            release_meta_path=REPO_ROOT / "RELEASE_META.json",
+        )
+        ver = str(info.get("version") or APP_VERSION).strip() or APP_VERSION
+        raw_code = info.get("android_version_code", APP_VERSION_CODE)
+        code = int(raw_code) if not isinstance(raw_code, bool) and int(raw_code) > 0 else int(APP_VERSION_CODE)
+    except Exception:
+        ver, code = APP_VERSION, int(APP_VERSION_CODE)
+    _CACHED_DAEMON_VERSION = (ver, code)
+    return _CACHED_DAEMON_VERSION
 from security import chaos_crypto as cc  # noqa: E402
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -2540,6 +2561,7 @@ class DesktopRelayWsClient:
             nonce = challenge["nonce"]
             mac = hmac.new(self.relay_secret.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
             readiness = await self.daemon._run_on_exec_thread(self.daemon.executor.get_readiness)
+            app_ver, app_ver_code = _resolve_daemon_app_version()
             with self.daemon._state_lock:
                 pre_disc_epoch = self.daemon._disconnect_epoch
                 auth_msg: dict[str, Any] = {
@@ -2549,6 +2571,8 @@ class DesktopRelayWsClient:
                     "nickname": self.daemon.nickname,
                     "platform": str(self.daemon.device_entry.get("platform") or "linux"),
                     "device_id": str(self.daemon.device_entry.get("device_id") or ""),
+                    "app_version": app_ver,
+                    "app_version_code": app_ver_code,
                     "capabilities": list(
                         self.daemon.device_entry.get("capabilities")
                         or ["browser", "cli-scoped", "desktop-ui", "shaft-cli", "shaft-mcp"]
@@ -4155,11 +4179,14 @@ class StandaloneDesktopDaemon:
                 })
             return {"ok": False, "skipped": True}
 
+        app_ver, app_ver_code = _resolve_daemon_app_version()
         payload = {
             "slot": "desktop",
             "nickname": self.nickname,
             "platform": str(self.device_entry.get("platform") or "linux"),
             "device_id": str(self.device_entry.get("device_id") or ""),
+            "app_version": app_ver,
+            "app_version_code": app_ver_code,
             "capabilities": list(self.device_entry.get("capabilities") or []),
             "readiness": self.executor.get_readiness(),
             "reconnect": bool(reconnect),

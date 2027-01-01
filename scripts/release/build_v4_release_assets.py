@@ -739,7 +739,7 @@ def build_release_assets(
     repo_root: Path,
     output_dir: Path,
     *,
-    version: str = APP_VERSION,
+    version: str | None = None,
     epoch: int = DEFAULT_SOURCE_DATE_EPOCH,
     require_unreleased: bool = False,
     release_meta_path: Path | None = None,
@@ -749,6 +749,25 @@ def build_release_assets(
 
     src_root = Path(repo_root).expanduser().resolve()
     out_root = _validate_output_dir(src_root, output_dir)
+
+    # Resolve commit-derived RELEASE_META.json upfront so unset --version defaults to CalVer (#451)
+    release_meta: dict[str, Any] | None = None
+    if release_meta_path is not None:
+        raw_meta_bytes, _ = _read_regular_nofollow(Path(release_meta_path).expanduser())
+        loaded_meta = json.loads(raw_meta_bytes.decode("utf-8"))
+        if not isinstance(loaded_meta, dict):
+            raise ValueError(f"Invalid --release-meta JSON object: {release_meta_path}")
+        release_meta = loaded_meta
+        if version is None or not str(version).strip():
+            version = str(release_meta.get("version") or "").strip() or APP_VERSION
+    elif version is None or not str(version).strip():
+        try:
+            release_meta = version_resolver.derive_from_git(src_root)
+            version = str(release_meta.get("version") or "").strip() or APP_VERSION
+        except (OSError, RuntimeError, ValueError):
+            version = APP_VERSION
+    version = str(version).strip()
+
     if (
         (src_root / "core" / "version.py").is_file()
         and (src_root / "android-app" / "src" / "main" / "AndroidManifest.xml").is_file()
@@ -836,15 +855,12 @@ def build_release_assets(
 
     # Commit-derived RELEASE_META.json (preserve pre-verified --release-meta if provided, else derive from git)
     if release_meta_path is not None:
-        raw_meta_bytes, _ = _read_regular_nofollow(Path(release_meta_path).expanduser())
-        release_meta = json.loads(raw_meta_bytes.decode("utf-8"))
-        if not isinstance(release_meta, dict):
-            raise ValueError(f"Invalid --release-meta JSON object: {release_meta_path}")
+        assert release_meta is not None
         if str(release_meta.get("version") or "").strip() != version:
             raise ValueError(
                 f"--release-meta version mismatch: {release_meta.get('version')!r} != {version!r}"
             )
-    else:
+    elif release_meta is None:
         try:
             release_meta = version_resolver.derive_from_git(src_root)
         except (OSError, RuntimeError, ValueError):
@@ -916,7 +932,11 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="Output directory for release tarballs, RELEASE_META.json, and SHA256SUMS.txt",
     )
-    ap.add_argument("--version", default=APP_VERSION, help="Release version string (default: core/version.py)")
+    ap.add_argument(
+        "--version",
+        default=None,
+        help="Release version string (default: commit-derived CalVer matching RELEASE_META.json)",
+    )
     ap.add_argument(
         "--source-date-epoch",
         default=None,
