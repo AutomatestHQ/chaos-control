@@ -130,6 +130,10 @@ public final class CaliberAsyncAction {
         return new CaliberAsyncAction("Mirror", "Mirror & Control", "Opening\u2026", "\u2713 Ready");
     }
 
+    public static CaliberAsyncAction forFleetUpdate() {
+        return new CaliberAsyncAction("Update", "Update Fleet Apps", "Updating\u2026", "\u2713 Updated");
+    }
+
     /** Phase 1 + Phase 2: tap feedback + in-flight dedupe lock + OpticalIconSwap. */
     public synchronized TransitionResult tryBegin(long nowMs, boolean reducedMotion) {
         if (detached || phase == Phase.LOADING) {
@@ -597,6 +601,21 @@ public final class CaliberAsyncAction {
         s.add("KEX_IV_INVALID");
         s.add("KEX_ECDH_INVALID");
         s.add("KEX_HOST_INVALID");
+        s.add("INSTALL_UNKNOWN_APPS_REQUIRED");
+        s.add("FLEET_UPDATE_IN_PROGRESS");
+        s.add("FLEET_MANIFEST_NOT_CONFIGURED");
+        s.add("FLEET_MANIFEST_UNAVAILABLE");
+        s.add("FLEET_APK_NOT_FOUND");
+        s.add("SHA256_MISMATCH");
+        s.add("SIGNER_CERT_MISMATCH");
+        s.add("SIGNER_UNPINNED");
+        s.add("RSA_4096_REQUIRED");
+        s.add("DOWNGRADE_REJECTED");
+        s.add("ALREADY_INSTALLED");
+        s.add("MULTI_SIGNER_FORBIDDEN");
+        s.add("UNSIGNED_APK");
+        s.add("INVALID_MANIFEST");
+        s.add("INVALID_SIGNING_BLOCK");
         return Collections.unmodifiableSet(s);
     }
 
@@ -948,6 +967,24 @@ public final class CaliberAsyncAction {
                 return "Target host does not support this file transfer operation. Update the target agent.";
             case "OEM_FREEZE_DETECTED":
                 return "OEM background freezer paused the relay. Allow background activity and auto-launch.";
+            case "INSTALL_UNKNOWN_APPS_REQUIRED":
+                return "Allow 'Install unknown apps' for Chaos Control in Android Settings, then tap Retry.";
+            case "FLEET_UPDATE_IN_PROGRESS":
+                return "A fleet app install is already awaiting Android confirmation. Finish or cancel it first.";
+            case "FLEET_MANIFEST_NOT_CONFIGURED":
+            case "FLEET_MANIFEST_UNAVAILABLE":
+            case "FLEET_APK_NOT_FOUND":
+                return "Private fleet update feed is not staged on the relay (" + code + ").";
+            case "SHA256_MISMATCH":
+            case "SIGNER_CERT_MISMATCH":
+            case "SIGNER_UNPINNED":
+            case "RSA_4096_REQUIRED":
+            case "DOWNGRADE_REJECTED":
+            case "MULTI_SIGNER_FORBIDDEN":
+            case "UNSIGNED_APK":
+            case "INVALID_MANIFEST":
+            case "INVALID_SIGNING_BLOCK":
+                return "Fleet APK cryptographic verification blocked install (" + code + ").";
             default:
                 return "Connection interrupted " + tag + ". Tap Retry to reconnect.";
         }

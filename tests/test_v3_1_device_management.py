@@ -963,7 +963,20 @@ class AndroidV31ManifestUiAndBinaryApkTests(unittest.TestCase):
         self.assertGreaterEqual(tuple(int(x) for x in APP_VERSION.split(".")), (4, 0, 1))
 
         queries_el = root.find("queries")
-        self.assertIsNone(queries_el, "Unused ChaosTerminal <queries> block must be removed (#315)")
+        self.assertIsNotNone(queries_el, "Fleet App Updater <queries> block required (#438)")
+        queried_pkgs = {
+            p.attrib.get(f"{ANDROID_NS}name", "")
+            for p in queries_el.findall("package")
+        }
+        self.assertEqual(
+            queried_pkgs,
+            {
+                "io.shafthq.chaosterm.android",
+                "com.automatest.chaoshub",
+                "org.automatest.chaosvr",
+            },
+            "Manifest <queries> must contain strictly the 3 sibling Chaos fleet apps (#438)",
+        )
         activity_names = {
             a.attrib.get(f"{ANDROID_NS}name", "")
             for a in root.findall("./application/activity")
@@ -1497,8 +1510,10 @@ public class ReconnectAndSwipeHarness {
                 [str(aapt2_bin), "dump", "xmltree", str(out_apk), "--file", "AndroidManifest.xml"],
                 text=True,
             )
-            self.assertNotIn("E: queries", xmltree)
-            self.assertNotIn("io.shafthq.chaosterm.android", xmltree)
+            self.assertIn("E: queries", xmltree)
+            self.assertIn("io.shafthq.chaosterm.android", xmltree)
+            self.assertIn("com.automatest.chaoshub", xmltree)
+            self.assertIn("org.automatest.chaosvr", xmltree)
             self.assertNotIn("org.automatest.chaosterminal", xmltree)
             self.assertNotIn("LocalHostTerminalActivity", xmltree)
 

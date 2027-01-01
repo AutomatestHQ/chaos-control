@@ -20,6 +20,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import sys
 import time
 import urllib.error
@@ -105,6 +106,33 @@ def _validate_relay_url(relay_url: str) -> str:
     if parsed.query or parsed.fragment:
         raise ValueError("relay_url must not include query or fragment")
     return clean
+
+
+def inspect_tunnel_token_file(token_file: str | Path) -> dict[str, Any]:
+    """Read-only 0600/0400 permission & non-symlink audit for Cloudflare Named Tunnel token file (#437)."""
+    cand = Path(str(token_file or "").strip()).expanduser()
+    try:
+        st = os.lstat(cand)
+    except OSError:
+        return {"ok": False, "code": "TUNNEL_TOKEN_MISSING", "detail": "Named tunnel token file missing"}
+    if stat.S_ISLNK(st.st_mode) or cand.is_symlink():
+        return {"ok": False, "code": "TUNNEL_TOKEN_PERMS_INSECURE", "detail": "Named tunnel token file is a symlink"}
+    if not stat.S_ISREG(st.st_mode):
+        return {"ok": False, "code": "TUNNEL_TOKEN_PERMS_INSECURE", "detail": "Named tunnel token file is not regular"}
+    if os.name == "posix":
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid != os.getuid():
+            return {"ok": False, "code": "TUNNEL_TOKEN_PERMS_INSECURE", "detail": "Named tunnel token file wrong uid"}
+        if mode not in (0o600, 0o400):
+            return {
+                "ok": False,
+                "code": "TUNNEL_TOKEN_PERMS_INSECURE",
+                "mode_octal": oct(mode),
+                "detail": f"Named tunnel token file mode {oct(mode)} must be 0o600 or 0o400",
+            }
+    if st.st_size <= 0:
+        return {"ok": False, "code": "TUNNEL_TOKEN_EMPTY", "detail": "Named tunnel token file is empty"}
+    return {"ok": True, "code": "OK", "mode_octal": oct(stat.S_IMODE(st.st_mode)) if os.name == "posix" else "0o600"}
 
 
 def _is_loopback_host(hostname: str | None) -> bool:
@@ -461,6 +489,7 @@ def run_fleet_doctor(
     process_list_fn: Callable[[], list[dict[str, Any]]] | None = None,
     devices_payload: dict[str, Any] | None = None,
     healthz_payload: dict[str, Any] | None = None,
+    tunnel_token_file: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run read-only fleet health diagnostics and return a secret-free structured report."""
     ts_ms = int(now_ms if now_ms is not None else round(time.time() * 1000))
@@ -641,6 +670,42 @@ def run_fleet_doctor(
                 "count": len(matching_tunnel_procs),
                 "other_app_count": max(0, other_tunnel_count),
                 "pids": [int(p["pid"]) for p in matching_tunnel_procs if isinstance(p.get("pid"), int)],
+            })
+
+    # 6. Named Cloudflare Tunnel 0600 token-file audit (#437 / D1-A)
+    eff_token_file: str | Path | None = tunnel_token_file
+    if not eff_token_file:
+        env_tf = os.environ.get("CHAOS_CONTROL_TUNNEL_TOKEN_FILE", "").strip()
+        if env_tf:
+            eff_token_file = env_tf
+        elif secrets_dir:
+            state_p = Path(secrets_dir).expanduser().resolve() / "cloudflared_tunnel_state.json"
+            raw_state = read_regular_file(state_p, limit=16_384)
+            if raw_state is not None:
+                try:
+                    st_doc = json.loads(raw_state.decode("utf-8"))
+                    if isinstance(st_doc, dict) and str(st_doc.get("mode") or "").lower() == "named":
+                        eff_token_file = str(st_doc.get("token_file") or "").strip() or None
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                    pass
+    if eff_token_file:
+        tf_audit = inspect_tunnel_token_file(eff_token_file)
+        if tf_audit.get("ok"):
+            checks.append({
+                "name": "named_tunnel_token",
+                "status": "pass",
+                "mode_octal": tf_audit.get("mode_octal"),
+            })
+        else:
+            findings.append({
+                "code": str(tf_audit.get("code") or "TUNNEL_TOKEN_PERMS_INSECURE"),
+                "severity": "fail",
+                "detail": str(tf_audit.get("detail") or "Named tunnel token file audit failed"),
+            })
+            checks.append({
+                "name": "named_tunnel_token",
+                "status": "fail",
+                "code": str(tf_audit.get("code") or "TUNNEL_TOKEN_PERMS_INSECURE"),
             })
 
     has_fail = any(f.get("severity") == "fail" for f in findings)

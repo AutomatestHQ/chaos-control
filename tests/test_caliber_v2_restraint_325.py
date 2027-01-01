@@ -73,12 +73,12 @@ class CaliberV2Restraint325Tests(unittest.TestCase):
         self.assertNotIn("334155", src.upper())
         self.assertNotIn("005596", src.upper())
 
-        # Every AlertDialog uses newThemedDialogBuilder + buildDialogHeader with explicit ✕ >= 40dp.
+        # Every AlertDialog uses newThemedDialogBuilder + buildDialogHeader with explicit ✕ >= 40dp (Pair, Rename, Fleet Updater #438).
         self.assertEqual(src.count("new AlertDialog.Builder("), 1)
-        self.assertEqual(src.count("newThemedDialogBuilder(p)"), 2)
-        self.assertEqual(src.count("buildDialogHeader("), 3)  # 1 definition + 2 dialog call sites
-        self.assertEqual(src.count(".setCustomTitle(titleHeader)"), 2)
-        self.assertEqual(src.count("dialogRef[0].dismiss();"), 2)
+        self.assertEqual(src.count("newThemedDialogBuilder(p)"), 3)
+        self.assertEqual(src.count("buildDialogHeader("), 4)  # 1 definition + 3 dialog call sites
+        self.assertEqual(src.count(".setCustomTitle(titleHeader)"), 3)
+        self.assertEqual(src.count("dialogRef[0].dismiss();"), 3)
         for required in (
             'closeBtn.setText("✕");',
             'closeBtn.setContentDescription("Close dialog");',

@@ -187,7 +187,10 @@ class HeadedTerminalLauncherTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertNotIn("LocalHostTerminalActivity", manifest_src)
         self.assertNotIn("org.automatest.chaosterminal", manifest_src)
-        self.assertNotIn("io.shafthq.chaosterm.android", manifest_src)
+        # Fleet App Updater (#438) queries the 3 sibling Chaos fleet apps for PackageInfo/cert verification only.
+        self.assertIn('android:name="io.shafthq.chaosterm.android"', manifest_src)
+        self.assertIn('android:name="com.automatest.chaoshub"', manifest_src)
+        self.assertIn('android:name="org.automatest.chaosvr"', manifest_src)
         main_src = (
             REPO_ROOT
             / "android-app/src/main/java/org/automatest/chaoscontrol/MainActivity.java"
