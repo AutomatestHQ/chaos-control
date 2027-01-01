@@ -86,6 +86,7 @@ def _issue_cert_any(
     ttl_ms: int,
     cert_epoch: int,
     now_ms: int,
+    enrolled_device_spki_sha256: str | None = None,
 ) -> dict:
     if cc is not None:
         return cc.issue_peer_stream_cert(
@@ -97,8 +98,9 @@ def _issue_cert_any(
             ttl_ms=ttl_ms,
             cert_epoch=cert_epoch,
             now_ms=now_ms,
+            enrolled_device_spki_sha256=enrolled_device_spki_sha256,
         )
-    claims = {
+    claims: dict = {
         "allowed_ops": sorted(set(allowed_ops)),
         "cert_epoch": cert_epoch,
         "expires_at_ms": now_ms + ttl_ms,
@@ -108,6 +110,8 @@ def _issue_cert_any(
         "schema": "chaos-peer-stream-cert/v1",
         "viewer_device_spki_sha256": hashlib.sha256(viewer_spki_der).hexdigest(),
     }
+    if enrolled_device_spki_sha256 is not None:
+        claims["enrolled_device_spki_sha256"] = enrolled_device_spki_sha256
     sig_der = _stdlib_test_sign(int(owner_priv), relay._canonical_stream_json_bytes(claims))
     return {**claims, "signature_b64": base64.b64encode(sig_der).decode("ascii")}
 
@@ -1035,18 +1039,20 @@ class TestRelayEndpointsCalVerAndPeerStreamCert(unittest.IsolatedAsyncioTestCase
         other_sha = hashlib.sha256(other_spki_der).hexdigest()
         now_ms = self.state.now_ms()
 
-        cert = cc.issue_peer_stream_cert(
-            owner_priv_pem=self.owner_priv_pem,
-            owner_spki_pem=_spki_der_to_pem(self.owner_spki_der),
-            viewer_device_spki_pem=_spki_der_to_pem(self.viewer_spki_der),
+        cert = _issue_cert_any(
+            owner_priv=self.owner_priv_pem,
+            owner_spki_der=self.owner_spki_der,
+            viewer_spki_der=self.viewer_spki_der,
             host_scope="*",
+            allowed_ops=("stream.start", "stream.input", "stream.stop", "stream.status"),
+            ttl_ms=600_000,
             cert_epoch=2,
             now_ms=now_ms,
             enrolled_device_spki_sha256=enrolled_sha,
         )
-        pop = cc.sign_stream_pop(
-            viewer_priv_pem=self.viewer_priv_pem,
-            viewer_device_spki_pem=_spki_der_to_pem(self.viewer_spki_der),
+        pop = _sign_pop_any(
+            viewer_priv=self.viewer_priv_pem,
+            viewer_spki_der=self.viewer_spki_der,
             cmd="stream.start",
             target_host=self.host_id,
             generation_epoch=1,
