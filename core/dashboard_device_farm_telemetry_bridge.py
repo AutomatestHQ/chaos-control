@@ -39,7 +39,7 @@ _LEGACY_RETIRED_MOBILE_RE = re.compile(r"^s2[0-9](?:u|ultra)?$", re.IGNORECASE)
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _BEARER_RE = re.compile(r"(?i)((?:bearer|basic|dpop)\s+)[A-Za-z0-9._~+/=-]{6,}")
 _CRED_KV_RE = re.compile(
-    r'(?i)((?:[a-z0-9_]*_)?secret|token|pass(?:word|wd)?|api_key|auth_key|authorization|cookie|session_id)(\s*[:=]\s*"?)[^\s&;,"}]+'
+    r'(?i)((?:[a-z0-9_]*_)?secret|token|pass(?:word|wd)?|(?:x-)?api[-_]?key|auth_key|authorization|cookie|session_id)(\s*[:=]\s*"?)[^\s&;,"}]+'
 )
 _PHONE_RE = re.compile(r"(?<![A-Za-z0-9])(?:\+\d{1,3}[\s.-])?(?:\(\d{2,4}\)[\s.-]?|\d{2,4}[\s.-])\d{3,4}[\s.-]\d{4}(?![A-Za-z0-9])")
 

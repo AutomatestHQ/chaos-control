@@ -80,11 +80,18 @@ public final class FleetAppUpdater {
     private static Path activeInstallApkPath = null;
     private static Runnable activeOnSuccessNext = null;
     private static Runnable activeOnAbortCleanup = null;
-    private static java.util.function.Consumer<Object> foregroundConfirmHandler = null;
+    private static Object pendingConfirmIntent = null;
+    private static java.util.function.Predicate<Object> foregroundConfirmDispatcher = null;
 
-    public static void setForegroundConfirmHandler(java.util.function.Consumer<Object> handler) {
+    public static void setForegroundConfirmDispatcher(java.util.function.Predicate<Object> dispatcher) {
         synchronized (INSTALL_QUEUE_LOCK) {
-            foregroundConfirmHandler = handler;
+            foregroundConfirmDispatcher = dispatcher;
+        }
+    }
+
+    public static boolean hasActiveInstallSession() {
+        synchronized (INSTALL_QUEUE_LOCK) {
+            return activeInstallSessionId > 0;
         }
     }
 
@@ -93,11 +100,18 @@ public final class FleetAppUpdater {
             Path stagedApkPath,
             Runnable onSuccessNext,
             Runnable onAbortCleanup) {
+        if (sessionId <= 0) {
+            throw new IllegalArgumentException("Invalid PackageInstaller sessionId: " + sessionId);
+        }
         synchronized (INSTALL_QUEUE_LOCK) {
+            if (activeInstallSessionId > 0) {
+                throw new IllegalStateException("A fleet install session is already active: " + activeInstallSessionId);
+            }
             activeInstallSessionId = sessionId;
             activeInstallApkPath = stagedApkPath;
             activeOnSuccessNext = onSuccessNext;
             activeOnAbortCleanup = onAbortCleanup;
+            pendingConfirmIntent = null;
         }
     }
 
@@ -108,18 +122,39 @@ public final class FleetAppUpdater {
     }
 
     public static boolean dispatchConfirmIntentToForeground(int sessionId, Object confirmIntent) {
-        java.util.function.Consumer<Object> handler;
+        java.util.function.Predicate<Object> dispatcher;
         synchronized (INSTALL_QUEUE_LOCK) {
-            if (sessionId <= 0 || activeInstallSessionId != sessionId || foregroundConfirmHandler == null) {
+            if (sessionId <= 0 || activeInstallSessionId != sessionId || foregroundConfirmDispatcher == null) {
                 return false;
             }
-            handler = foregroundConfirmHandler;
+            dispatcher = foregroundConfirmDispatcher;
         }
         try {
-            handler.accept(confirmIntent);
-            return true;
+            return dispatcher.test(confirmIntent);
         } catch (Throwable ignored) {
             return false;
+        }
+    }
+
+    public static boolean storePendingConfirmIntent(int sessionId, Object confirmIntent) {
+        synchronized (INSTALL_QUEUE_LOCK) {
+            if (sessionId <= 0 || activeInstallSessionId != sessionId || confirmIntent == null) {
+                return false;
+            }
+            pendingConfirmIntent = confirmIntent;
+            return true;
+        }
+    }
+
+    public static Object consumePendingConfirmIntent() {
+        synchronized (INSTALL_QUEUE_LOCK) {
+            if (activeInstallSessionId <= 0) {
+                pendingConfirmIntent = null;
+                return null;
+            }
+            Object intent = pendingConfirmIntent;
+            pendingConfirmIntent = null;
+            return intent;
         }
     }
 
@@ -136,6 +171,7 @@ public final class FleetAppUpdater {
             activeInstallApkPath = null;
             activeOnSuccessNext = null;
             activeOnAbortCleanup = null;
+            pendingConfirmIntent = null;
         }
         if (finishedApk != null) {
             try {
@@ -149,12 +185,15 @@ public final class FleetAppUpdater {
         return true;
     }
 
-    public static void clearActiveInstallSession() {
+    public static void clearActiveInstallSessionIfMatches(int sessionId) {
         synchronized (INSTALL_QUEUE_LOCK) {
-            activeInstallSessionId = -1;
-            activeInstallApkPath = null;
-            activeOnSuccessNext = null;
-            activeOnAbortCleanup = null;
+            if (sessionId > 0 && activeInstallSessionId == sessionId) {
+                activeInstallSessionId = -1;
+                activeInstallApkPath = null;
+                activeOnSuccessNext = null;
+                activeOnAbortCleanup = null;
+                pendingConfirmIntent = null;
+            }
         }
     }
 
@@ -854,9 +893,18 @@ public final class FleetAppUpdater {
             int[] leafCertRange = readLengthPrefixedRange(blockBytes, certsRange[0], certsRange[1]);
             byte[] leafCertBytes = Arrays.copyOfRange(blockBytes, leafCertRange[0], leafCertRange[1]);
 
+            if (leafCertBytes.length < 32 || leafCertBytes[0] != 0x30) {
+                throw new VerificationException("INVALID_CERT_DER", "Leaf certificate is not ASN.1 DER SEQUENCE");
+            }
             X509Certificate leafCert;
             try {
-                leafCert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(leafCertBytes));
+                ByteArrayInputStream bais = new ByteArrayInputStream(leafCertBytes);
+                leafCert = (X509Certificate) cf.generateCertificate(bais);
+                if (leafCert == null || bais.available() != 0) {
+                    throw new VerificationException("INVALID_CERT_DER", "Trailing bytes after leaf X.509 certificate");
+                }
+            } catch (VerificationException ve) {
+                throw ve;
             } catch (Exception e) {
                 throw new VerificationException("INVALID_CERT_DER", "Failed to parse leaf X.509 certificate");
             }

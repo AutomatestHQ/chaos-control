@@ -521,19 +521,38 @@ public final class FleetUpdaterE2eDriver {
                 throw new AssertionError("Expected DOWNGRADE_REJECTED, got " + ve.errorCode);
             }
         }
-        // 7. Sequential session guard rejects unknown sessions & advances only on tracked sessionId
+        // 7. Sequential session guard rejects unknown/overlapping sessions & handles deferred confirm intent
         Path fakeStaged = work.resolve("staged-cleanup.apk");
         Files.write(fakeStaged, new byte[]{1, 2, 3});
         final boolean[] advanced = new boolean[]{false};
         FleetAppUpdater.registerActiveInstallSession(42, fakeStaged, () -> advanced[0] = true, () -> {});
-        if (FleetAppUpdater.isActiveInstallSession(99) || !FleetAppUpdater.isActiveInstallSession(42)) {
+        if (!FleetAppUpdater.hasActiveInstallSession()
+                || FleetAppUpdater.isActiveInstallSession(99)
+                || !FleetAppUpdater.isActiveInstallSession(42)) {
             throw new AssertionError("Active session tracking mismatch");
+        }
+        try {
+            FleetAppUpdater.registerActiveInstallSession(43, fakeStaged, () -> {}, () -> {});
+            throw new AssertionError("Overlapping active session not rejected");
+        } catch (IllegalStateException expected) {
+            // expected
+        }
+        if (!FleetAppUpdater.storePendingConfirmIntent(42, "confirm-token")
+                || !"confirm-token".equals(FleetAppUpdater.consumePendingConfirmIntent())
+                || FleetAppUpdater.consumePendingConfirmIntent() != null) {
+            throw new AssertionError("Deferred pending confirm intent mismatch");
         }
         if (FleetAppUpdater.completeActiveInstallSession(99, true)) {
             throw new AssertionError("Unknown session accepted");
         }
-        if (!FleetAppUpdater.completeActiveInstallSession(42, true) || !advanced[0] || Files.exists(fakeStaged)) {
+        if (!FleetAppUpdater.completeActiveInstallSession(42, true)
+                || FleetAppUpdater.hasActiveInstallSession()
+                || !advanced[0]
+                || Files.exists(fakeStaged)) {
             throw new AssertionError("Tracked session completion/cleanup failed");
+        }
+        if (!CaliberAsyncAction.guidanceForErrorCode("INSTALL_UNKNOWN_APPS_REQUIRED").contains("Install unknown apps")) {
+            throw new AssertionError("Missing fleet guidance for INSTALL_UNKNOWN_APPS_REQUIRED");
         }
         System.out.println("JAVA_FLEET_UPDATER_CRYPTO_E2E_OK");
     }

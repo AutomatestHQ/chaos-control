@@ -680,12 +680,13 @@ def run_fleet_doctor(
             eff_token_file = env_tf
         elif secrets_dir:
             state_p = Path(secrets_dir).expanduser().resolve() / "cloudflared_tunnel_state.json"
-            if state_p.is_file() and not state_p.is_symlink():
+            raw_state = read_regular_file(state_p, limit=16_384)
+            if raw_state is not None:
                 try:
-                    st_doc = json.loads(state_p.read_text(encoding="utf-8"))
+                    st_doc = json.loads(raw_state.decode("utf-8"))
                     if isinstance(st_doc, dict) and str(st_doc.get("mode") or "").lower() == "named":
                         eff_token_file = str(st_doc.get("token_file") or "").strip() or None
-                except (OSError, json.JSONDecodeError, ValueError):
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
                     pass
     if eff_token_file:
         tf_audit = inspect_tunnel_token_file(eff_token_file)

@@ -389,6 +389,13 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         uiHandler.removeCallbacks(periodicDevicesPoller);
         fetchConnectedDevicesAsync(false);
         uiHandler.postDelayed(periodicDevicesPoller, DEVICES_POLL_INTERVAL_MS);
+        Object deferredConfirm = FleetAppUpdater.consumePendingConfirmIntent();
+        if (deferredConfirm instanceof Intent) {
+            try {
+                startActivity((Intent) deferredConfirm);
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     @Override
@@ -428,7 +435,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         pairAction.detach();
         mirrorAction.detach();
         fleetUpdateAction.detach();
-        FleetAppUpdater.setForegroundConfirmHandler(null);
+        FleetAppUpdater.setForegroundConfirmDispatcher(null);
         if (pullRefreshLayout != null) {
             pullRefreshLayout.detach();
         }
@@ -4399,11 +4406,34 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         submitUserAction(() -> {
             List<java.nio.file.Path> downloadedPaths = new ArrayList<>();
             try {
+                if (FleetAppUpdater.hasActiveInstallSession()) {
+                    throw new FleetAppUpdater.VerificationException(
+                            "FLEET_UPDATE_IN_PROGRESS",
+                            "A fleet app install session is already active");
+                }
+                java.nio.file.Path cacheRoot = new java.io.File(getCacheDir(), "fleet-updates").toPath();
+                if (java.nio.file.Files.isDirectory(cacheRoot)) {
+                    try (java.util.stream.Stream<java.nio.file.Path> stale = java.nio.file.Files.list(cacheRoot)) {
+                        stale.forEach(pEntry -> {
+                            String fn = pEntry.getFileName().toString().toLowerCase(Locale.ROOT);
+                            if ((fn.endsWith(".apk") || fn.endsWith(".part"))
+                                    && !java.nio.file.Files.isSymbolicLink(pEntry)) {
+                                try {
+                                    java.nio.file.Files.deleteIfExists(pEntry);
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                        });
+                    } catch (Throwable ignored) {
+                    }
+                }
                 JSONObject resp = executeRelayRestCall("GET", "/fleet/updates/manifest", null);
                 int code = resp.optInt("_http_status", 0);
                 if (code < 200 || code >= 300) {
                     String errTag = resp.optString("error", "HTTP_" + code);
-                    throw new IllegalStateException(errTag);
+                    throw new FleetAppUpdater.VerificationException(
+                            errTag.isEmpty() ? ("HTTP_" + code) : errTag,
+                            "Fleet manifest fetch failed");
                 }
                 List<FleetAppUpdater.AppReleaseSpec> releases = FleetAppUpdater.parseFleetManifestJson(resp.toString());
                 String sumsTxt = resp.optString("sha256sums_txt", "");
@@ -4431,9 +4461,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                             } catch (Throwable ignored) {
                             }
                         });
-                        throw new IllegalStateException("Allow 'Install unknown apps' for Chaos Control, then tap Retry.");
+                        throw new FleetAppUpdater.VerificationException(
+                                "INSTALL_UNKNOWN_APPS_REQUIRED",
+                                "Install unknown apps permission required");
                     }
-                    java.nio.file.Path cacheRoot = new java.io.File(getCacheDir(), "fleet-updates").toPath();
                     java.nio.file.Files.createDirectories(cacheRoot);
                     Map<String, java.nio.file.Path> stagedApks = new LinkedHashMap<>();
                     Map<String, String> pinnedSigners = new LinkedHashMap<>();
@@ -4463,14 +4494,16 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                             installed,
                             pinnedSigners,
                             (spec, verifiedApk, isSelf) -> verifiedOrder.add(spec));
-                    FleetAppUpdater.setForegroundConfirmHandler(confirmObj -> {
-                        if (confirmObj instanceof Intent) {
-                            uiHandler.post(() -> {
-                                if (!isFinishing() && !isDestroyed()) {
-                                    startActivity((Intent) confirmObj);
-                                }
-                            });
+                    FleetAppUpdater.setForegroundConfirmDispatcher(confirmObj -> {
+                        if (!(confirmObj instanceof Intent) || !activityResumed || isFinishing() || isDestroyed()) {
+                            return false;
                         }
+                        uiHandler.post(() -> {
+                            if (activityResumed && !isFinishing() && !isDestroyed()) {
+                                startActivity((Intent) confirmObj);
+                            }
+                        });
+                        return true;
                     });
                     commitFleetInstallSequentially(verifiedOrder, 0, stagedApks);
                 }
@@ -4522,16 +4555,19 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     } catch (Throwable ignored) {
                     }
                 }
+                final String safeCode = (t instanceof FleetAppUpdater.VerificationException)
+                        ? ((FleetAppUpdater.VerificationException) t).errorCode
+                        : CaliberAsyncAction.redactErrorTag(t);
                 uiHandler.post(() -> {
                     CaliberAsyncAction.TransitionResult errTr = fleetUpdateAction.completeError(
-                            token, t, System.currentTimeMillis(), isReducedMotionEnabled());
+                            token, safeCode, System.currentTimeMillis(), isReducedMotionEnabled());
                     if (isFinishing() || isDestroyed() || dialogRef[0] == null || !dialogRef[0].isShowing()) {
                         return;
                     }
                     if (errTr.accepted) {
                         performCaliberHaptic(actionBtn, errTr.haptic);
                         actionBtn.setText("Retry");
-                        bannerView.setText(errTr.errorBannerText);
+                        bannerView.setText(CaliberAsyncAction.guidanceForErrorCode(safeCode));
                         bannerView.setVisibility(View.VISIBLE);
                     }
                 });
@@ -4548,13 +4584,23 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         }
         FleetAppUpdater.AppReleaseSpec spec = ordered.get(index);
         java.nio.file.Path apkPath = stagedApks.get(spec.packageName);
-        Runnable onNext = () -> submitUserAction(() -> {
+        Runnable onNext = () -> {
+            if (userActionExec.isShutdown()) {
+                cleanupRemainingFleetApks(ordered, index + 1, stagedApks);
+                return;
+            }
             try {
-                commitFleetInstallSequentially(ordered, index + 1, stagedApks);
-            } catch (Throwable ignored) {
+                userActionExec.execute(() -> {
+                    try {
+                        commitFleetInstallSequentially(ordered, index + 1, stagedApks);
+                    } catch (Throwable ignored) {
+                        cleanupRemainingFleetApks(ordered, index + 1, stagedApks);
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
                 cleanupRemainingFleetApks(ordered, index + 1, stagedApks);
             }
-        });
+        };
         Runnable onAbort = () -> cleanupRemainingFleetApks(ordered, index + 1, stagedApks);
         commitVerifiedApkSession(spec, apkPath, onNext, onAbort);
     }
@@ -4610,10 +4656,15 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
             session.commit(statusIntent.getIntentSender());
         } catch (Throwable exc) {
-            FleetAppUpdater.clearActiveInstallSession();
+            FleetAppUpdater.clearActiveInstallSessionIfMatches(sessionId);
             if (session != null) {
                 try {
                     session.abandon();
+                } catch (Throwable ignored) {
+                }
+            } else {
+                try {
+                    installer.abandonSession(sessionId);
                 } catch (Throwable ignored) {
                 }
             }

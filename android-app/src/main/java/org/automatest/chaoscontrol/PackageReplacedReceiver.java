@@ -171,6 +171,10 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
             if (activityInfo == null) {
                 return false;
             }
+            Object pkgName = activityInfo.getClass().getField("packageName").get(activityInfo);
+            if (!(pkgName instanceof String) || "android".equals(pkgName)) {
+                return false;
+            }
             Object appInfo = activityInfo.getClass().getField("applicationInfo").get(activityInfo);
             if (appInfo == null) {
                 return false;
@@ -206,9 +210,12 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
                         return;
                     }
                     if (!FleetAppUpdater.dispatchConfirmIntentToForeground(sessionId, confirm)) {
-                        Intent.class.getMethod("addFlags", int.class).invoke(confirm, 0x10000000);
-                        Context.class.getMethod("startActivity", Intent.class).invoke(context, confirm);
+                        // Android 15 BAL-safe: defer confirmation until MainActivity resumes in foreground.
+                        FleetAppUpdater.storePendingConfirmIntent(sessionId, confirm);
                     }
+                } else {
+                    Log.w(TAG, "Missing confirmation intent in PackageInstaller callback");
+                    FleetAppUpdater.completeActiveInstallSession(sessionId, false);
                 }
             } else if (status == STATUS_SUCCESS) {
                 FleetAppUpdater.completeActiveInstallSession(sessionId, true);

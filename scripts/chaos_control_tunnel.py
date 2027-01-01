@@ -236,7 +236,12 @@ def resolve_tunnel_mode_config(
         clean_host = ""
     if raw_tf:
         cand_tf = Path(raw_tf).expanduser()
-        if os.path.lexists(cand_tf):
+        try:
+            os.lstat(cand_tf)
+            tf_exists = True
+        except FileNotFoundError:
+            tf_exists = False
+        if tf_exists:
             validate_tunnel_token_file(cand_tf)
     if not raw_host or not raw_tf:
         if allow_quick_fallback:
@@ -254,7 +259,12 @@ def resolve_tunnel_mode_config(
         validate_tunnel_token_file(raw_tf)
 
     cand = Path(raw_tf).expanduser()
-    if not os.path.lexists(cand):
+    try:
+        os.lstat(cand)
+        cand_exists = True
+    except FileNotFoundError:
+        cand_exists = False
+    if not cand_exists:
         if allow_quick_fallback:
             return {
                 "effective_mode": "quick",
