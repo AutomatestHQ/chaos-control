@@ -1101,6 +1101,313 @@ public final class Bug04CrossLangDriver {
         self.assertIn("if (kexFailed)", mirror_java)
         self.assertIn("if (activeE2eeSession != null)", mirror_java)
 
+    def test_04_dual_key_enrolled_spki_binding_python_and_jdk17(self) -> None:
+        owner_priv, owner_spki_der = cc.generate_p256_keypair(backend="stdlib")
+        owner_spki_pem = _der_to_spki_pem(owner_spki_der)
+        owner_spki_b64 = base64.b64encode(owner_spki_der).decode("ascii")
+
+        v_priv, v_der = cc.generate_p256_keypair(backend="stdlib")
+        # Host 1: enrolled pairing SPKI A1 != AndroidKeyStore TEE SPKI B1
+        _, h1_enrolled_der = cc.generate_p256_keypair(backend="stdlib")
+        h1_tee_priv, h1_tee_der = cc.generate_p256_keypair(backend="stdlib")
+        h1_enrolled_sha = hashlib.sha256(h1_enrolled_der).hexdigest()
+        h1_tee_sha = hashlib.sha256(h1_tee_der).hexdigest()
+        self.assertNotEqual(h1_enrolled_sha, h1_tee_sha)
+        h1_target_id = f"dev-android-{h1_enrolled_sha[:12]}"
+
+        # Host 2: enrolled pairing SPKI A2 != AndroidKeyStore TEE SPKI B2
+        _, h2_enrolled_der = cc.generate_p256_keypair(backend="stdlib")
+        h2_tee_priv, h2_tee_der = cc.generate_p256_keypair(backend="stdlib")
+        h2_enrolled_sha = hashlib.sha256(h2_enrolled_der).hexdigest()
+        now_ms = int(time.time() * 1000)
+
+        h1_cert = cc.issue_peer_stream_cert(
+            owner_priv_pem=owner_priv,
+            owner_spki_pem=owner_spki_pem,
+            viewer_device_spki_pem=_der_to_spki_pem(h1_tee_der),
+            host_scope="*",
+            now_ms=now_ms,
+            enrolled_device_spki_sha256=h1_enrolled_sha,
+        )
+        h2_cert = cc.issue_peer_stream_cert(
+            owner_priv_pem=owner_priv,
+            owner_spki_pem=owner_spki_pem,
+            viewer_device_spki_pem=_der_to_spki_pem(h2_tee_der),
+            host_scope="*",
+            now_ms=now_ms,
+            enrolled_device_spki_sha256=h2_enrolled_sha,
+        )
+        self.assertEqual(h1_cert.get("enrolled_device_spki_sha256"), h1_enrolled_sha)
+        self.assertEqual(h1_cert.get("viewer_device_spki_sha256"), h1_tee_sha)
+
+        # 1. Python positive: dual-key KEX succeeds & frame decrypts
+        offer, pending = cc.create_a2a_stream_kex_offer(
+            viewer_identity_priv_pem=v_priv,
+            viewer_identity_spki_pem_or_der=v_der,
+            canonical_target_host=h1_target_id,
+            backend="stdlib",
+        )
+        host_key, resp = cc.accept_a2a_stream_kex_offer(
+            offer,
+            host_identity_priv_pem=h1_tee_priv,
+            host_identity_spki_pem_or_der=h1_tee_der,
+            host_peer_cert=h1_cert,
+            verified_viewer_identity_spki_der=v_der,
+            canonical_host_id=h1_target_id,
+            backend="stdlib",
+        )
+        viewer_key = cc.complete_a2a_stream_kex_offer(
+            pending, resp, owner_spki_pem=owner_spki_pem, now_ms=now_ms, backend="stdlib"
+        )
+        self.assertEqual(host_key, viewer_key)
+        frame = cc.encrypt_stream_frame(
+            host_key,
+            b"DUAL_KEY_OK",
+            canonical_host_id=h1_target_id,
+            display_label="display-0",
+            ts_ms=now_ms + 10,
+            session_id=offer["session_id"],
+            backend="stdlib",
+        )
+        self.assertEqual(
+            cc.decrypt_stream_frame(
+                frame,
+                canonical_host_id=h1_target_id,
+                session_key=viewer_key,
+                expected_session_id=offer["session_id"],
+                backend="stdlib",
+            ),
+            b"DUAL_KEY_OK",
+        )
+
+        # 2. Python negative: cross-device substitution (target A1, host 2 responds with enrolled A2 / tee B2)
+        offer_sub, pend_sub = cc.create_a2a_stream_kex_offer(
+            viewer_identity_priv_pem=v_priv,
+            viewer_identity_spki_pem_or_der=v_der,
+            canonical_target_host=h1_target_id,
+            backend="stdlib",
+        )
+        _, resp_sub = cc.accept_a2a_stream_kex_offer(
+            offer_sub,
+            host_identity_priv_pem=h2_tee_priv,
+            host_identity_spki_pem_or_der=h2_tee_der,
+            host_peer_cert=h2_cert,
+            verified_viewer_identity_spki_der=v_der,
+            canonical_host_id=h1_target_id,
+            backend="stdlib",
+        )
+        with self.assertRaises(cc.ChaosSecurityError) as ctx_sub:
+            cc.complete_a2a_stream_kex_offer(pend_sub, resp_sub, owner_spki_pem=owner_spki_pem, now_ms=now_ms, backend="stdlib")
+        self.assertEqual(ctx_sub.exception.code, "KEX_HOST_IDENTITY_MISMATCH")
+
+        # 3. Python negative: tampered enrolled_device_spki_sha256 & stripped claim fail signature verification
+        tampered_cert = dict(h1_cert, enrolled_device_spki_sha256=h2_enrolled_sha)
+        stripped_cert = {k: v for k, v in h1_cert.items() if k != "enrolled_device_spki_sha256"}
+        for bad_cert in (tampered_cert, stripped_cert):
+            with self.assertRaises(cc.ChaosSecurityError) as ctx_bad:
+                cc.verify_peer_stream_cert(bad_cert, owner_spki_pem=owner_spki_pem, now_ms=now_ms, backend="stdlib")
+            self.assertEqual(ctx_bad.exception.code, "STREAM_CERT_INVALID")
+
+        # 4. Python negative: revoked enrolled_device_spki_sha256 fails STREAM_CERT_REVOKED
+        with self.assertRaises(cc.ChaosSecurityError) as ctx_rev:
+            cc.verify_peer_stream_cert(
+                h1_cert,
+                owner_spki_pem=owner_spki_pem,
+                revoked_spkis=[h1_enrolled_sha],
+                now_ms=now_ms,
+                backend="stdlib",
+            )
+        self.assertEqual(ctx_rev.exception.code, "STREAM_CERT_REVOKED")
+
+        # 5. JDK 17 cross-language parity for dual-key certs
+        javac = shutil.which("javac")
+        java = shutil.which("java")
+        if not javac or not java:
+            self.skipTest("JDK 17 not installed")
+
+        driver_java = r"""
+package org.automatest.chaoscontrol;
+
+import org.json.JSONObject;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.security.*;
+import java.security.spec.*;
+import java.util.*;
+
+public final class DualKeyDriver {
+    public static void main(String[] args) throws Exception {
+        Path ioDir = Paths.get(args[0]);
+        JSONObject meta = new JSONObject(Files.readString(ioDir.resolve("meta.json"), StandardCharsets.UTF_8));
+        String ownerSpkiB64 = meta.getString("owner_spki_b64");
+        long nowMs = meta.getLong("now_ms");
+        String targetId = meta.getString("h1_target_id");
+        String h1EnrolledSha = meta.getString("h1_enrolled_sha");
+        String h2EnrolledSha = meta.getString("h2_enrolled_sha");
+
+        JSONObject h1Cert = new JSONObject(Files.readString(ioDir.resolve("h1_cert.json"), StandardCharsets.UTF_8));
+        JSONObject h1CertStripped = new JSONObject(Files.readString(ioDir.resolve("h1_cert_stripped.json"), StandardCharsets.UTF_8));
+        JSONObject h2Cert = new JSONObject(Files.readString(ioDir.resolve("h2_cert.json"), StandardCharsets.UTF_8));
+        JSONObject pyFrame = new JSONObject(Files.readString(ioDir.resolve("py_frame.json"), StandardCharsets.UTF_8));
+        JSONObject pyResp = new JSONObject(Files.readString(ioDir.resolve("py_resp.json"), StandardCharsets.UTF_8));
+        JSONObject pyOffer = new JSONObject(Files.readString(ioDir.resolve("py_offer.json"), StandardCharsets.UTF_8));
+
+        KeyFactory kf = KeyFactory.getInstance("EC");
+        KeyPair vKp = new KeyPair(
+                kf.generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(meta.getString("v_spki_b64")))),
+                kf.generatePrivate(new PKCS8EncodedKeySpec(Base64.getDecoder().decode(meta.getString("v_priv_b64")))));
+        KeyPair h1TeeKp = new KeyPair(
+                kf.generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(meta.getString("h1_tee_spki_b64")))),
+                kf.generatePrivate(new PKCS8EncodedKeySpec(Base64.getDecoder().decode(meta.getString("h1_tee_priv_b64")))));
+        KeyPair h2TeeKp = new KeyPair(
+                kf.generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(meta.getString("h2_tee_spki_b64")))),
+                kf.generatePrivate(new PKCS8EncodedKeySpec(Base64.getDecoder().decode(meta.getString("h2_tee_priv_b64")))));
+
+        // Positive: Java viewer -> Java host (dual-key) -> Java viewer + decrypt
+        StreamE2eeKeyExchange.PendingOffer oPos = StreamE2eeKeyExchange.createOffer(vKp, targetId, new SecureRandom());
+        StreamE2eeKeyExchange.HostExchangeResult hPos = StreamE2eeKeyExchange.acceptOffer(
+                oPos.offerJson(), h1TeeKp, h1Cert, vKp.getPublic().getEncoded(), targetId, new SecureRandom());
+        StreamE2eeKeyExchange.SessionKey vKey = StreamE2eeKeyExchange.completeOffer(
+                oPos, hPos.responseJson, ownerSpkiB64, Collections.emptySet(), 1, nowMs);
+        byte[] iv = new byte[12];
+        new SecureRandom().nextBytes(iv);
+        byte[] aad = StreamE2eeKeyExchange.buildFrameAad(targetId, "display-0", nowMs + 5, oPos.sessionId());
+        byte[] ct = StreamE2eeKeyExchange.encryptFrame(
+                hPos.sessionKey.copyKeyBytesOrNull(), iv, "JAVA_DUAL_KEY_OK".getBytes(StandardCharsets.UTF_8), aad);
+        byte[] pt = StreamE2eeKeyExchange.decryptFrame(vKey.copyKeyBytesOrNull(), iv, ct, aad);
+        if (!"JAVA_DUAL_KEY_OK".equals(new String(pt, StandardCharsets.UTF_8))) {
+            throw new AssertionError("Java dual-key decrypted frame mismatch");
+        }
+        vKey.destroy();
+        hPos.sessionKey.destroy();
+
+        // Cross-lang sanity: Python cert canonicalization verified by Java verifyPeerStreamCertDetails
+        ChaosEnvelopeVerifier.VerifiedPeerStreamCert verified =
+                ChaosEnvelopeVerifier.verifyPeerStreamCertDetails(h1Cert, ownerSpkiB64, Collections.emptySet(), 1, nowMs);
+        if (!h1EnrolledSha.equals(verified.enrolledDeviceSpkiSha256)) {
+            throw new AssertionError("enrolledDeviceSpkiSha256 mismatch");
+        }
+        if (pyOffer == null || pyResp == null || pyFrame == null) {
+            throw new AssertionError("missing python fixture");
+        }
+
+        // Negative: cross-device substitution (target A1, host 2 with enrolled A2 / tee B2)
+        StreamE2eeKeyExchange.PendingOffer oSub = StreamE2eeKeyExchange.createOffer(vKp, targetId, new SecureRandom());
+        StreamE2eeKeyExchange.HostExchangeResult hSub = StreamE2eeKeyExchange.acceptOffer(
+                oSub.offerJson(), h2TeeKp, h2Cert, vKp.getPublic().getEncoded(), targetId, new SecureRandom());
+        try {
+            StreamE2eeKeyExchange.completeOffer(oSub, hSub.responseJson, ownerSpkiB64, Collections.emptySet(), 1, nowMs);
+            throw new AssertionError("Expected KEX_HOST_IDENTITY_MISMATCH for dual-key substitution");
+        } catch (SecurityException se) {
+            if (!se.getMessage().startsWith("KEX_HOST_IDENTITY_MISMATCH")) {
+                throw new AssertionError("Unexpected substitution error: " + se.getMessage());
+            }
+        }
+
+        // Negative: tampered enrolled_device_spki_sha256 -> STREAM_CERT_SIG_INVALID
+        JSONObject tampered = new JSONObject(h1Cert.toString());
+        tampered.put("enrolled_device_spki_sha256", h2EnrolledSha);
+        try {
+            ChaosEnvelopeVerifier.verifyPeerStreamCertDetails(tampered, ownerSpkiB64, Collections.emptySet(), 1, nowMs);
+            throw new AssertionError("Expected STREAM_CERT_SIG_INVALID on tampered enrolled_device_spki_sha256");
+        } catch (SecurityException se) {
+            if (!se.getMessage().startsWith("STREAM_CERT_SIG_INVALID")) {
+                throw new AssertionError("Unexpected tamper error: " + se.getMessage());
+            }
+        }
+
+        // Negative: stripped enrolled_device_spki_sha256 -> STREAM_CERT_SIG_INVALID
+        try {
+            ChaosEnvelopeVerifier.verifyPeerStreamCertDetails(h1CertStripped, ownerSpkiB64, Collections.emptySet(), 1, nowMs);
+            throw new AssertionError("Expected STREAM_CERT_SIG_INVALID on stripped enrolled_device_spki_sha256");
+        } catch (SecurityException se) {
+            if (!se.getMessage().startsWith("STREAM_CERT_SIG_INVALID")) {
+                throw new AssertionError("Unexpected strip error: " + se.getMessage());
+            }
+        }
+
+        // Negative: revoked enrolled_device_spki_sha256 -> STREAM_CERT_REVOKED
+        try {
+            ChaosEnvelopeVerifier.verifyPeerStreamCertDetails(
+                    h1Cert, ownerSpkiB64, Collections.singleton(h1EnrolledSha), 1, nowMs);
+            throw new AssertionError("Expected STREAM_CERT_REVOKED on revoked enrolled_device_spki_sha256");
+        } catch (SecurityException se) {
+            if (!se.getMessage().startsWith("STREAM_CERT_REVOKED")) {
+                throw new AssertionError("Unexpected revoke error: " + se.getMessage());
+            }
+        }
+        System.out.println("JAVA_DUAL_KEY_PARITY_OK");
+    }
+}
+"""
+        from cryptography.hazmat.primitives import serialization
+        v_priv_der = serialization.load_pem_private_key(v_priv.encode("ascii"), password=None).private_bytes(
+            serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        h1_tee_priv_der = serialization.load_pem_private_key(h1_tee_priv.encode("ascii"), password=None).private_bytes(
+            serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        h2_tee_priv_der = serialization.load_pem_private_key(h2_tee_priv.encode("ascii"), password=None).private_bytes(
+            serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        with tempfile.TemporaryDirectory(prefix="cc_dual_key_jdk_") as td:
+            td_path = Path(td)
+            stubs = _org_json_stubs(td_path)
+            pkg_dir = td_path / "org" / "automatest" / "chaoscontrol"
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            driver_path = pkg_dir / "DualKeyDriver.java"
+            driver_path.write_text(driver_java, encoding="utf-8")
+            (td_path / "h1_cert.json").write_text(json.dumps(h1_cert), encoding="utf-8")
+            (td_path / "h1_cert_stripped.json").write_text(json.dumps(stripped_cert), encoding="utf-8")
+            (td_path / "h2_cert.json").write_text(json.dumps(h2_cert), encoding="utf-8")
+            (td_path / "py_offer.json").write_text(json.dumps(offer), encoding="utf-8")
+            (td_path / "py_resp.json").write_text(json.dumps(resp), encoding="utf-8")
+            (td_path / "py_frame.json").write_text(json.dumps(frame), encoding="utf-8")
+            (td_path / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "owner_spki_b64": owner_spki_b64,
+                        "now_ms": now_ms,
+                        "h1_target_id": h1_target_id,
+                        "h1_enrolled_sha": h1_enrolled_sha,
+                        "h2_enrolled_sha": h2_enrolled_sha,
+                        "v_spki_b64": base64.b64encode(v_der).decode("ascii"),
+                        "v_priv_b64": base64.b64encode(v_priv_der).decode("ascii"),
+                        "h1_tee_spki_b64": base64.b64encode(h1_tee_der).decode("ascii"),
+                        "h1_tee_priv_b64": base64.b64encode(h1_tee_priv_der).decode("ascii"),
+                        "h2_tee_spki_b64": base64.b64encode(h2_tee_der).decode("ascii"),
+                        "h2_tee_priv_b64": base64.b64encode(h2_tee_priv_der).decode("ascii"),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sources = [
+                *stubs,
+                ANDROID_SRC_DIR / "SealedConfig.java",
+                ANDROID_SRC_DIR / "SwipeValidator.java",
+                ANDROID_SRC_DIR / "MobileCommandHints.java",
+                ANDROID_SRC_DIR / "ChaosEnvelopeVerifier.java",
+                ANDROID_SRC_DIR / "StreamE2eeKeyExchange.java",
+                driver_path,
+            ]
+            classes_dir = td_path / "classes"
+            classes_dir.mkdir()
+            cp = subprocess.run(
+                [javac, "--release", "17", "-d", str(classes_dir), *(str(s) for s in sources)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(cp.returncode, 0, msg=cp.stderr + cp.stdout)
+            rj = subprocess.run(
+                [java, "-cp", str(classes_dir), "org.automatest.chaoscontrol.DualKeyDriver", td],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(rj.returncode, 0, msg=rj.stderr + rj.stdout)
+            self.assertIn("JAVA_DUAL_KEY_PARITY_OK", rj.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

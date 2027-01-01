@@ -4298,6 +4298,7 @@ def issue_peer_stream_cert(
     cert_epoch: int = 1,
     now_ms: int | None = None,
     schema: str | None = None,
+    enrolled_device_spki_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Issue an owner-signed PeerStreamCapabilityCert (v1 stream-only, or v2 stream.* + explicit file.*)."""
     if isinstance(allowed_ops, (str, bytes)) or not isinstance(allowed_ops, Iterable):
@@ -4336,6 +4337,13 @@ def issue_peer_stream_cert(
         "schema": eff_schema,
         "viewer_device_spki_sha256": viewer_device_spki_sha256,
     }
+    if enrolled_device_spki_sha256 is not None:
+        if not isinstance(enrolled_device_spki_sha256, str) or not _is_hex64(enrolled_device_spki_sha256):
+            raise ChaosSecurityError(
+                "STREAM_CERT_INVALID",
+                "enrolled_device_spki_sha256 must be 64 lowercase hex chars",
+            )
+        claims["enrolled_device_spki_sha256"] = enrolled_device_spki_sha256
     sig_der = ecdsa_p256_sign(owner_priv_pem, _canonical_json_bytes(claims))
     return {
         **claims,
@@ -4424,6 +4432,16 @@ def verify_peer_stream_cert(
     if not _is_hex64(viewer_sha):
         raise ChaosSecurityError("STREAM_CERT_INVALID", "viewer_device_spki_sha256 must be 64 lowercase hex chars")
 
+    enrolled_sha: str | None = None
+    if "enrolled_device_spki_sha256" in cert:
+        raw_enrolled = cert.get("enrolled_device_spki_sha256")
+        if not isinstance(raw_enrolled, str) or not _is_hex64(raw_enrolled):
+            raise ChaosSecurityError(
+                "STREAM_CERT_INVALID",
+                "enrolled_device_spki_sha256 must be 64 lowercase hex chars",
+            )
+        enrolled_sha = raw_enrolled
+
     rev_norm: set[str] = set()
     for item in revoked_spkis:
         if not isinstance(item, str):
@@ -4436,6 +4454,8 @@ def verify_peer_stream_cert(
         rev_norm.add(pin)
     if viewer_sha in rev_norm:
         raise ChaosSecurityError("STREAM_CERT_REVOKED", "viewer_device_spki_sha256 is revoked")
+    if enrolled_sha is not None and enrolled_sha in rev_norm:
+        raise ChaosSecurityError("STREAM_CERT_REVOKED", "enrolled_device_spki_sha256 is revoked")
 
     ops_raw = cert.get("allowed_ops")
     if not isinstance(ops_raw, list):
@@ -4466,6 +4486,8 @@ def verify_peer_stream_cert(
         "schema": cert_schema,
         "viewer_device_spki_sha256": viewer_sha,
     }
+    if enrolled_sha is not None:
+        claims["enrolled_device_spki_sha256"] = enrolled_sha
     if not ecdsa_p256_verify(owner_der, _canonical_json_bytes(claims), sig_der, backend=backend):
         raise ChaosSecurityError("STREAM_CERT_INVALID", "Owner ECDSA P-256 certificate signature invalid")
     return {"ok": True, **claims}
@@ -4587,7 +4609,7 @@ def verify_peer_stream_auth(
             except ChaosSecurityError as exc:
                 raise ChaosSecurityError("STREAM_POP_REPLAYED", str(exc)) from exc
 
-    return {
+    auth_result: dict[str, Any] = {
         "ok": True,
         "viewer_device_spki_sha256": viewer_sha,
         "cert_epoch": verified_cert["cert_epoch"],
@@ -4595,6 +4617,9 @@ def verify_peer_stream_auth(
         "cmd": expected_cmd,
         "auth_mode": "peer_stream_cert_pop",
     }
+    if "enrolled_device_spki_sha256" in verified_cert:
+        auth_result["enrolled_device_spki_sha256"] = verified_cert["enrolled_device_spki_sha256"]
+    return auth_result
 
 
 # ---------------------------------------------------------------------------
@@ -4946,7 +4971,8 @@ def complete_a2a_stream_kex_offer(
 
     canonical_host = str(pending_state.get("canonical_target_host") or "")
     if canonical_host.lower().startswith("dev-android-"):
-        expected_canonical = f"dev-android-{certified_host_sha[:12]}"
+        identity_binding_sha = str(verified_host_cert.get("enrolled_device_spki_sha256") or certified_host_sha)
+        expected_canonical = f"dev-android-{identity_binding_sha[:12]}"
         if not hmac.compare_digest(expected_canonical, canonical_host.lower()):
             raise ChaosSecurityError(
                 "KEX_HOST_IDENTITY_MISMATCH",
