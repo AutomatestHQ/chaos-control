@@ -2533,8 +2533,9 @@ class DesktopRelayWsClient:
     async def _resolve_ws_auth_readiness(self) -> dict[str, Any]:
         cached = getattr(self.daemon, "_cached_ws_readiness", None)
         wait_cap = min(2.0, max(0.25, float(self.auth_timeout_s) * 0.2))
+        loop = asyncio.get_running_loop()
         inflight = getattr(self, "_inflight_readiness_task", None)
-        if inflight is None or inflight.done():
+        if inflight is None or inflight.done() or inflight.get_loop() is not loop:
             inflight = asyncio.ensure_future(
                 self.daemon._run_on_exec_thread(self.daemon.executor.get_readiness)
             )
@@ -2662,18 +2663,25 @@ class DesktopRelayWsClient:
             with self.daemon._state_lock:
                 cur_nick = self.daemon.nickname
             if eff_nick and eff_nick != cur_nick:
+                bg_tasks = getattr(self, "_deferred_sync_tasks", None)
+                if bg_tasks is None:
+                    bg_tasks = set()
+                    self._deferred_sync_tasks = bg_tasks
                 nick_task = asyncio.create_task(
                     asyncio.to_thread(self.daemon.update_local_nickname, eff_nick)
                 )
+                bg_tasks.add(nick_task)
+
+                def _finish_nick_sync(t: asyncio.Task[Any]) -> None:
+                    bg_tasks.discard(t)
+                    if not t.cancelled() and t.exception() is not None:
+                        _log_diag("ws_auth_nickname_sync_failed", t.exception())
+
+                nick_task.add_done_callback(_finish_nick_sync)
                 try:
                     await asyncio.wait_for(asyncio.shield(nick_task), timeout=2.0)
                 except asyncio.TimeoutError as exc:
                     _log_diag("ws_auth_nickname_sync_deferred", exc)
-                    nick_task.add_done_callback(
-                        lambda t: _log_diag("ws_auth_nickname_sync_failed", t.exception())
-                        if not t.cancelled() and t.exception() is not None
-                        else None
-                    )
             self._relay_device_id = (
                 str(auth_resp.get("device_id") or "").strip()
                 or f"slot:desktop:{eff_nick or self.daemon.nickname}"

@@ -153,6 +153,16 @@ class PrivateBundlePresealHookTest(unittest.TestCase):
             self.assertEqual(ctx_bidi.exception.code, "BUNDLE_SKILL_EVAL_FAILED")
             self.assertIn("UTS39_ZERO_WIDTH", str(ctx_bidi.exception))
 
+            # Quoted/case-variant frontmatter description key must still be caught by QUOTED_DESC
+            self.assertEqual(
+                hook._extract_description_from_skill_md('---\n"Description" : "Quoted"\n---\n# Body\n'),
+                '"Quoted"',
+            )
+            self.assertEqual(
+                hook._extract_description_from_skill_md('---\nname: unclosed\ndescription: "Body"\n'),
+                "",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

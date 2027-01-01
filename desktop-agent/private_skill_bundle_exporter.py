@@ -678,7 +678,12 @@ def _discover_skill_dirs(repo_dir: Path) -> list[Path]:
     return skill_dirs
 
 
-def _export_single_skill(repo_dir: Path, skill_dir: Path) -> dict[str, Any]:
+def _export_single_skill(
+    repo_dir: Path,
+    skill_dir: Path,
+    *,
+    raw_skill_markdowns: dict[str, str] | None = None,
+) -> dict[str, Any]:
     rel_dir = skill_dir.relative_to(repo_dir).as_posix()
     fallback_name = skill_dir.name if rel_dir != "." else repo_dir.name
     entry_count = 0
@@ -747,6 +752,8 @@ def _export_single_skill(repo_dir: Path, skill_dir: Path) -> dict[str, Any]:
             audit_content_for_secrets(text, f"{rel_dir}/{rel_file}")
             if rel_file == "SKILL.md":
                 norm_rel = rel_file
+                if raw_skill_markdowns is not None:
+                    raw_skill_markdowns[rel_dir.strip("/")] = text
                 skill_name = _extract_normalized_name(text, fallback_name)
                 norm_text = normalize_skill_markdown(text, fallback_name)
             else:
@@ -1001,17 +1008,13 @@ def export_skill_bundle(
         baseline_tree_sha = baseline_tree_shas.get(slug)
 
         skill_dirs = _discover_skill_dirs(repo_path)
-        exported_skills = [_export_single_skill(repo_path, sdir) for sdir in skill_dirs]
+        raw_skill_markdowns: dict[str, str] | None = {} if verify_preseal else None
+        exported_skills = [
+            _export_single_skill(repo_path, sdir, raw_skill_markdowns=raw_skill_markdowns)
+            for sdir in skill_dirs
+        ]
 
         if verify_preseal:
-            raw_skill_markdowns: dict[str, str] = {}
-            for sdir, skill in zip(skill_dirs, exported_skills):
-                raw_md_bytes = _open_read_nofollow_regular(
-                    sdir / "SKILL.md",
-                    MAX_FILE_BYTES,
-                    repo_dir=repo_path,
-                )
-                raw_skill_markdowns[str(skill.get("rel_dir") or "").strip().strip("/")] = raw_md_bytes.decode("utf-8")
             preseal_bundle = private_bundle_preseal_hook.build_preseal_bundle_from_export(
                 exported_skills,
                 target_nickname=target_nickname,

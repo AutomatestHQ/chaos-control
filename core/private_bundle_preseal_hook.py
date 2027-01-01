@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Mapping, Sequence
 
 from core import skill_evaluator_bundle_guard as guard
@@ -17,15 +18,26 @@ REQUIRED_PRIVATE_REPO_SKILLS: dict[str, tuple[str, ...]] = {
 }
 
 
+_FM_DESC_RE = re.compile(r"""^["']?description["']?\s*:(.*)$""", re.IGNORECASE)
+
+
 def _extract_description_from_skill_md(skill_md: str) -> str:
     lines = skill_md.splitlines()
     if len(lines) < 3 or lines[0].strip() != "---":
         return ""
-    for line in lines[1:]:
-        if line.strip() == "---":
+    end_idx = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end_idx = idx
             break
-        if line.startswith("description:"):
-            return line.split(":", 1)[1].strip()
+    if end_idx is None:
+        return ""
+    for line in lines[1:end_idx]:
+        if line[:1].isspace():
+            continue
+        match = _FM_DESC_RE.match(line)
+        if match:
+            return match.group(1).strip()
     return ""
 
 

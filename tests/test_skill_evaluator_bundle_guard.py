@@ -34,6 +34,12 @@ class SkillEvaluatorBundleGuardTest(unittest.TestCase):
         errs = guard.validate_skill_sync_bundle(b)
         self.assertTrue(any(e.startswith("ARCHIVE_OVERFLOW:") for e in errs))
         self.assertIn("DUPLICATE_ENTRY:dup", errs)
+        b_ci = self._base()
+        b_ci["entries"] = [
+            {"name": "My-Skill", "description": "d1", "content": "c1"},
+            {"name": "my-skill", "description": "d2", "content": "c2"},
+        ]
+        self.assertIn("DUPLICATE_ENTRY:my-skill", guard.validate_skill_sync_bundle(b_ci))
 
     def test_quoted_desc_block_scalar_dup_yaml_zero_width_and_credential_scrub(self) -> None:
         # Construct test token dynamically so static CWE-798 scanners never self-match.
@@ -56,6 +62,11 @@ class SkillEvaluatorBundleGuardTest(unittest.TestCase):
                 "content": "# Clean",
                 "extra_contents": ["helper script\u2066"],
             },
+            {
+                "name": "rlm-mark",
+                "description": "Clean\u200fdescription",
+                "content": "# Clean",
+            },
         ]
         errs = guard.validate_skill_sync_bundle(b)
         self.assertIn("QUOTED_DESC:bad", errs)
@@ -65,6 +76,7 @@ class SkillEvaluatorBundleGuardTest(unittest.TestCase):
         self.assertIn("BLOCK_SCALAR_DESC:folded", errs)
         self.assertIn("UTS39_ZERO_WIDTH:folded", errs)
         self.assertIn("UTS39_ZERO_WIDTH:extra-bidi", errs)
+        self.assertIn("UTS39_ZERO_WIDTH:rlm-mark", errs)
 
         scrubbed = guard.scrub_unicode_and_pii(f"hi\u200b {synthetic_pat}\U000e0001")
         self.assertNotIn("\u200b", scrubbed)
@@ -83,6 +95,7 @@ class SkillEvaluatorBundleGuardTest(unittest.TestCase):
         cmd = guard.build_rootless_bwrap_eval_cmd("run_eval.py")
         self.assertEqual(cmd[0], "bwrap")
         self.assertIn("--unshare-net", cmd)
+        self.assertIn("--new-session", cmd)
         self.assertIn("--die-with-parent", cmd)
         self.assertIn("--", cmd)
 
@@ -93,6 +106,9 @@ class SkillEvaluatorBundleGuardTest(unittest.TestCase):
         self.assertEqual(spec["vram_ceiling_mib"], 4740)
         self.assertEqual(spec["max_approvals"], 1)
 
+        for bad_wd in ("/", "/tmp", "/etc/ssh", "/root/.ssh", "/proc/self", "/usr/bin"):
+            with self.assertRaises(ValueError, msg=f"Expected blocked workdir: {bad_wd}"):
+                guard.build_rootless_bwrap_eval_cmd("run_eval.py", workdir=bad_wd)
         with self.assertRaises(ValueError):
             guard.build_rootless_bwrap_eval_cmd("../escape.py")
         with self.assertRaises(ValueError):
@@ -100,9 +116,7 @@ class SkillEvaluatorBundleGuardTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             guard.build_rootless_bwrap_eval_cmd("--flag-inject")
         with self.assertRaises(ValueError):
-            guard.build_rootless_bwrap_eval_cmd("run_eval.py", workdir="/")
-        with self.assertRaises(ValueError):
-            guard.build_rootless_bwrap_eval_cmd("run_eval.py", workdir="/tmp")
+            guard.build_rootless_bwrap_eval_cmd("run_eval.py\n--evil")
         with self.assertRaises(ValueError):
             guard.build_rootless_bwrap_eval_spec("run_eval.py", vram_ceiling_mib=5000)
         with self.assertRaises(ValueError):

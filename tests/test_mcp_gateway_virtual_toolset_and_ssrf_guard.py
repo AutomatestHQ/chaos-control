@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core import mcp_gateway_virtual_toolset_and_ssrf_guard as guard  # noqa: E402
+from core import version as core_version  # noqa: E402
 
 
 class TestMcpGatewayGuard(unittest.TestCase):
@@ -114,6 +115,19 @@ class TestMcpGatewayGuard(unittest.TestCase):
                 expires_at_ms=20000,
                 now_ms=10000,
             )
+        # Rejected Authorization must NOT have consumed cache slot for jti-4; duplicate auth headers rejected
+        with self.assertRaises(ValueError):
+            g.build_upstream_headers(
+                incoming_headers={"Authorization": "Bearer ok1", "authorization": "Bearer ok2"},
+                propagate_identity=True,
+                jti="jti-4",
+                expires_at_ms=20000,
+                now_ms=10000,
+            )
+        g.build_upstream_headers(incoming_headers={}, jti="jti-4", expires_at_ms=20000, now_ms=10000)
+        # Default now_ms=None must reject expired low-timestamp tokens (no epoch-threshold bypass)
+        with self.assertRaises(ValueError):
+            g.build_upstream_headers(incoming_headers={}, jti="jti-ancient", expires_at_ms=1)
 
     def test_virtual_toolset_locks_constants_and_aliases(self) -> None:
         res = guard.compose_virtual_toolset(
@@ -121,13 +135,15 @@ class TestMcpGatewayGuard(unittest.TestCase):
             requested_tools=["shaft.list_toolsets", "shaft.list_toolsets", "blocked.tool"],
             allowed_tools=["shaft.list_toolsets"],
         )
-        self.assertEqual(res["app_version"], "4.0.3")
-        self.assertEqual(res["app_version_code"], 38)
+        self.assertEqual(res["app_version"], core_version.APP_VERSION)
+        self.assertEqual(res["app_version_code"], core_version.APP_VERSION_CODE)
         self.assertEqual(res["max_approvals"], 1)
         self.assertEqual(res["target_alias"], "desktop")
         self.assertEqual(res["tools"], ["shaft.list_toolsets"])
         with self.assertRaises(ValueError):
             guard.compose_virtual_toolset(target_alias="legacy-alias", requested_tools=[], allowed_tools=[])
+        with self.assertRaises(ValueError):
+            guard.compose_virtual_toolset(target_alias="desktop", requested_tools="shaft.list_toolsets", allowed_tools=["shaft.list_toolsets"])  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

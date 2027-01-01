@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import math
 import re
+import unicodedata
 import urllib.parse
 from typing import Any, Sequence
 
@@ -19,9 +20,10 @@ _BLOCKED_FLAG_TOKENS: tuple[str, ...] = (
     "wss://",
 )
 _NPX_TOKEN_RE = re.compile(
-    r"(?:^|[\s'\"=/\\])npx(?:\.(?:cmd|exe))?(?:$|[\s@/'\"\\])",
+    r"(?:^|[\s'\"=/\\;|&`$()])npx(?:\.(?:cmd|exe|bat|ps1))?(?:$|[\s@/'\"\\;|&`$()])",
     re.IGNORECASE,
 )
+_ASCII_HOST_RE = re.compile(r"^[a-z0-9.\-:]+$")
 _DENIED_EXACT_HOSTS = frozenset(
     {
         "169.254.169.254",
@@ -156,14 +158,31 @@ def validate_extraction_target(
         raise ValueError(f"Invalid URL port: {exc}") from exc
     if port is not None and not (1 <= port <= 65535):
         raise ValueError(f"Blocked out-of-range URL port: {port}")
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
+    raw_host = (parsed.hostname or "").strip()
+    if not raw_host:
         raise ValueError("Missing hostname")
+    nfkc_host = unicodedata.normalize("NFKC", raw_host).strip().lower()
+    if not nfkc_host:
+        raise ValueError("Missing hostname")
+    if ":" in nfkc_host:
+        host = nfkc_host.rstrip(".")
+    else:
+        try:
+            host = nfkc_host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError as exc:
+            raise ValueError(f"Blocked invalid IDNA hostname: {raw_host!r}") from exc
+    if not host or not _ASCII_HOST_RE.fullmatch(host):
+        raise ValueError(f"Blocked non-ASCII or malformed hostname: {raw_host!r}")
     if host in _DENIED_EXACT_HOSTS or host.endswith(_DENIED_HOST_SUFFIXES):
         raise ValueError(f"Blocked cloud metadata or local host: {host}")
     _check_ip_target(host, allow_rfc1918=allow_rfc1918)
 
-    arg_list = [str(a) for a in args]
+    arg_list: list[str] = []
+    for a in args:
+        s = str(a)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s):
+            raise ValueError("Blocked control or NUL character in extraction args")
+        arg_list.append(s)
     joined = " ".join(arg_list).lower()
     for flag in _BLOCKED_FLAG_TOKENS:
         if flag in joined:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import threading
 import time
 import urllib.parse
 from collections import OrderedDict
@@ -26,8 +27,6 @@ SIIT_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
 NAT64_WELL_KNOWN = ipaddress.IPv6Network("64:ff9b::/96")
 NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 IPV4_COMPAT_NET = ipaddress.IPv6Network("::/96")
-
-_EPOCH_MS_THRESHOLD = 1_000_000_000_000
 
 
 def _has_control_or_nul(value: str) -> bool:
@@ -146,6 +145,7 @@ class IdentityAndJtiGuard:
             raise ValueError(f"max_entries must be a positive int: {max_entries!r}")
         self._max_entries = max_entries
         self._seen: OrderedDict[str, int] = OrderedDict()
+        self._lock = threading.Lock()
 
     def build_upstream_headers(
         self,
@@ -162,34 +162,39 @@ class IdentityAndJtiGuard:
         if isinstance(expires_at_ms, bool) or not isinstance(expires_at_ms, int) or expires_at_ms <= 0:
             raise ValueError(f"Invalid expires_at_ms: {expires_at_ms!r}")
 
-        effective_now_ms: int | None = now_ms
-        if effective_now_ms is not None:
-            if isinstance(effective_now_ms, bool) or not isinstance(effective_now_ms, int):
-                raise ValueError(f"Invalid now_ms: {effective_now_ms!r}")
-        elif expires_at_ms >= _EPOCH_MS_THRESHOLD:
+        if now_ms is not None:
+            if isinstance(now_ms, bool) or not isinstance(now_ms, int):
+                raise ValueError(f"Invalid now_ms: {now_ms!r}")
+            effective_now_ms = now_ms
+        else:
             effective_now_ms = int(time.time() * 1000)
 
-        if effective_now_ms is not None:
+        if expires_at_ms <= effective_now_ms:
+            raise ValueError(f"Expired JTI rejected (CWE-294): {norm_jti}")
+
+        auth_values: list[str] = []
+        if propagate_identity:
+            for k, v in incoming_headers.items():
+                if isinstance(k, str) and k.lower() == "authorization":
+                    if not isinstance(v, str) or _has_control_or_nul(v):
+                        raise ValueError("Unsafe Authorization header value rejected")
+                    auth_values.append(v)
+            if len(auth_values) > 1:
+                raise ValueError("Duplicate Authorization headers rejected")
+
+        with self._lock:
             expired = [k for k, exp in self._seen.items() if exp <= effective_now_ms]
             for k in expired:
                 self._seen.pop(k, None)
-            if expires_at_ms <= effective_now_ms:
-                raise ValueError(f"Expired JTI rejected (CWE-294): {norm_jti}")
-
-        if norm_jti in self._seen:
-            raise ValueError(f"JTI replay rejected (CWE-294): {norm_jti}")
-        if len(self._seen) >= self._max_entries:
-            raise ValueError("JTI replay cache full (CWE-294)")
-        self._seen[norm_jti] = expires_at_ms
+            if norm_jti in self._seen:
+                raise ValueError(f"JTI replay rejected (CWE-294): {norm_jti}")
+            if len(self._seen) >= self._max_entries:
+                raise ValueError("JTI replay cache full (CWE-294)")
+            self._seen[norm_jti] = expires_at_ms
 
         out: dict[str, str] = {"X-Request-JTI": norm_jti}
-        if propagate_identity:
-            for k, v in incoming_headers.items():
-                if k.lower() == "authorization":
-                    if not isinstance(v, str) or _has_control_or_nul(v):
-                        raise ValueError("Unsafe Authorization header value rejected")
-                    out["Authorization"] = v
-                    break
+        if auth_values:
+            out["Authorization"] = auth_values[0]
         return out
 
 
@@ -200,6 +205,8 @@ def compose_virtual_toolset(
     allowed_tools: Sequence[str],
 ) -> dict[str, object]:
     """Lock APP_VERSION=4.0.3, APP_VERSION_CODE=38, MAX_APPROVALS=1, canonical device aliases."""
+    if isinstance(requested_tools, (str, bytes)) or isinstance(allowed_tools, (str, bytes)):
+        raise ValueError("requested_tools and allowed_tools must be sequences of tool names, not str/bytes")
     norm_alias = target_alias.strip().lower() if isinstance(target_alias, str) else ""
     if norm_alias not in CANONICAL_DEVICE_ALIASES:
         raise ValueError(f"Unsupported device alias: {target_alias!r}")

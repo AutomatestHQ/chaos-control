@@ -29,6 +29,10 @@ class TestCdpExtractorGuard(unittest.TestCase):
             "http://printer.local/",
             "http://169.254.169.254\\latest/meta-data/",
             "https://example.com\r\nX-Injected: 1",
+            "http://169\u3002254\u3002169\u3002254/latest/meta-data/",
+            "http://\uff11\uff16\uff19.\uff12\uff15\uff14.\uff11\uff16\uff19.\uff12\uff15\uff14/",
+            "http://\u24db\u24de\u24d2\u24d0\u24db\u24d7\u24de\u24e2\u24e3:9222/json",
+            "http://metadata\u3002cloud\u3002internal/",
         ):
             with self.assertRaises(ValueError, msg=f"Expected blocked: {bad_url}"):
                 guard.validate_extraction_target(bad_url)
@@ -70,6 +74,11 @@ class TestCdpExtractorGuard(unittest.TestCase):
             ["/usr/bin/npx", "evil-pkg"],
             ["./npx"],
             ["npx.cmd"],
+            ["npx.bat"],
+            ["sh", "-c", "echo;npx"],
+            ["$(npx)"],
+            ["npx&&id"],
+            ["npx\x00"],
             ["--remote-debugging-address=0.0.0.0"],
             ["--remote-debugging-address", "0.0.0.0"],
             ["--remote-debugging-address=::"],

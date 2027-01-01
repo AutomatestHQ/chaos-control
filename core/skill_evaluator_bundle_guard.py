@@ -15,7 +15,7 @@ MAX_APPROVALS = 1
 DEFAULT_LOOPBACK_PORTS: tuple[int, ...] = (18080, 18083)
 
 _ZERO_WIDTH_BIDI_TAG_RE = re.compile(
-    r"[\u200b\u200c\u200d\ufeff\u2060\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]"
+    r"[\u061c\u200b\u200c\u200d\u200e\u200f\ufeff\u2060\u202a-\u202e\u2066-\u2069\U000e0000-\U000e007f]"
 )
 # Constructed via concatenation so static CWE-798 scanners never self-match this guard.
 _CREDENTIAL_TOKEN_RE = re.compile(
@@ -43,8 +43,8 @@ _CREDENTIAL_TOKEN_RE = re.compile(
 )
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][0-9]*[+-]?(?:[ \t]*(?:#.*)?)?(?:\r?\n|$)")
 _FM_KEY_RE = re.compile(r"""^["']?([A-Za-z0-9_-]+)["']?\s*:""")
-_FORBIDDEN_WORKDIR_ROOTS = frozenset(
-    {"/", "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64", "/var", "/proc", "/sys", "/dev", "/root", "/boot"}
+_FORBIDDEN_TOP_LEVEL_SEGMENTS = frozenset(
+    {"usr", "etc", "bin", "sbin", "lib", "lib64", "var", "proc", "sys", "dev", "root", "boot"}
 )
 
 
@@ -111,11 +111,13 @@ def validate_skill_sync_bundle(
             errors.append("BAD_ENTRY_ITEM")
             continue
         key = str(item.get("name", ""))
-        if not key.strip():
+        norm_key = key.strip().lower()
+        if not norm_key:
             errors.append("EMPTY_ENTRY_NAME")
-        if key in seen_keys:
+        if norm_key and norm_key in seen_keys:
             errors.append(f"DUPLICATE_ENTRY:{key}")
-        seen_keys.add(key)
+        if norm_key:
+            seen_keys.add(norm_key)
         desc = str(item.get("description", ""))
         stripped_desc = desc.strip()
         if len(stripped_desc) >= 2 and stripped_desc[0] == stripped_desc[-1] and stripped_desc[0] in ("'", '"'):
@@ -159,7 +161,7 @@ def _validate_eval_path_token(
     require_abs: bool = False,
     forbid_abs: bool = False,
 ) -> str:
-    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+    if not isinstance(raw, str) or not raw.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
         raise ValueError(f"Invalid {label}: {raw!r}")
     val = raw.strip()
     if val.startswith("-"):
@@ -178,13 +180,17 @@ def build_rootless_bwrap_eval_cmd(eval_script: str, *, workdir: str = "/tmp/eval
     """Construct rootless zero-network bwrap command for Tier-3 skill eval."""
     safe_script = _validate_eval_path_token(eval_script, "eval_script", forbid_abs=True)
     safe_workdir = _validate_eval_path_token(workdir, "workdir", require_abs=True)
-    norm_wd = str(Path(safe_workdir))
-    if norm_wd in _FORBIDDEN_WORKDIR_ROOTS or len(Path(norm_wd).parts) < 3:
-        raise ValueError(f"Refusing broad or system-root workdir: {safe_workdir!r}")
+    wd_path = Path(safe_workdir)
+    norm_wd = str(wd_path)
+    parts = wd_path.parts
+    is_var_tmp_sub = len(parts) >= 4 and parts[1] == "var" and parts[2] == "tmp"
+    if len(parts) < 3 or (parts[1] in _FORBIDDEN_TOP_LEVEL_SEGMENTS and not is_var_tmp_sub):
+        raise ValueError(f"Refusing broad or sensitive system workdir: {safe_workdir!r}")
     return [
         "bwrap",
         "--unshare-net",
         "--unshare-pid",
+        "--new-session",
         "--die-with-parent",
         "--ro-bind",
         "/usr",
