@@ -588,7 +588,9 @@ class TestPdca2Issue422FileTransferWss(unittest.TestCase):
                         "ft-revoked",
                     )
                     self.assertFalse(revoked_resp["payload"].get("ok"), revoked_resp)
-                    self.assertEqual(revoked_resp["payload"].get("error_code"), "E2EE_REQUIRED")
+                    # Dual-key enrolled_device_spki_sha256 binding rejects revoked enrolled devices immediately
+                    # during cert verification instead of falling through to E2EE_REQUIRED.
+                    self.assertEqual(revoked_resp["payload"].get("error_code"), "STREAM_CERT_REVOKED")
                 finally:
                     if mob_writer is not None:
                         mob_writer.close()
