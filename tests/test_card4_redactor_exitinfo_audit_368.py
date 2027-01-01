@@ -982,9 +982,9 @@ public class TestDiagFsHarness {
             "STATE_SEEN_EXIT_KEYS",
         ):
             self.assertIn(token, ma)
-        # Ensure Card 4 overflow does not add an AlertDialog.
+        # Ensure Card 4 overflow does not add an AlertDialog (3 themed sheets: Pair, Peer/Mirror, Fleet Updater #438).
         self.assertEqual(ma.count("new AlertDialog.Builder("), 1)
-        self.assertEqual(ma.count("newThemedDialogBuilder(p)"), 2)
+        self.assertEqual(ma.count("newThemedDialogBuilder(p)"), 3)
 
 
 if __name__ == "__main__":

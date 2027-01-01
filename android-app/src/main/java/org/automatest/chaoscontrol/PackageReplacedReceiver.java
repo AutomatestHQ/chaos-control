@@ -186,12 +186,50 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
         }
     }
 
+    private static boolean fleetIsActiveInstallSession(int sessionId) {
+        try {
+            Class<?> cls = Class.forName("org.automatest.chaoscontrol.FleetAppUpdater");
+            Object res = cls.getMethod("isActiveInstallSession", int.class).invoke(null, sessionId);
+            return Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean fleetDispatchConfirmToForeground(int sessionId, Intent confirm) {
+        try {
+            Class<?> cls = Class.forName("org.automatest.chaoscontrol.FleetAppUpdater");
+            Object res = cls.getMethod("dispatchConfirmIntentToForeground", int.class, Object.class)
+                    .invoke(null, sessionId, confirm);
+            return Boolean.TRUE.equals(res);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void fleetStorePendingConfirm(int sessionId, Intent confirm) {
+        try {
+            Class<?> cls = Class.forName("org.automatest.chaoscontrol.FleetAppUpdater");
+            cls.getMethod("storePendingConfirmIntent", int.class, Object.class).invoke(null, sessionId, confirm);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void fleetCompleteActiveInstallSession(int sessionId, boolean succeeded) {
+        try {
+            Class<?> cls = Class.forName("org.automatest.chaoscontrol.FleetAppUpdater");
+            cls.getMethod("completeActiveInstallSession", int.class, boolean.class)
+                    .invoke(null, sessionId, succeeded);
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void handleFleetInstallStatus(Context context, Intent intent) {
         try {
             int sessionId = (int) Intent.class
                     .getMethod("getIntExtra", String.class, int.class)
                     .invoke(intent, EXTRA_SESSION_ID, -1);
-            if (!FleetAppUpdater.isActiveInstallSession(sessionId)) {
+            if (!fleetIsActiveInstallSession(sessionId)) {
                 Log.w(TAG, "Ignoring untracked Fleet PackageInstaller callback");
                 return;
             }
@@ -206,22 +244,22 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
                     Intent confirm = (Intent) rawConfirm;
                     if (!isSystemConfirmIntent(context, confirm)) {
                         Log.w(TAG, "Refusing non-system PackageInstaller confirmation intent");
-                        FleetAppUpdater.completeActiveInstallSession(sessionId, false);
+                        fleetCompleteActiveInstallSession(sessionId, false);
                         return;
                     }
-                    if (!FleetAppUpdater.dispatchConfirmIntentToForeground(sessionId, confirm)) {
+                    if (!fleetDispatchConfirmToForeground(sessionId, confirm)) {
                         // Android 15 BAL-safe: defer confirmation until MainActivity resumes in foreground.
-                        FleetAppUpdater.storePendingConfirmIntent(sessionId, confirm);
+                        fleetStorePendingConfirm(sessionId, confirm);
                     }
                 } else {
                     Log.w(TAG, "Missing confirmation intent in PackageInstaller callback");
-                    FleetAppUpdater.completeActiveInstallSession(sessionId, false);
+                    fleetCompleteActiveInstallSession(sessionId, false);
                 }
             } else if (status == STATUS_SUCCESS) {
-                FleetAppUpdater.completeActiveInstallSession(sessionId, true);
+                fleetCompleteActiveInstallSession(sessionId, true);
             } else {
                 Log.w(TAG, "Fleet PackageInstaller status=" + status);
-                FleetAppUpdater.completeActiveInstallSession(sessionId, false);
+                fleetCompleteActiveInstallSession(sessionId, false);
             }
         } catch (Throwable exc) {
             Log.w(TAG, "Fleet install callback skipped: " + exc.getClass().getSimpleName());
