@@ -1332,7 +1332,7 @@ class ShaftMcpClient:
         )
 
     def readiness_snapshot(self) -> dict[str, Any]:
-        names = [k.lower() for k in self._tools_map.keys()]
+        names = [k.lower() for k in list(self._tools_map.keys())]
         oculix_ready = bool(self._connected and any(h in n for n in names for h in _OCULIX_HINTS))
         live_browser_ready = bool(self._connected and any(h in n for n in names for h in _BROWSER_ATTACH_HINTS))
         wayland_ready = bool(self._read_wayland_restore_token())

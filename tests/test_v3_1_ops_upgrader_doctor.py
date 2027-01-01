@@ -98,6 +98,8 @@ class DesktopUpgraderAndBundleTests(unittest.TestCase):
             bin_dir = tmp / "bin"
             env = dict(os.environ)
             env["HOME"] = str(fake_home)
+            env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
+            env["CHAOS_SKIP_SYSTEMCTL"] = "1"
 
             # Assert upgrade-desktop.sh contains zero systemctl/tmux/--delete commands in code lines
             code_lines = "\n".join(
@@ -1145,6 +1147,8 @@ class BusPermissionsRenameAndVersionAlignmentTests(unittest.TestCase):
             fake_home.mkdir()
             env = dict(os.environ)
             env["HOME"] = str(fake_home)
+            env["XDG_CONFIG_HOME"] = str(fake_home / ".config")
+            env["CHAOS_SKIP_SYSTEMCTL"] = "1"
 
             # 1. Symlink intermediate directory is refused without writing outside $DEST
             dest_sym_dir = tmp / "dest_sym_dir"

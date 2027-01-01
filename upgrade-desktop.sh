@@ -577,19 +577,20 @@ if [[ -f "$DEST/desktop-agent/install_service.py" ]]; then
       echo "[WARN] Daemon venv provisioning skipped or incomplete at \"$DEST/venv\" (continuing with existing interpreter): ${VENV_ERR//$'\n'/ }" >&2
     fi
   fi
-  if [[ -f "${HOME}/.config/systemd/user/chaos-control-desktop.service" && ! -L "${HOME}/.config/systemd/user/chaos-control-desktop.service" ]]; then
+  UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+  if [[ -f "${UNIT_DIR}/chaos-control-desktop.service" && ! -L "${UNIT_DIR}/chaos-control-desktop.service" ]]; then
     if ! UNIT_ERR="$(PYTHONDONTWRITEBYTECODE=1 python3 -B "$DEST/desktop-agent/install_service.py" --refresh-installed-unit --install-home "$DEST" 2>&1 >/dev/null)"; then
       echo "[WARN] Failed to refresh existing chaos-control-desktop.service unit: ${UNIT_ERR//$'\n'/ }" >&2
     fi
   fi
-  if [[ -f "${HOME}/.config/systemd/user/chaos-control-relay.service" && ! -L "${HOME}/.config/systemd/user/chaos-control-relay.service" ]] && grep -qxF "# X-ChaosControl-Managed: v4" "${HOME}/.config/systemd/user/chaos-control-relay.service" 2>/dev/null; then
+  if [[ -f "${UNIT_DIR}/chaos-control-relay.service" && ! -L "${UNIT_DIR}/chaos-control-relay.service" ]] && grep -qxF "# X-ChaosControl-Managed: v4" "${UNIT_DIR}/chaos-control-relay.service" 2>/dev/null; then
     if ! RELAY_EN_ERR="$(PYTHONDONTWRITEBYTECODE=1 python3 -B "$DEST/desktop-agent/install_service.py" --enable-relay-unit --install-home "$DEST" 2>&1 >/dev/null)"; then
       echo "[WARN] Failed to enable v4-managed chaos-control-relay.service unit: ${RELAY_EN_ERR//$'\n'/ }" >&2
     fi
   fi
 fi
 
-LEGACY_UNIT_DIR="${HOME}/.config/systemd/user"
+LEGACY_UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
 for legacy_unit in chaos-control.service chaos-control-relay.service chaos-control-tunnel.service; do
   unit_path="${LEGACY_UNIT_DIR}/${legacy_unit}"
   if [[ -e "${unit_path}" || -L "${unit_path}" ]]; then

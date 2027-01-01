@@ -2536,8 +2536,9 @@ class DesktopRelayWsClient:
         loop = asyncio.get_running_loop()
         inflight = getattr(self, "_inflight_readiness_task", None)
         if inflight is None or inflight.done() or inflight.get_loop() is not loop:
+            runner = getattr(self.daemon, "_run_on_readiness_thread", None) or self.daemon._run_on_exec_thread
             inflight = asyncio.ensure_future(
-                self.daemon._run_on_exec_thread(self.daemon.executor.get_readiness)
+                runner(self.daemon.executor.get_readiness)
             )
             self._inflight_readiness_task = inflight
 
@@ -3425,6 +3426,7 @@ class StandaloneDesktopDaemon:
         self._session_index: Any = None
         self._session_index_path: Path | None = None
         self._exec_pool_closed: bool = False
+        self._readiness_pool_closed: bool = False
         self._gc_cycle_count: int = 0
         self._heartbeat_history: collections.deque[dict[str, Any]] = collections.deque(
             maxlen=_MAX_HEARTBEAT_HISTORY
@@ -3478,6 +3480,10 @@ class StandaloneDesktopDaemon:
         self._exec_pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="chaos-desk-exec",
+        )
+        self._readiness_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="chaos-desk-ready",
         )
         if not self.relay_url and self.relay_ws_url:
             parsed_ws = urllib.parse.urlsplit(self.relay_ws_url)
@@ -4178,6 +4184,12 @@ class StandaloneDesktopDaemon:
                 self._exec_pool.shutdown(wait=False, cancel_futures=True)
             except Exception as exc:
                 _log_diag("exec_pool_shutdown", exc)
+        if not self._readiness_pool_closed:
+            self._readiness_pool_closed = True
+            try:
+                self._readiness_pool.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:
+                _log_diag("readiness_pool_shutdown", exc)
 
     def _touch_heartbeat_safe(self) -> None:
         with self._state_lock:
@@ -4189,6 +4201,10 @@ class StandaloneDesktopDaemon:
     async def _run_on_exec_thread(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._exec_pool, lambda: fn(*args, **kwargs))
+
+    async def _run_on_readiness_thread(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._readiness_pool, lambda: fn(*args, **kwargs))
 
     def update_local_nickname(self, new_nickname: str) -> str:
         clean_new = validate_nickname(new_nickname)
@@ -4718,6 +4734,7 @@ class StandaloneDesktopDaemon:
                 self.close_clients()
             finally:
                 self._exec_pool.shutdown(wait=False, cancel_futures=True)
+                self._readiness_pool.shutdown(wait=False, cancel_futures=True)
 
     def serve_forever(self, poll_interval_s: float = 2.0) -> None:
         if self._effective_initial_ws_url() and len(self.relay_secret) >= 16:

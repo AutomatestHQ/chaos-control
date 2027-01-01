@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from typing import Any
 import zipfile
 
@@ -620,6 +621,37 @@ def publish_flat_drive(
     }
 
 
+def _ephemeral_temp_roots() -> tuple[Path, ...]:
+    roots: list[Path] = []
+    candidates: list[str] = [tempfile.gettempdir()]
+    env_tmp = str(os.environ.get("TMPDIR") or "").strip()
+    if env_tmp:
+        candidates.append(env_tmp)
+    if os.name == "posix":
+        candidates.extend(["/tmp", "/var/tmp", "/private/tmp"])
+    seen: set[Path] = set()
+    for raw in candidates:
+        try:
+            resolved = Path(raw).expanduser().resolve()
+        except OSError:
+            continue
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _is_ephemeral_temp_path(path: Path) -> bool:
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        resolved = path
+    for root in _ephemeral_temp_roots():
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
 def upgrade_local_desktop(
     bundle_dir: Path,
     *,
@@ -628,6 +660,8 @@ def upgrade_local_desktop(
     restart_service: bool = False,
     service_name: str = DEFAULT_SERVICE_NAME,
     dry_run: bool = False,
+    allow_ephemeral_install_dir: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Verify desktop bundle SHA256SUMS.txt and atomically upgrade local desktop install."""
     bdir = bundle_dir.expanduser().resolve()
@@ -642,6 +676,13 @@ def upgrade_local_desktop(
     dest = install_dir.expanduser().resolve()
     if dest.is_symlink():
         raise ValueError(f"Refusing symlink install_dir: {dest}")
+    if not allow_ephemeral_install_dir and (
+        _is_ephemeral_temp_path(dest) or _is_ephemeral_temp_path(dest / "venv")
+    ):
+        raise ValueError(
+            "Refusing ephemeral temporary install_dir / venv path without explicit "
+            f"--allow-ephemeral-install-dir opt-in: {dest}"
+        )
 
     if dry_run:
         return {
@@ -661,8 +702,10 @@ def upgrade_local_desktop(
     cmd = ["bash", str(upgrader), "--source-dir", str(bdir), "--dest", str(dest)]
     if bin_dir is not None:
         cmd += ["--bin-dir", str(bin_dir.expanduser().resolve())]
+    sub_env = dict(env) if env is not None else None
     proc = subprocess.run(
         cmd,
+        env=sub_env,
         capture_output=True,
         text=True,
         check=False,
@@ -676,6 +719,7 @@ def upgrade_local_desktop(
     if restart_service:
         sc_proc = subprocess.run(
             ["systemctl", "--user", "restart", "--", service_name],
+            env=sub_env,
             capture_output=True,
             text=True,
             check=False,
@@ -742,6 +786,11 @@ def main(argv: list[str] | None = None) -> int:
     p_upg.add_argument("--restart-service", action="store_true")
     p_upg.add_argument("--service-name", default=DEFAULT_SERVICE_NAME)
     p_upg.add_argument("--dry-run", action="store_true")
+    p_upg.add_argument(
+        "--allow-ephemeral-install-dir",
+        action="store_true",
+        help="Explicit test opt-in allowing ephemeral /tmp/* install_dir / venv paths",
+    )
     p_upg.add_argument("--json", action="store_true")
 
     args = ap.parse_args(argv)
@@ -850,6 +899,7 @@ def main(argv: list[str] | None = None) -> int:
                 restart_service=args.restart_service,
                 service_name=args.service_name,
                 dry_run=args.dry_run,
+                allow_ephemeral_install_dir=args.allow_ephemeral_install_dir,
             )
             _emit(
                 res,
