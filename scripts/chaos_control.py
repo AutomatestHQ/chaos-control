@@ -2128,37 +2128,58 @@ def _seal_secondary_mobile_device(
         dev_priv_pem = None
         fresh_e2ee_hex = ""
         eff_ccb1_beacon = (ccb1_beacon or "").strip()
-        if per_device_vault_path.is_file() and not per_device_vault_path.is_symlink():
+        eff_ccb1_seq = 0
+        if per_device_vault_path.is_symlink():
+            raise cc.ChaosSecurityError(
+                "SYMLINK_FORBIDDEN",
+                f"Refusing symlink per-device pairing vault under --reuse-device-key: {per_device_vault_path}",
+            )
+        if per_device_vault_path.exists():
             try:
                 prev_doc = _read_strict_json_safe(
                     per_device_vault_path, limit=65_536, label="existing secondary mobile pairing vault"
                 )
-                if (
-                    isinstance(prev_doc, dict)
-                    and prev_doc.get("owner_hash") == vault["owner_hash"]
-                    and prev_doc.get("device_nickname") == clean_nick
-                    and str(prev_doc.get("device_spki_sha256") or "").strip().lower() == device_spki_sha
-                ):
-                    cand_e2ee = str(prev_doc.get("e2ee_master_key_hex") or "").strip().lower()
-                    if len(cand_e2ee) == 64 and all(c in "0123456789abcdef" for c in cand_e2ee):
-                        fresh_e2ee_hex = cand_e2ee
-                    if (
-                        not eff_ccb1_beacon
-                        and isinstance(prev_doc.get("ccb1_beacon"), str)
-                        and prev_doc["ccb1_beacon"].startswith("CCB1.")
-                        and prev_doc.get("relay_http_url", "") == eff_relay_http
-                        and prev_doc.get("relay_ws_url", "") == eff_relay_ws
-                        and prev_doc.get("tunnel_http_url", "") == eff_tunnel_http
-                        and prev_doc.get("tunnel_ws_url", "") == eff_tunnel_ws
-                        and prev_doc.get("lan_http_url", "") == eff_lan_http
-                        and prev_doc.get("lan_ws_url", "") == eff_lan_ws
-                    ):
-                        eff_ccb1_beacon = prev_doc["ccb1_beacon"]
-            except Exception:
-                fresh_e2ee_hex = ""
+            except Exception as exc:
+                raise cc.ChaosSecurityError(
+                    "VAULT_UNREADABLE",
+                    f"Existing pairing vault {per_device_vault_path.name} is unreadable or corrupt under --reuse-device-key: {exc}",
+                ) from exc
+            if (
+                not isinstance(prev_doc, dict)
+                or prev_doc.get("owner_hash") != vault["owner_hash"]
+                or prev_doc.get("device_nickname") != clean_nick
+                or str(prev_doc.get("device_spki_sha256") or "").strip().lower() != device_spki_sha
+            ):
+                raise cc.ChaosSecurityError(
+                    "VAULT_IDENTITY_MISMATCH",
+                    f"Existing pairing vault {per_device_vault_path.name} does not match active enrolled identity for '{clean_nick}'",
+                )
+            cand_e2ee = str(prev_doc.get("e2ee_master_key_hex") or "").strip().lower()
+            if len(cand_e2ee) != 64 or not all(c in "0123456789abcdef" for c in cand_e2ee):
+                raise cc.ChaosSecurityError(
+                    "VAULT_E2EE_KEY_INVALID",
+                    f"Existing pairing vault {per_device_vault_path.name} has invalid e2ee_master_key_hex under --reuse-device-key",
+                )
+            fresh_e2ee_hex = cand_e2ee
+            if (
+                not eff_ccb1_beacon
+                and isinstance(prev_doc.get("ccb1_beacon"), str)
+                and prev_doc["ccb1_beacon"].startswith("CCB1.")
+                and prev_doc.get("relay_http_url", "") == eff_relay_http
+                and prev_doc.get("relay_ws_url", "") == eff_relay_ws
+                and prev_doc.get("tunnel_http_url", "") == eff_tunnel_http
+                and prev_doc.get("tunnel_ws_url", "") == eff_tunnel_ws
+                and prev_doc.get("lan_http_url", "") == eff_lan_http
+                and prev_doc.get("lan_ws_url", "") == eff_lan_ws
+            ):
+                eff_ccb1_beacon = prev_doc["ccb1_beacon"]
+                raw_seq = prev_doc.get("ccb1_seq", 0)
+                if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0:
+                    eff_ccb1_seq = raw_seq
         if not fresh_e2ee_hex:
             fresh_e2ee_hex = _generate_distinct_e2ee_key_hex(str(vault.get("e2ee_master_key_hex") or ""))
     else:
+        eff_ccb1_seq = 0
         # Generate fresh per-device P-256 hardware keypair (or verify caller-supplied SPKI)
         if (device_spki_b64 or "").strip():
             eff_spki_b64 = device_spki_b64.strip()
@@ -2216,7 +2237,7 @@ def _seal_secondary_mobile_device(
         per_device_vault["lan_ws_url"] = eff_lan_ws
     if eff_ccb1_beacon:
         per_device_vault["ccb1_beacon"] = eff_ccb1_beacon
-        per_device_vault["ccb1_seq"] = 0
+        per_device_vault["ccb1_seq"] = eff_ccb1_seq
     _write_0600(per_device_vault_path, json.dumps(per_device_vault, indent=2, sort_keys=True) + "\n")
 
     relay_pin, relay_next_pin = _resolve_relay_spki_pins(secrets_dir, relay_spki_pin, relay_next_spki_pin)

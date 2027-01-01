@@ -45,7 +45,7 @@ MAX_CONFIG_FILE_BYTES = 65_536
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"\b[0-9a-fA-F]{48,}\b"),
+    re.compile(r"\b[0-9a-fA-F]{32,}\b"),
     re.compile(r"(?i)(secret|token|password|passwd|apikey|api_key)\s*[:=]\s*[^\s,;\"'{}]+"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
 )
@@ -107,13 +107,21 @@ def _validate_relay_url(relay_url: str) -> str:
     return clean
 
 
+def _is_loopback_host(hostname: str | None) -> bool:
+    host = str(hostname or "").strip().lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
 def _default_http_get_json(url: str, secret: str, timeout_s: float = DEFAULT_HTTP_TIMEOUT_S) -> dict[str, Any]:
+    parsed = urllib.parse.urlsplit(url)
     headers: dict[str, str] = {"Accept": "application/json", "User-Agent": "ChaosControl-FleetDoctor/1"}
     if secret:
+        if parsed.scheme.lower() != "https" and not _is_loopback_host(parsed.hostname):
+            raise ValueError("Refusing to send Relay Bearer secret over non-loopback plaintext HTTP")
         headers["Authorization"] = f"Bearer {secret}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-    if urllib.parse.urlsplit(url).scheme.lower() == "https":
+    if parsed.scheme.lower() == "https":
         handlers.append(urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     opener = urllib.request.build_opener(*handlers)
     with opener.open(req, timeout=timeout_s) as resp:
@@ -175,7 +183,10 @@ def _resolve_relay_connection_defaults(
                     resolved_secret = cand
                     break
     if not resolved_secret:
-        env_raw = read_regular_file(sec_dir / "workstation_relay.env", limit=16_384)
+        try:
+            env_raw = read_regular_file(sec_dir / "workstation_relay.env", limit=16_384)
+        except (OSError, ValueError):
+            env_raw = None
         if env_raw:
             for line in env_raw.decode("utf-8", errors="ignore").splitlines():
                 stripped = line.strip()
@@ -273,6 +284,16 @@ def _has_file_capabilities(capabilities: Any) -> bool:
     return has_list and (has_up or has_down)
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        parsed = int(val)
+        return parsed if parsed > 0 else 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _evaluate_peer(
     peer: dict[str, Any],
     *,
@@ -289,7 +310,7 @@ def _evaluate_peer(
     disconnected_by_user = bool(peer.get("disconnected_by_user", False))
     app_version = str(peer.get("app_version") or "").strip() or None
     app_version_code = peer.get("app_version_code")
-    last_seen_ms = int(peer.get("last_seen_ms") or 0)
+    last_seen_ms = _safe_nonneg_int(peer.get("last_seen_ms"))
     age_s = round(max(0.0, (now_ms - last_seen_ms) / 1000.0), 1) if last_seen_ms > 0 else None
     capabilities = peer.get("capabilities") if isinstance(peer.get("capabilities"), list) else []
     readiness = peer.get("readiness") if isinstance(peer.get("readiness"), dict) else (legacy_readiness or {})
@@ -664,8 +685,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_relay=bool(args.skip_relay),
         skip_process_check=bool(args.skip_process_check),
     )
-    if args.json or True:
-        print(json.dumps(report, indent=2, sort_keys=True))
+    print(json.dumps(report, indent=2, sort_keys=True))
     return 0 if report.get("ok") else 1
 
 

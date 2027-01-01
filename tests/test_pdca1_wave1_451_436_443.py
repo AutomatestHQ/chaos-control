@@ -319,7 +319,12 @@ class TestIssue451ReleaseSystemdAndReuseKey(unittest.TestCase):
                 )
             self.assertEqual(ce.exception.code, "CONFLICTING_FLAGS")
 
-            # 3. --reuse-device-key preserves SPKI, E2EE key, and leaves registry.json byte-unchanged
+            # Bump ccb1_seq to verify --reuse-device-key preserves monotonic ccb1_seq
+            vault_op13_path = sec_dir / "mobile_pairing_vault_op13.json"
+            orig_vault_doc["ccb1_seq"] = 7
+            vault_op13_path.write_text(json.dumps(orig_vault_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+            # 3. --reuse-device-key preserves SPKI, E2EE key, ccb1_seq, and leaves registry.json byte-unchanged
             reused = cli_mod._seal_secondary_mobile_device(
                 secrets_dir=sec_dir,
                 owner_email="owner@example.com",
@@ -336,11 +341,31 @@ class TestIssue451ReleaseSystemdAndReuseKey(unittest.TestCase):
             self.assertEqual(_sha256_file(reg_path), reg_sha_before)
             if lock_sha_before is not None:
                 self.assertEqual(_sha256_file(lock_path), lock_sha_before)
-            reused_vault_doc = json.loads((sec_dir / "mobile_pairing_vault_op13.json").read_text(encoding="utf-8"))
+            reused_vault_doc = json.loads(vault_op13_path.read_text(encoding="utf-8"))
             self.assertEqual(reused_vault_doc["e2ee_master_key_hex"], orig_vault_doc["e2ee_master_key_hex"])
+            if orig_vault_doc.get("ccb1_beacon"):
+                self.assertEqual(reused_vault_doc.get("ccb1_seq"), 7)
+
+            # Corrupt vault under --reuse-device-key MUST fail closed (never silently regenerate E2EE key)
+            saved_vault_bytes = vault_op13_path.read_bytes()
+            vault_op13_path.write_text("{corrupt json", encoding="utf-8")
+            with self.assertRaises(cc.ChaosSecurityError) as corrupt_e:
+                cli_mod._seal_secondary_mobile_device(
+                    secrets_dir=sec_dir,
+                    owner_email="owner@example.com",
+                    raw_nickname="op13",
+                    platform="android",
+                    relay_url="https://relay.example.invalid",
+                    output_path=out_dir / "chaos-control-op13-v2b.apk",
+                    verify_only=True,
+                    reuse_device_key=True,
+                )
+            self.assertEqual(corrupt_e.exception.code, "VAULT_UNREADABLE")
+            vault_op13_path.write_bytes(saved_vault_bytes)
 
             # 4. --reuse-device-key rejects missing / mismatched / revoked device
             reg_ro = DeviceRegistry(vault)
+            orig_spki_b64 = str(reg_ro._data["named_devices"]["op13"]["device_spki_b64"])
             with self.assertRaises(cc.ChaosSecurityError) as miss_e:
                 reg_ro.verify_reusable_named_device(slot="mobile", nickname="ghostdev", platform="android")
             self.assertEqual(miss_e.exception.code, "DEVICE_NOT_FOUND")
@@ -366,11 +391,12 @@ class TestIssue451ReleaseSystemdAndReuseKey(unittest.TestCase):
             history = reg_after._data.get("history", [])
             self.assertTrue(any(h.get("event") == "rotated_out" and h.get("spki_sha256") == orig_spki for h in history))
 
-            # Verify --reuse-device-key rejects revoked SPKI if injected into named_devices
+            # Verify --reuse-device-key explicitly raises DEVICE_SPKI_REVOKED when matching b64+sha is revoked
+            reg_after._data["named_devices"]["op13"]["device_spki_b64"] = orig_spki_b64
             reg_after._data["named_devices"]["op13"]["spki_sha256"] = orig_spki
             with self.assertRaises(cc.ChaosSecurityError) as rev_e:
                 reg_after.verify_reusable_named_device(slot="mobile", nickname="op13", platform="android")
-            self.assertIn(rev_e.exception.code, ("SPKI_MISMATCH", "DEVICE_SPKI_REVOKED"))
+            self.assertEqual(rev_e.exception.code, "DEVICE_SPKI_REVOKED")
 
 
 class TestIssue436FleetDoctor(unittest.TestCase):
@@ -496,10 +522,44 @@ class TestIssue436FleetDoctor(unittest.TestCase):
 
     def test_03_secret_free_scrubbing_and_cli_entrypoints(self) -> None:
         fake_secret = "a" * 64
-        scrubbed = fleet_doctor.scrub_secret_text(f"Authorization: Bearer {fake_secret} secret=topsecretval")
+        short_hex = "b" * 32
+        scrubbed = fleet_doctor.scrub_secret_text(f"Authorization: Bearer {fake_secret} {short_hex} secret=topsecretval")
         self.assertNotIn(fake_secret, scrubbed)
+        self.assertNotIn(short_hex, scrubbed)
         self.assertNotIn("topsecretval", scrubbed)
         self.assertIn("[REDACTED]", scrubbed)
+
+        # Refuse Bearer secret over non-loopback plaintext HTTP
+        with self.assertRaisesRegex(ValueError, "plaintext HTTP"):
+            fleet_doctor._default_http_get_json("http://relay.example.invalid/devices", "s" * 32)
+
+        # Malformed last_seen_ms and oversized/unreadable workstation_relay.env do not crash
+        with tempfile.TemporaryDirectory(prefix="cc_436_env_") as td:
+            sec = Path(td)
+            (sec / "workstation_relay.env").write_bytes(b"X" * 32_768)
+            rep = fleet_doctor.run_fleet_doctor(
+                secrets_dir=sec,
+                devices_payload={
+                    "relay_version": "4.20261231.17",
+                    "fleet": {
+                        "peers": [
+                            {
+                                "device_id": "dev-android-badts",
+                                "slot": "mobile",
+                                "nickname": "phone",
+                                "online": True,
+                                "ws_connected": True,
+                                "app_version": "4.20261231.17",
+                                "last_seen_ms": "not-a-number",
+                                "capabilities": ["file.list", "file.upload.init", "file.download.init"],
+                            }
+                        ]
+                    },
+                },
+                skip_process_check=True,
+            )
+            self.assertTrue(rep["ok"])
+            self.assertEqual(rep["peers"][0]["last_seen_ms"], 0)
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -588,13 +648,16 @@ class TestIssue443RsiDedupeDesktopCalVerAndR2Nits(unittest.TestCase):
                     self.assertEqual(desk_peers[0].get("app_version"), exp_ver)
                     self.assertEqual(desk_peers[0].get("app_version_code"), exp_code)
 
+                    # Seed stale readiness & older version on primary (op13) before dropping it offline
+                    state.devices["mobile"]["app_version"] = "4.20261229.1"
+                    state.devices["mobile"]["readiness"] = {"shizuku_ready": False, "allow_main_display": False}
+
                     # Close op13 cleanly (RFC 6455 close frame) and sync via ping barrier on phone socket
                     w1.write(_make_ws_frame(0x8, b"", masked=True))
                     await w1.drain()
                     w1.close()
                     await w1.wait_closed()
                     await _ws_sync_ping(r2, w2, b"sync-after-op13-close")
-                    # Ensure server-side op13 writer teardown has settled via event-loop yield
                     for _ in range(20):
                         if "op13" not in state._active_mobile_writer_map():
                             break
@@ -602,8 +665,74 @@ class TestIssue443RsiDedupeDesktopCalVerAndR2Nits(unittest.TestCase):
                     legacy_mob = [d for d in state.snapshot_devices() if d["slot"] == "mobile"][0]
                     self.assertEqual(legacy_mob["nickname"], "phone")
                     self.assertTrue(legacy_mob["online"])
+                    # Fallback active mobile MUST NOT inherit offline primary's stale version or readiness
+                    self.assertEqual(legacy_mob.get("app_version"), "4.20261231.17")
+                    self.assertNotIn("shizuku_ready", legacy_mob.get("readiness") or {})
                     fleet_after = state.snapshot_fleet()
                     self.assertEqual(fleet_after["slots"]["mobile"], "dev-android-s26u00000003")
+
+                    # R1 security check: mismatched-SPKI self-signed PoP MUST NOT evict offline SPKI-pinned peer
+                    victim_spki = "1" * 64
+                    attacker_spki = "2" * 64
+                    state.fleet_peers["dev-android-pinned111111"] = {
+                        "device_id": "dev-android-pinned111111",
+                        "slot": "mobile",
+                        "nickname": "pinned-peer",
+                        "spki_sha256": victim_spki,
+                        "last_seen_ms": 1,
+                    }
+                    pruned_mismatch = relay_mod._prune_stale_rotated_peers_locked(
+                        state,
+                        "dev-android-attacker2222",
+                        slot="mobile",
+                        nickname="pinned-peer",
+                        pop_verified=True,
+                        spki_sha256=attacker_spki,
+                    )
+                    self.assertEqual(pruned_mismatch, 0)
+                    self.assertIn("dev-android-pinned111111", state.fleet_peers)
+                    pruned_same = relay_mod._prune_stale_rotated_peers_locked(
+                        state,
+                        "dev-android-reconnected1",
+                        slot="mobile",
+                        nickname="pinned-peer",
+                        pop_verified=True,
+                        spki_sha256=victim_spki,
+                    )
+                    self.assertEqual(pruned_same, 1)
+                    self.assertNotIn("dev-android-pinned111111", state.fleet_peers)
+
+                    # R1 heartbeat check: stale peer device_id with same nickname MUST NOT clobber primary desktop slot
+                    state.devices["desktop"]["device_id"] = "dev-linux-rog000000004"
+                    state.devices["desktop"]["nickname"] = "rog"
+                    state.devices["desktop"]["app_version"] = "4.20261231.17"
+                    state.devices["desktop"]["disconnected_by_user"] = True
+                    state.fleet_peers["dev-linux-oldrog000000"] = {
+                        "device_id": "dev-linux-oldrog000000",
+                        "slot": "desktop",
+                        "nickname": "rog",
+                        "disconnected_by_user": False,
+                        "last_seen_ms": 1,
+                    }
+                    hb_r, hb_w = await asyncio.open_connection("127.0.0.1", port)
+                    hb_body = json.dumps({
+                        "device_id": "dev-linux-oldrog000000",
+                        "slot": "desktop",
+                        "nickname": "rog",
+                        "app_version": "4.20261229.1",
+                    }).encode("utf-8")
+                    hb_w.write(
+                        f"POST /devices/heartbeat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                        f"Authorization: Bearer {secret}\r\nContent-Type: application/json\r\n"
+                        f"Content-Length: {len(hb_body)}\r\nConnection: close\r\n\r\n".encode("ascii") + hb_body
+                    )
+                    await hb_w.drain()
+                    await asyncio.wait_for(hb_r.read(), timeout=5.0)
+                    hb_w.close()
+                    with contextlib.suppress(OSError, ConnectionError):
+                        await hb_w.wait_closed()
+                    self.assertTrue(state.devices["desktop"]["disconnected_by_user"])
+                    self.assertEqual(state.devices["desktop"]["app_version"], "4.20261231.17")
 
                     w2.close()
                     w3.close()
