@@ -3770,6 +3770,7 @@ class RelayState:
         )
         if should_load:
             self._load_devices_state()
+        self.seed_named_mobile_devices_from_env()
 
     def now_ms(self) -> int:
         return int(self._clock_ms())
@@ -3933,6 +3934,81 @@ class RelayState:
 
     def is_mobile_online(self) -> bool:
         return bool(self._active_mobile_writer_map())
+
+    def seed_named_mobile_devices(self, entries: list[dict[str, Any]]) -> int:
+        """Pre-seed enrolled mobile fleet peers (offline until connected) so GET /devices shows full fleet immediately."""
+        seeded = 0
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            nick = str(item.get("nickname") or "").strip().lower()
+            if not nick or not DEVICE_NICKNAME_RE.fullmatch(nick) or nick in self.mobile_sessions:
+                continue
+            plat = str(item.get("platform") or "android").strip().lower()
+            if plat not in VALID_MOBILE_PLATFORMS:
+                plat = "android"
+            raw_last_seen = item.get("last_seen_ms", 0)
+            if isinstance(raw_last_seen, bool) or not isinstance(raw_last_seen, int) or raw_last_seen < 0:
+                last_seen_ms = 0
+            else:
+                last_seen_ms = raw_last_seen
+            raw_spki = str(item.get("device_spki_sha256") or "").strip().lower()
+            spki_hex = raw_spki if re.fullmatch(r"[0-9a-f]{64}", raw_spki) else ""
+            self.mobile_sessions[nick] = {
+                "nickname": nick,
+                "device_id": str(item.get("device_id") or "").strip()[:96],
+                "hardware_model": str(item.get("hardware_model") or "").strip()[:96],
+                "subslot_device_id": str(item.get("subslot_device_id") or "").strip()[:96],
+                "device_spki_sha256": spki_hex,
+                "platform": plat,
+                "device_profile": str(item.get("device_profile") or "").strip()[:64],
+                "online": False,
+                "disconnected_by_user": False,
+                "bg_display_active": False,
+                "last_activity": 0.0,
+                "connected_at_ms": 0,
+                "disconnect_epoch": int(self._mobile_disconnect_epoch.get(nick, 0) or 0),
+                "takeover_epoch": 1,
+                "last_seen_ms": last_seen_ms,
+                "task_lock": asyncio.Lock(),
+                "active_runs": 0,
+                "renamed_on_server": False,
+            }
+            seeded += 1
+        return seeded
+
+    def seed_named_mobile_devices_from_env(self) -> int:
+        raw_json = os.environ.get("CHAOS_NAMED_DEVICES_JSON", "").strip()
+        file_path = os.environ.get("CHAOS_NAMED_DEVICES_FILE", "").strip()
+        if not raw_json and file_path:
+            p = Path(file_path).expanduser()
+            flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                fd = os.open(str(p), flags)
+                try:
+                    st = os.fstat(fd)
+                    if stat.S_ISREG(st.st_mode) and st.st_size <= 65536:
+                        raw_bytes = os.read(fd, 65537)
+                        if len(raw_bytes) <= 65536:
+                            raw_json = raw_bytes.decode("utf-8")
+                finally:
+                    os.close(fd)
+            except (OSError, UnicodeDecodeError):
+                return 0
+        if not raw_json or len(raw_json.encode("utf-8", errors="ignore")) > 65536:
+            return 0
+        try:
+            parsed = json.loads(raw_json)
+        except ValueError:
+            return 0
+        if isinstance(parsed, dict):
+            parsed = parsed.get("named_devices") or parsed.get("devices") or []
+        return self.seed_named_mobile_devices(parsed) if isinstance(parsed, list) else 0
 
     def snapshot_named_mobile_devices(self, now_ms: int | None = None) -> list[dict[str, Any]]:
         _ = now_ms

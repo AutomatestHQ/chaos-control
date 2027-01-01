@@ -32,7 +32,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from core import learning_engine, linear_jwt_scrubber, safe_fs
+from core import learning_engine, linear_jwt_scrubber, private_bundle_preseal_hook, safe_fs
 
 SCHEMA_VERSION = "chaoscontrol-skill-sync-bundle/v1"
 MAX_APPROVALS = 1
@@ -968,6 +968,8 @@ def export_skill_bundle(
     out_file: Path,
     full: bool = False,
     allowed_targets: Sequence[str] = DEFAULT_ALLOWED_SKILL_SYNC_TARGETS,
+    verify_preseal: bool = False,
+    target_nickname: str = "desktop",
 ) -> dict[str, Any]:
     """Export a delta-only or full portable skill bundle and update the 0600 state ledger."""
     slug = validate_repo_slug(repo_slug, allowed_targets=allowed_targets)
@@ -1000,6 +1002,22 @@ def export_skill_bundle(
 
         skill_dirs = _discover_skill_dirs(repo_path)
         exported_skills = [_export_single_skill(repo_path, sdir) for sdir in skill_dirs]
+
+        if verify_preseal:
+            preseal_bundle = private_bundle_preseal_hook.build_preseal_bundle_from_export(
+                exported_skills,
+                target_nickname=target_nickname,
+            )
+            verdict = private_bundle_preseal_hook.verify_private_repo_export_preseal(
+                slug,
+                preseal_bundle,
+                approvals_used=MAX_APPROVALS,
+            )
+            if not verdict["allow_seal"]:
+                raise SkillBundleError(
+                    "BUNDLE_SKILL_EVAL_FAILED",
+                    "; ".join(str(err) for err in verdict["errors"]),
+                )
 
         changed_skills: dict[str, dict[str, Any]] = {}
         for skill in exported_skills:
@@ -1077,6 +1095,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--state-file", required=True, help="Path to 0600 baseline_shas JSON ledger")
     parser.add_argument("--out-file", required=True, help="Path to output portable bundle JSON")
     parser.add_argument("--full", action="store_true", help="Emit full skill payloads even if unchanged")
+    parser.add_argument(
+        "--verify-preseal",
+        action="store_true",
+        help="Run fail-closed SkillEvaluator pre-seal validation before writing output bundle",
+    )
+    parser.add_argument(
+        "--target-nickname",
+        default="desktop",
+        help="Canonical target device nickname for pre-seal bundle validation",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1086,6 +1114,8 @@ def main(argv: list[str] | None = None) -> int:
             state_file=Path(args.state_file),
             out_file=Path(args.out_file),
             full=bool(args.full),
+            verify_preseal=bool(args.verify_preseal),
+            target_nickname=str(args.target_nickname),
         )
     except (SkillBundleError, ValueError, OSError) as exc:
         print(f"[BLOCKED] {exc}", file=sys.stderr)

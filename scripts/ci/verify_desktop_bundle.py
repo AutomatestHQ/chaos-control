@@ -167,6 +167,10 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "desktop-agent/file_transfer_backend.py",
     "core/fleet_app_updater.py",
     "core/dashboard_device_farm_telemetry_bridge.py",
+    "core/cdp_design_md_extractor_and_ssrf_guard.py",
+    "core/mcp_gateway_virtual_toolset_and_ssrf_guard.py",
+    "core/skill_evaluator_bundle_guard.py",
+    "core/private_bundle_preseal_hook.py",
     "scripts/release/release_contract.py",
 )
 

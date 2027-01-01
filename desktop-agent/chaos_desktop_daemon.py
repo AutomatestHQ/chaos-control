@@ -688,7 +688,7 @@ def _resolve_batch_timeout_s(
 _MAX_CONFIG_BYTES = 65_536
 _MAX_SECRET_BYTES = 4_096
 _MAX_TASK_BYTES = 2 * 1024 * 1024
-_MAX_WS_MESSAGE_BYTES = 4 * 1024 * 1024
+_MAX_WS_MESSAGE_BYTES = 8 * 1024 * 1024
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _WS_BACKOFF_SCHEDULE_S: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 15.0, 30.0, 60.0, 120.0)
 _WS_STABLE_RESET_S: float = 15.0
@@ -2492,7 +2492,7 @@ class DesktopRelayWsClient:
             except Exception as exc:
                 _log_diag("ws_progress_cancel", exc)
         try:
-            await self._send_json(writer, {"type": "rpc_result", "id": req_id, "result": result})
+            await self._send_rpc_result_safe(writer, req_id, result)
         except (OSError, asyncio.TimeoutError, RuntimeError, TypeError, ValueError) as exc:
             _log_diag("ws_rpc_result_send", exc)
         if self._revoked:
@@ -2501,6 +2501,50 @@ class DesktopRelayWsClient:
             except (OSError, asyncio.TimeoutError, RuntimeError) as exc:
                 _log_diag("ws_revoked_close_send", exc)
             writer.close()
+
+    async def _send_rpc_result_safe(
+        self,
+        writer: asyncio.StreamWriter,
+        req_id: str,
+        result: Any,
+    ) -> None:
+        envelope = {"type": "rpc_result", "id": req_id, "result": result}
+        encoded = json.dumps(envelope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(encoded) > _MAX_WS_MESSAGE_BYTES:
+            safe_req_id = str(req_id)[:256]
+            fallback = {
+                "type": "rpc_result",
+                "id": safe_req_id,
+                "result": {
+                    "ok": False,
+                    "error": "RPC_RESULT_TOO_LARGE",
+                    "detail": (
+                        f"Serialized rpc_result ({len(encoded)} B) exceeds "
+                        f"{_MAX_WS_MESSAGE_BYTES} B WebSocket cap"
+                    ),
+                    "byte_length": len(encoded),
+                    "max_bytes": _MAX_WS_MESSAGE_BYTES,
+                },
+            }
+            encoded = json.dumps(fallback, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        await self._send_frame(writer, 0x1, encoded)
+
+    async def _resolve_ws_auth_readiness(self) -> dict[str, Any]:
+        cached = getattr(self.daemon, "_cached_ws_readiness", None)
+        wait_cap = min(2.0, max(0.25, float(self.auth_timeout_s) * 0.2))
+        try:
+            fresh = await asyncio.wait_for(
+                self.daemon._run_on_exec_thread(self.daemon.executor.get_readiness),
+                timeout=wait_cap,
+            )
+            if isinstance(fresh, dict):
+                self.daemon._cached_ws_readiness = dict(fresh)
+                return dict(fresh)
+        except (asyncio.TimeoutError, Exception) as exc:
+            _log_diag("ws_auth_readiness_fast_fallback", exc)
+        if isinstance(cached, dict):
+            return dict(cached)
+        return {"ok": True, "busy_exec_pool": True}
 
     async def _ping_loop(self, writer: asyncio.StreamWriter) -> None:
         while not writer.is_closing():
@@ -2560,7 +2604,7 @@ class DesktopRelayWsClient:
                 raise _WsClientProtocolError("Relay did not send challenge nonce")
             nonce = challenge["nonce"]
             mac = hmac.new(self.relay_secret.encode("utf-8"), nonce.encode("utf-8"), hashlib.sha256).hexdigest()
-            readiness = await self.daemon._run_on_exec_thread(self.daemon.executor.get_readiness)
+            readiness = await self._resolve_ws_auth_readiness()
             app_ver, app_ver_code = _resolve_daemon_app_version()
             with self.daemon._state_lock:
                 pre_disc_epoch = self.daemon._disconnect_epoch
@@ -2599,8 +2643,14 @@ class DesktopRelayWsClient:
             if auth_resp.get("type") != "authed":
                 raise ConnectionError(f"Relay rejected WS auth: {scrub_sensitive_telemetry(str(auth_resp.get('error') or auth_resp))}")
             eff_nick = str(auth_resp.get("nickname") or "").strip()
-            if eff_nick:
-                await self.daemon._run_on_exec_thread(self.daemon.update_local_nickname, eff_nick)
+            if eff_nick and eff_nick != self.daemon.nickname:
+                try:
+                    await asyncio.wait_for(
+                        self.daemon._run_on_exec_thread(self.daemon.update_local_nickname, eff_nick),
+                        timeout=2.0,
+                    )
+                except asyncio.TimeoutError as exc:
+                    _log_diag("ws_auth_nickname_sync_deferred", exc)
             self._relay_device_id = (
                 str(auth_resp.get("device_id") or "").strip()
                 or f"slot:desktop:{eff_nick or self.daemon.nickname}"

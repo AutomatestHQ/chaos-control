@@ -24,7 +24,7 @@
 
 </div>
 
-**For AI Agents:** [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [Automatest Docs Portal](https://docs.automatest.org/llms.txt)
+**For AI Agents:** [llms.txt](llms.txt) · [AGENTS.md](AGENTS.md) · [Signing & Release](docs/SIGNING_AND_RELEASE.md) · [Automatest Docs Portal](https://docs.automatest.org/llms.txt)
 
 ## Quickstart
 
