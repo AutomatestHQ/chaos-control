@@ -165,6 +165,9 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "desktop-agent/vr_copilot_relay_bridge.py",
     "core/file_transfer_contract.py",
     "desktop-agent/file_transfer_backend.py",
+    "core/fleet_app_updater.py",
+    "core/dashboard_device_farm_telemetry_bridge.py",
+    "scripts/release/release_contract.py",
 )
 
 BUNDLE_TOP_FILES: tuple[str, ...] = (

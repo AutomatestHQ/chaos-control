@@ -12823,6 +12823,136 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             })
             return
 
+        if path == "/fleet/updates/manifest" and method == "GET":
+            manifest_env = os.environ.get("CHAOS_FLEET_MANIFEST_PATH", "").strip()
+            if not manifest_env:
+                await _send_http_json(writer, 404, "Not Found", {
+                    "ok": False,
+                    "error": "FLEET_MANIFEST_NOT_CONFIGURED",
+                })
+                return
+            manifest_path = Path(manifest_env).expanduser()
+
+            def _read_manifest_sync() -> dict[str, Any]:
+                fd = os.open(str(manifest_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
+                        raise ValueError("Invalid fleet manifest file")
+                    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                        fd = -1
+                        doc = json.load(fh)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+                if not isinstance(doc, dict) or not isinstance(doc.get("apps"), list):
+                    raise ValueError("Malformed fleet manifest")
+                return doc
+
+            try:
+                manifest_doc = await asyncio.to_thread(_read_manifest_sync)
+            except (OSError, ValueError, json.JSONDecodeError):
+                await _send_http_json(writer, 503, "Service Unavailable", {
+                    "ok": False,
+                    "error": "FLEET_MANIFEST_UNAVAILABLE",
+                })
+                return
+            out_doc = dict(manifest_doc)
+            out_doc["ok"] = True
+            await _send_http_json(writer, 200, "OK", out_doc)
+            return
+
+        if path.startswith("/fleet/updates/apk/") and method == "GET":
+            manifest_env = os.environ.get("CHAOS_FLEET_MANIFEST_PATH", "").strip()
+            if not manifest_env:
+                await _send_http_json(writer, 404, "Not Found", {
+                    "ok": False,
+                    "error": "FLEET_MANIFEST_NOT_CONFIGURED",
+                })
+                return
+            raw_fname = path[len("/fleet/updates/apk/"):].strip()
+            if (
+                not raw_fname
+                or ".." in raw_fname
+                or "/" in raw_fname
+                or "\\" in raw_fname
+                or not raw_fname.lower().endswith(".apk")
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", raw_fname)
+            ):
+                await _send_http_json(writer, 400, "Bad Request", {
+                    "ok": False,
+                    "error": "INVALID_APK_FILENAME",
+                })
+                return
+            manifest_path = Path(manifest_env).expanduser()
+            stage_root = manifest_path.resolve().parent
+
+            def _open_apk_meta_sync() -> tuple[int, int]:
+                mfd = os.open(str(manifest_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    mst = os.fstat(mfd)
+                    if not stat.S_ISREG(mst.st_mode) or mst.st_size > 262_144:
+                        raise ValueError("Invalid fleet manifest file")
+                    with os.fdopen(mfd, "r", encoding="utf-8") as mfh:
+                        mfd = -1
+                        mdoc = json.load(mfh)
+                finally:
+                    if mfd >= 0:
+                        os.close(mfd)
+                if not isinstance(mdoc, dict) or not isinstance(mdoc.get("apps"), list):
+                    raise ValueError("Malformed fleet manifest")
+                matched_name: str | None = None
+                for entry in mdoc["apps"]:
+                    if isinstance(entry, dict):
+                        cand_name = str(entry.get("apk_filename") or "").strip()
+                        if cand_name == raw_fname:
+                            matched_name = cand_name
+                            break
+                if matched_name is None:
+                    raise FileNotFoundError("APK not listed in fleet manifest")
+                apk_cand = stage_root / matched_name
+                if apk_cand.resolve().parent != stage_root:
+                    raise ValueError("APK path escapes manifest staging directory")
+                fd = os.open(str(apk_cand), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 512 * 1024 * 1024:
+                        raise ValueError("Invalid APK file")
+                    return fd, int(st.st_size)
+                except BaseException:
+                    os.close(fd)
+                    raise
+
+            try:
+                apk_fd, apk_size = await asyncio.to_thread(_open_apk_meta_sync)
+            except (OSError, ValueError, json.JSONDecodeError):
+                await _send_http_json(writer, 404, "Not Found", {
+                    "ok": False,
+                    "error": "FLEET_APK_NOT_FOUND",
+                })
+                return
+            try:
+                hdr = (
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: application/vnd.android.package-archive\r\n"
+                    f"Content-Length: {apk_size}\r\n"
+                    "Cache-Control: no-store\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                writer.write(hdr)
+                await writer.drain()
+                remaining = apk_size
+                while remaining > 0:
+                    chunk = await asyncio.to_thread(os.read, apk_fd, min(remaining, 65_536))
+                    if not chunk:
+                        break
+                    writer.write(chunk)
+                    await writer.drain()
+                    remaining -= len(chunk)
+            finally:
+                os.close(apk_fd)
+            return
+
         if path == "/devices/pair" and method == "POST":
             body = await _read_json_or_400(reader, headers, writer)
             if body is None:

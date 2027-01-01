@@ -5,12 +5,17 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Insets;
@@ -123,10 +128,12 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private final CaliberAsyncAction retryAction = CaliberAsyncAction.forRelayRetry();
     private final CaliberAsyncAction pairAction = CaliberAsyncAction.forPair();
     private final CaliberAsyncAction mirrorAction = CaliberAsyncAction.forMirror();
+    private final CaliberAsyncAction fleetUpdateAction = CaliberAsyncAction.forFleetUpdate();
     private long activeConnectToken = -1L;
     private Runnable pendingRefreshResetRunnable;
     private Runnable pendingPairResetRunnable;
     private Runnable pendingRetryResetRunnable;
+    private Runnable pendingFleetUpdateResetRunnable;
 
     private static final String STATE_ADVANCED_EXPANDED = "advanced_expanded";
     private static final String STATE_LOG_PAUSED = "log_paused";
@@ -183,6 +190,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
     private TextView dozeGuidanceBodyView;
     private Button dozeGuidanceActionBtn;
     private Button pairDeviceBtn;
+    private Button updateFleetAppsBtn;
     private LinearLayout fleetPeersContainer;
     private TextView fleetConnectionsView;
     private JSONArray liveFleetPeers = new JSONArray();
@@ -419,6 +427,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         retryAction.detach();
         pairAction.detach();
         mirrorAction.detach();
+        fleetUpdateAction.detach();
         if (pullRefreshLayout != null) {
             pullRefreshLayout.detach();
         }
@@ -805,7 +814,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
 
         pairDeviceBtn = makeSecondaryButton("Pair Device");
         pairDeviceBtn.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         CaliberPressFeedback.lockMinWidthForLabels(
                 pairDeviceBtn, dp(132),
                 pairAction.idleLabel(),
@@ -816,7 +825,25 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             showPairDeviceDialog();
         });
 
+        View fleetTopGap = new View(this);
+        fleetTopGap.setLayoutParams(new LinearLayout.LayoutParams(dp(10), 1));
+
+        updateFleetAppsBtn = makeSecondaryButton(fleetUpdateAction.idleLabel());
+        updateFleetAppsBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        CaliberPressFeedback.lockMinWidthForLabels(
+                updateFleetAppsBtn, dp(148),
+                fleetUpdateAction.idleLabel(),
+                fleetUpdateAction.loadingLabel(),
+                fleetUpdateAction.successLabel());
+        updateFleetAppsBtn.setOnClickListener(v -> {
+            applyTapFeedback(updateFleetAppsBtn, isReducedMotionEnabled());
+            showUpdateFleetAppsSheet();
+        });
+
         fleetTopActions.addView(pairDeviceBtn);
+        fleetTopActions.addView(fleetTopGap);
+        fleetTopActions.addView(updateFleetAppsBtn);
         cardDevices.addView(fleetTopActions);
 
         fleetPeersContainer = new LinearLayout(this);
@@ -4025,6 +4052,489 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     pairAction.idleLabel(),
                     pairAction.loadingLabel(),
                     pairAction.successLabel());
+        }
+        if (updateFleetAppsBtn != null) {
+            CaliberPressFeedback.lockMinWidthForLabels(
+                    updateFleetAppsBtn, dp(148),
+                    fleetUpdateAction.idleLabel(),
+                    fleetUpdateAction.loadingLabel(),
+                    fleetUpdateAction.successLabel());
+        }
+    }
+
+    private String getInstalledSignerCertSha256(String packageName) {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(
+                    packageName, PackageManager.GET_SIGNING_CERTIFICATES);
+            SigningInfo si = info.signingInfo;
+            if (si == null) {
+                return "";
+            }
+            Signature[] signers = si.hasMultipleSigners()
+                    ? si.getApkContentsSigners()
+                    : si.getSigningCertificateHistory();
+            if (signers == null || signers.length != 1 || signers[0] == null) {
+                return "";
+            }
+            byte[] dig = MessageDigest.getInstance("SHA-256").digest(signers[0].toByteArray());
+            StringBuilder sb = new StringBuilder(64);
+            for (byte b : dig) {
+                sb.append(String.format(Locale.US, "%02x", b & 0xFF));
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private Map<String, FleetAppUpdater.InstalledAppInfo> collectInstalledFleetApps() {
+        Map<String, FleetAppUpdater.InstalledAppInfo> installed = new LinkedHashMap<>();
+        PackageManager pm = getPackageManager();
+        for (FleetAppUpdater.AppDescriptor desc : FleetAppUpdater.FLEET_APPS) {
+            try {
+                PackageInfo info = pm.getPackageInfo(desc.packageName, 0);
+                long vc = info.getLongVersionCode();
+                String vn = info.versionName == null ? "" : info.versionName;
+                installed.put(desc.packageName, new FleetAppUpdater.InstalledAppInfo(desc.packageName, vn, vc));
+            } catch (PackageManager.NameNotFoundException ignored) {
+                installed.put(desc.packageName, new FleetAppUpdater.InstalledAppInfo(desc.packageName, "", 0L));
+            }
+        }
+        return installed;
+    }
+
+    private void showUpdateFleetAppsSheet() {
+        ThemePalette p = currentPalette();
+        Context dialogCtx = themedDialogContext(p);
+        Map<String, FleetAppUpdater.InstalledAppInfo> installed = collectInstalledFleetApps();
+
+        LinearLayout container = new LinearLayout(dialogCtx);
+        container.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        container.setPadding(pad, dp(8), pad, dp(8));
+
+        TextView subtitle = new TextView(dialogCtx);
+        subtitle.setText(
+                "Cryptographically verifies SHA-256 + pinned RSA-4096 signer before launching Android "
+                        + "PackageInstaller. Chaos Control always installs last.");
+        subtitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        subtitle.setTextColor(p.textSecondary);
+        subtitle.setPadding(0, 0, 0, dp(10));
+        container.addView(subtitle);
+
+        final TextView bannerView = new TextView(dialogCtx);
+        bannerView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        bannerView.setTextColor(p.textPrimary);
+        bannerView.setPadding(dp(12), dp(8), dp(12), dp(8));
+        bannerView.setVisibility(View.GONE);
+        GradientDrawable bannerBg = new GradientDrawable();
+        bannerBg.setColor(p.bgInput);
+        bannerBg.setCornerRadius(dp(10));
+        bannerBg.setStroke(dp(1), p.border);
+        bannerView.setBackground(bannerBg);
+        LinearLayout.LayoutParams bannerLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        bannerLp.bottomMargin = dp(8);
+        bannerView.setLayoutParams(bannerLp);
+        container.addView(bannerView);
+
+        final LinearLayout appRows = new LinearLayout(dialogCtx);
+        appRows.setOrientation(LinearLayout.VERTICAL);
+        container.addView(appRows);
+
+        final Runnable renderInitialRows = () -> {
+            appRows.removeAllViews();
+            for (FleetAppUpdater.AppDescriptor desc : FleetAppUpdater.FLEET_APPS) {
+                FleetAppUpdater.InstalledAppInfo info = installed.get(desc.packageName);
+                String installedLabel = (info != null && info.versionCode > 0L)
+                        ? ("Installed: " + (info.versionName.isEmpty() ? String.valueOf(info.versionCode) : info.versionName)
+                                + " (" + info.versionCode + ")")
+                        : "Not installed";
+                String pillText = (info != null && info.versionCode > 0L) ? "INSTALLED" : "NOT INSTALLED";
+                appRows.addView(buildFleetUpdateRow(dialogCtx, p, desc, installedLabel, pillText));
+            }
+        };
+        renderInitialRows.run();
+
+        final Button actionBtn = new Button(dialogCtx);
+        actionBtn.setAllCaps(false);
+        actionBtn.setText(fleetUpdateAction.idleLabel());
+        actionBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        actionBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        actionBtn.setMinHeight(dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP));
+        actionBtn.setMinimumHeight(dp(CaliberMotionSpec.ANDROID_FITTS_MIN_DP));
+        stylePrimaryButton(actionBtn, p);
+        CaliberPressFeedback.lockMinWidthForLabels(
+                actionBtn, dp(164),
+                fleetUpdateAction.idleLabel(),
+                fleetUpdateAction.loadingLabel(),
+                fleetUpdateAction.successLabel(),
+                "Retry");
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        actLp.topMargin = dp(10);
+        actionBtn.setLayoutParams(actLp);
+        container.addView(actionBtn);
+
+        final AlertDialog[] dialogRef = new AlertDialog[1];
+        LinearLayout titleHeader = buildDialogHeader(
+                dialogCtx,
+                "Update Fleet Apps",
+                p,
+                () -> {
+                    if (dialogRef[0] != null) dialogRef[0].dismiss();
+                });
+
+        actionBtn.setOnClickListener(v -> runFleetUpdateCheckAndInstall(
+                dialogCtx, p, dialogRef, actionBtn, bannerView, appRows, installed));
+
+        AlertDialog dialog = newThemedDialogBuilder(p)
+                .setCustomTitle(titleHeader)
+                .setView(container)
+                .create();
+        dialogRef[0] = dialog;
+        dialog.show();
+        Window dw = dialog.getWindow();
+        if (dw != null) {
+            GradientDrawable dialogBg = new GradientDrawable();
+            dialogBg.setColor(p.bgCard);
+            dialogBg.setCornerRadius(dp(16));
+            dialogBg.setStroke(dp(1), p.border);
+            dw.setBackgroundDrawable(new InsetDrawable(dialogBg, dp(16)));
+        }
+    }
+
+    private LinearLayout buildFleetUpdateRow(
+            Context ctx,
+            ThemePalette p,
+            FleetAppUpdater.AppDescriptor desc,
+            String subtitleText,
+            String pillText) {
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(10), dp(12), dp(10));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(p.bgInput);
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), p.border);
+        row.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(8);
+        row.setLayoutParams(lp);
+
+        LinearLayout labels = new LinearLayout(ctx);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        labels.setPaddingRelative(0, 0, dp(8), 0);
+
+        TextView title = new TextView(ctx);
+        title.setText(desc.installLast ? (desc.displayName + " (updates last)") : desc.displayName);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(p.textPrimary);
+
+        TextView sub = new TextView(ctx);
+        sub.setText(subtitleText);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        sub.setTextColor(p.textSecondary);
+        sub.setFontFeatureSettings(CaliberMotionSpec.FONT_FEATURE_TABULAR_ZERO);
+
+        labels.addView(title);
+        labels.addView(sub);
+
+        TextView pill = new TextView(ctx);
+        pill.setText(pillText);
+        pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        pill.setTypeface(Typeface.DEFAULT_BOLD);
+        int pillFg = p.textPrimary;
+        int pillFill = p.btnSecondaryBg;
+        if ("UP TO DATE".equals(pillText)) {
+            pillFg = p.pillOkFg;
+            pillFill = p.pillOkBg;
+        } else if ("UPDATE AVAILABLE".equals(pillText) || "INSTALL AVAILABLE".equals(pillText)) {
+            pillFg = p.pillWarnFg;
+            pillFill = p.pillWarnBg;
+        } else if ("DOWNGRADE BLOCKED".equals(pillText)) {
+            pillFg = p.pillErrFg;
+            pillFill = p.pillErrBg;
+        }
+        pill.setTextColor(pillFg);
+        pill.setPadding(dp(8), dp(4), dp(8), dp(4));
+        GradientDrawable pillBg = new GradientDrawable();
+        pillBg.setColor(pillFill);
+        pillBg.setCornerRadius(dp(999));
+        pillBg.setStroke(dp(1), p.border);
+        pill.setBackground(pillBg);
+
+        row.addView(labels);
+        row.addView(pill);
+        return row;
+    }
+
+    private void downloadRelayBinaryToPath(String endpointPath, java.nio.file.Path destPath) throws Exception {
+        ChaosConfigStore cfg = ChaosConfigStore.get(this);
+        String secret = cfg.secretHex();
+        if (!ChaosConfigStore.isValidRelaySecretHex(secret)) {
+            throw new IllegalStateException("Relay URL or Pairing Secret not configured");
+        }
+        String ownerHash = (SealedConfig.OWNER_SUB_PBKDF2_SHA256 != null
+                && !SealedConfig.OWNER_SUB_PBKDF2_SHA256.contains("REPLACE_WITH_"))
+                ? SealedConfig.OWNER_SUB_PBKDF2_SHA256
+                : "";
+        List<MultiTransportFailover.Candidate> candidates = MultiTransportFailover.buildCandidates(
+                cfg.wsUrl(),
+                cfg.tunnelWsUrl(),
+                cfg.lanWsUrl(),
+                cfg.ccb1Beacon(),
+                cfg.e2eeKeyBytesOrNull(),
+                ownerHash,
+                System.currentTimeMillis());
+        if (candidates.isEmpty()) {
+            throw new IllegalStateException("Relay URL or Pairing Secret not configured");
+        }
+        Exception lastErr = null;
+        for (MultiTransportFailover.Candidate cand : candidates) {
+            String baseUrl = !cand.httpUrl.isEmpty() ? cand.httpUrl : resolveRelayHttpBaseUrl(cand.wsUrl);
+            if (baseUrl.isEmpty()) {
+                continue;
+            }
+            HttpURLConnection conn = (HttpURLConnection) new URL(baseUrl + endpointPath).openConnection();
+            try {
+                if (conn instanceof HttpsURLConnection) {
+                    boolean requireSealedPin = SealedConfig.SEALED_MODE
+                            && MultiTransportFailover.KIND_RELAY.equals(cand.kind)
+                            && cand.spkiPinSha256.isEmpty();
+                    boolean hasPin = !cand.spkiPinSha256.isEmpty() || requireSealedPin;
+                    if (hasPin || MultiTransportFailover.KIND_TUNNEL.equals(cand.kind)) {
+                        SSLSocketFactory sf = MultiTransportFailover.buildPinnedSslSocketFactory(
+                                cand.spkiPinSha256, requireSealedPin);
+                        ((HttpsURLConnection) conn).setSSLSocketFactory(sf);
+                    }
+                }
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(10_000);
+                conn.setReadTimeout(30_000);
+                conn.setInstanceFollowRedirects(false);
+                conn.setUseCaches(false);
+                conn.setRequestProperty("User-Agent", DEFAULT_USER_AGENT);
+                conn.setRequestProperty("Authorization", "Bearer " + secret);
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    throw new IllegalStateException("APK_DOWNLOAD_HTTP_" + code);
+                }
+                long total = 0L;
+                byte[] buf = new byte[65_536];
+                try (InputStream in = conn.getInputStream();
+                     OutputStream out = java.nio.file.Files.newOutputStream(destPath)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        total += n;
+                        if (total > FleetAppUpdater.MAX_APK_VERIFY_BYTES) {
+                            throw new SecurityException("APK_TOO_LARGE");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                }
+                return;
+            } catch (Exception e) {
+                lastErr = e;
+            } finally {
+                conn.disconnect();
+            }
+        }
+        throw lastErr != null ? lastErr : new IllegalStateException("APK download failed");
+    }
+
+    private void runFleetUpdateCheckAndInstall(
+            Context dialogCtx,
+            ThemePalette p,
+            AlertDialog[] dialogRef,
+            Button actionBtn,
+            TextView bannerView,
+            LinearLayout appRows,
+            Map<String, FleetAppUpdater.InstalledAppInfo> installed) {
+        if (pendingFleetUpdateResetRunnable != null) {
+            uiHandler.removeCallbacks(pendingFleetUpdateResetRunnable);
+            pendingFleetUpdateResetRunnable = null;
+        }
+        final boolean reduced = isReducedMotionEnabled();
+        final CaliberAsyncAction.TransitionResult begin = fleetUpdateAction.tryBegin(System.currentTimeMillis(), reduced);
+        if (!begin.accepted) {
+            return;
+        }
+        final long token = begin.token;
+        performCaliberHaptic(actionBtn, begin.haptic);
+        applyOpticalLabelSwap(actionBtn, begin.displayLabel, begin.tapScale, begin.motionDurationMs);
+        bannerView.setVisibility(View.GONE);
+
+        submitUserAction(() -> {
+            try {
+                JSONObject resp = executeRelayRestCall("GET", "/fleet/updates/manifest", null);
+                int code = resp.optInt("_http_status", 0);
+                if (code < 200 || code >= 300) {
+                    String errTag = resp.optString("error", "HTTP_" + code);
+                    throw new IllegalStateException(errTag);
+                }
+                List<FleetAppUpdater.AppReleaseSpec> releases = FleetAppUpdater.parseFleetManifestJson(resp.toString());
+                String sumsTxt = resp.optString("sha256sums_txt", "");
+                Map<String, String> sha256Sums = FleetAppUpdater.parseSha256Sums(sumsTxt);
+                List<FleetAppUpdater.AppComparison> comparisons = FleetAppUpdater.compareInstalledVsLatest(releases, installed);
+                List<FleetAppUpdater.AppReleaseSpec> eligible = new ArrayList<>();
+                for (FleetAppUpdater.AppComparison c : comparisons) {
+                    if (c.status.eligibleForInstall && c.latest != null) {
+                        eligible.add(c.latest);
+                    }
+                }
+                List<FleetAppUpdater.AppReleaseSpec> ordered = FleetAppUpdater.orderInstallQueue(eligible);
+                String nudge = FleetAppUpdater.postUpdateReopenNudgeText(ordered);
+
+                if (!ordered.isEmpty()) {
+                    java.nio.file.Path cacheRoot = new java.io.File(getCacheDir(), "fleet-updates").toPath();
+                    java.nio.file.Files.createDirectories(cacheRoot);
+                    Map<String, java.nio.file.Path> stagedApks = new LinkedHashMap<>();
+                    Map<String, String> pinnedSigners = new LinkedHashMap<>();
+                    for (FleetAppUpdater.AppReleaseSpec spec : ordered) {
+                        String localPin = getInstalledSignerCertSha256(spec.packageName);
+                        if (localPin.isEmpty()) {
+                            // Fail closed unless an on-device OS-verified signing cert exists for the target package.
+                            throw new FleetAppUpdater.VerificationException(
+                                    "SIGNER_UNPINNED",
+                                    "No local pinned RSA-4096 signer certificate for " + spec.packageName);
+                        }
+                        java.nio.file.Path dest = cacheRoot.resolve(spec.apkFilename).normalize();
+                        if (!dest.startsWith(cacheRoot.normalize())) {
+                            throw new FleetAppUpdater.VerificationException(
+                                    "INVALID_MANIFEST",
+                                    "APK destination escapes update cache for " + spec.packageName);
+                        }
+                        downloadRelayBinaryToPath("/fleet/updates/apk/" + spec.apkFilename, dest);
+                        stagedApks.put(spec.packageName, dest);
+                        pinnedSigners.put(spec.packageName, localPin);
+                    }
+                    FleetAppUpdater.runVerifiedFleetUpdate(
+                            ordered,
+                            stagedApks,
+                            sha256Sums,
+                            installed,
+                            pinnedSigners,
+                            (spec, verifiedApk, isSelf) -> installVerifiedApkWithPackageInstaller(
+                                    spec, verifiedApk, sha256Sums,
+                                    installed.containsKey(spec.packageName) ? installed.get(spec.packageName).versionCode : 0L,
+                                    pinnedSigners.get(spec.packageName)));
+                }
+
+                final String settledBanner = !nudge.isEmpty()
+                        ? nudge
+                        : (ordered.isEmpty() ? "All Chaos fleet apps are up to date." : "Verified updates handed to Android PackageInstaller.");
+
+                uiHandler.post(() -> {
+                    if (isFinishing() || isDestroyed() || dialogRef[0] == null || !dialogRef[0].isShowing()) {
+                        return;
+                    }
+                    appRows.removeAllViews();
+                    for (FleetAppUpdater.AppComparison c : comparisons) {
+                        String instVer = (c.installed != null && c.installed.versionCode > 0L)
+                                ? (c.installed.versionName.isEmpty() ? String.valueOf(c.installed.versionCode) : c.installed.versionName)
+                                : "None";
+                        String latVer = c.latest != null ? c.latest.versionName : "Unavailable";
+                        appRows.addView(buildFleetUpdateRow(
+                                dialogCtx, p, c.descriptor, "Installed: " + instVer + " -> Latest: " + latVer, c.status.pillLabel));
+                    }
+                    bannerView.setText(settledBanner);
+                    bannerView.setVisibility(View.VISIBLE);
+
+                    CaliberAsyncAction.TransitionResult okTr = fleetUpdateAction.completeSuccess(
+                            token, System.currentTimeMillis(), isReducedMotionEnabled());
+                    if (okTr.accepted) {
+                        performCaliberHaptic(actionBtn, okTr.haptic);
+                        String displayLbl = ordered.isEmpty() ? "\u2713 Up to date" : okTr.displayLabel;
+                        applyConfirmLabelPulse(actionBtn, displayLbl, okTr.motionDurationMs);
+                        if (pendingFleetUpdateResetRunnable != null) {
+                            uiHandler.removeCallbacks(pendingFleetUpdateResetRunnable);
+                        }
+                        pendingFleetUpdateResetRunnable = () -> {
+                            if (isFinishing() || isDestroyed() || dialogRef[0] == null || !dialogRef[0].isShowing()) {
+                                return;
+                            }
+                            CaliberAsyncAction.TransitionResult rst = fleetUpdateAction.onAutoResetTimer(token);
+                            if (rst.accepted) {
+                                actionBtn.setText(rst.displayLabel);
+                            }
+                        };
+                        uiHandler.postDelayed(pendingFleetUpdateResetRunnable, okTr.autoResetDelayMs);
+                    }
+                });
+            } catch (Throwable t) {
+                uiHandler.post(() -> {
+                    if (isFinishing() || isDestroyed() || dialogRef[0] == null || !dialogRef[0].isShowing()) {
+                        return;
+                    }
+                    CaliberAsyncAction.TransitionResult errTr = fleetUpdateAction.completeError(
+                            token, t, System.currentTimeMillis(), isReducedMotionEnabled());
+                    if (errTr.accepted) {
+                        performCaliberHaptic(actionBtn, errTr.haptic);
+                        actionBtn.setText("Retry");
+                        bannerView.setText(errTr.errorBannerText);
+                        bannerView.setVisibility(View.VISIBLE);
+                    }
+                });
+            }
+        });
+    }
+
+    /**
+     * Launch standard user-consented Android PackageInstaller session strictly AFTER
+     * FleetAppUpdater.verifyApkBeforeInstall succeeds (never bypassing OS consent or Play Protect).
+     */
+    void installVerifiedApkWithPackageInstaller(
+            FleetAppUpdater.AppReleaseSpec release,
+            java.nio.file.Path apkPath,
+            Map<String, String> sha256Sums,
+            long installedVersionCode,
+            String pinnedSignerSha256) throws Exception {
+        FleetAppUpdater.verifyApkBeforeInstall(apkPath, release, sha256Sums, installedVersionCode, pinnedSignerSha256);
+        PackageInstaller installer = getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params =
+                new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setAppPackageName(release.packageName);
+        int sessionId = installer.createSession(params);
+        PackageInstaller.Session session = null;
+        try {
+            session = installer.openSession(sessionId);
+            try (InputStream in = java.nio.file.Files.newInputStream(apkPath);
+                 OutputStream out = session.openWrite(release.apkFilename, 0, -1)) {
+                byte[] buf = new byte[65_536];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+                session.fsync(out);
+            }
+            Intent callback = new Intent(this, PackageReplacedReceiver.class);
+            callback.setAction(PackageReplacedReceiver.ACTION_FLEET_INSTALL_STATUS);
+            PendingIntent statusIntent = PendingIntent.getBroadcast(
+                    this,
+                    sessionId,
+                    callback,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+            session.commit(statusIntent.getIntentSender());
+        } catch (Throwable exc) {
+            if (session != null) {
+                try {
+                    session.abandon();
+                } catch (Throwable ignored) {
+                }
+            }
+            throw exc;
+        } finally {
+            if (session != null) {
+                try {
+                    session.close();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 

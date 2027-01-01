@@ -198,6 +198,77 @@ def validate_tunnel_token_file(token_file: str | Path) -> Path:
     return cand.resolve()
 
 
+def resolve_tunnel_mode_config(
+    *,
+    mode: str = "quick",
+    hostname: str = "",
+    token_file: str | Path | None = None,
+    allow_quick_fallback: bool = False,
+) -> dict[str, Any]:
+    """Resolve effective tunnel mode with fail-closed 0600 named checks & opt-in quick disaster fallback.
+
+    Rules (#437 / D1-A):
+      - `named` mode requires valid DNS `hostname` AND a regular, non-symlink, uid-owned
+        `0600`/`0400` `token_file`.
+      - Insecure permissions (e.g. `0644`), symlinks, or invalid hostnames ALWAYS fail closed,
+        even when `allow_quick_fallback=True` (never mask a security violation).
+      - When `allow_quick_fallback=True` and named credentials (`hostname` / `token_file`) are
+        absent/unprovisioned, falls back explicitly to `quick` disaster mode with `fallback_active=True`.
+    """
+    norm_mode = str(mode or "quick").strip().lower()
+    if norm_mode not in ("quick", "named"):
+        raise ValueError(f"Unsupported tunnel mode: {mode!r} (expected 'quick' or 'named')")
+    if norm_mode == "quick":
+        return {
+            "effective_mode": "quick",
+            "requested_mode": "quick",
+            "fallback_active": False,
+            "hostname": "",
+            "named_https_url": "",
+            "token_file": None,
+        }
+
+    raw_host = str(hostname or "").strip()
+    raw_tf = str(token_file or "").strip()
+    if not raw_host or not raw_tf:
+        if allow_quick_fallback:
+            return {
+                "effective_mode": "quick",
+                "requested_mode": "named",
+                "fallback_active": True,
+                "fallback_reason": "named_credentials_unprovisioned",
+                "hostname": "",
+                "named_https_url": "",
+                "token_file": None,
+            }
+        if not raw_host:
+            validate_named_tunnel_hostname(raw_host)
+        validate_tunnel_token_file(raw_tf)
+
+    clean_host = validate_named_tunnel_hostname(raw_host)
+    cand = Path(raw_tf).expanduser()
+    if not os.path.lexists(cand):
+        if allow_quick_fallback:
+            return {
+                "effective_mode": "quick",
+                "requested_mode": "named",
+                "fallback_active": True,
+                "fallback_reason": "named_token_file_missing",
+                "hostname": "",
+                "named_https_url": "",
+                "token_file": None,
+            }
+    verified_tf = validate_tunnel_token_file(cand)
+    return {
+        "effective_mode": "named",
+        "requested_mode": "named",
+        "fallback_active": False,
+        "hostname": clean_host,
+        "named_https_url": f"https://{clean_host}",
+        "token_file": verified_tf,
+    }
+
+
 def build_cloudflared_command(
     *,
     cloudflared_bin: str = "cloudflared",
@@ -1039,6 +1110,7 @@ def _save_tunnel_state(
     url: str,
     port: int,
     mode: str,
+    token_file: str | Path | None = None,
 ) -> None:
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
         return
@@ -1048,16 +1120,16 @@ def _save_tunnel_state(
     if not clean_url:
         return
     secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _write_json_0600(
-        secrets_dir / _TUNNEL_STATE_FILE,
-        {
-            "pid": pid,
-            "url": clean_url,
-            "port": port,
-            "mode": str(mode or "quick").strip().lower(),
-            "updated_at_ms": int(time.time() * 1000),
-        },
-    )
+    doc: dict[str, Any] = {
+        "pid": pid,
+        "url": clean_url,
+        "port": port,
+        "mode": str(mode or "quick").strip().lower(),
+        "updated_at_ms": int(time.time() * 1000),
+    }
+    if doc["mode"] == "named" and token_file:
+        doc["token_file"] = _canonical_path_str(token_file)
+    _write_json_0600(secrets_dir / _TUNNEL_STATE_FILE, doc)
 
 
 def _clear_tunnel_state(secrets_dir: Path) -> None:
@@ -1254,19 +1326,26 @@ def run_tunnel_supervisor(
     preserve_healthy_on_stop: bool | None = None,
     terminate_pid_fn: Callable[[int, int], None] | None = None,
     list_orphan_pids_fn: Callable[[], list[int]] | None = None,
+    allow_quick_fallback: bool = False,
 ) -> int:
     """Supervise cloudflared and auto-publish encrypted CCB1. beacons on start, rotation, and refresh."""
-    norm_mode = str(mode or "quick").strip().lower()
-    named_https_url = ""
-    if norm_mode == "named":
-        clean_host = validate_named_tunnel_hostname(hostname)
-        named_https_url = f"https://{clean_host}"
+    resolved_cfg = resolve_tunnel_mode_config(
+        mode=mode,
+        hostname=hostname,
+        token_file=token_file,
+        allow_quick_fallback=allow_quick_fallback,
+    )
+    norm_mode = str(resolved_cfg["effective_mode"])
+    named_https_url = str(resolved_cfg["named_https_url"])
+    eff_token_file = resolved_cfg["token_file"]
+    if resolved_cfg.get("fallback_active"):
+        _log_safe(f"named_tunnel_quick_disaster_fallback reason={resolved_cfg.get('fallback_reason', 'unknown')}")
 
     cmd = build_cloudflared_command(
         cloudflared_bin=cloudflared_bin,
         mode=norm_mode,
         local_port=local_port,
-        token_file=token_file,
+        token_file=eff_token_file,
     )
     local_relay_url = f"http://127.0.0.1:{local_port}"
     eff_stop = stop_event or threading.Event()
@@ -1280,17 +1359,28 @@ def run_tunnel_supervisor(
     real_os_reap = popen_factory is None and pid_alive_fn is None and proc_cmdline_fn is None
     eff_terminate_pid = terminate_pid_fn or (_default_kill_pid if real_os_reap else None)
 
-    def _do_reap_pid(target_pid: int, expected_starttime: int | None = None) -> bool:
+    def _do_reap_pid(
+        target_pid: int,
+        expected_starttime: int | None = None,
+        expected_token_file: str | Path | None = None,
+    ) -> bool:
         if eff_terminate_pid is None:
             return False
         captured_start = expected_starttime if expected_starttime is not None else (
             _read_proc_starttime_ticks(target_pid) if real_os_reap else None
         )
+        pinned_tf = expected_token_file if expected_token_file is not None else eff_token_file
 
         def _verify_pid(p: int) -> bool:
-            if not _is_valid_cloudflared_cmdline(
-                eff_proc_cmdline(p), mode=norm_mode, local_port=local_port, token_file=token_file
-            ):
+            cmdline = eff_proc_cmdline(p)
+            matches_quick = _is_valid_cloudflared_cmdline(
+                cmdline, mode="quick", local_port=local_port, token_file=None
+            )
+            # Never match an arbitrary named cloudflared process unless pinned to a specific token_file!
+            matches_named = bool(pinned_tf) and _is_valid_cloudflared_cmdline(
+                cmdline, mode="named", local_port=local_port, token_file=pinned_tf
+            )
+            if not (matches_quick or matches_named):
                 return False
             if real_os_reap and sys.platform.startswith("linux"):
                 try:
@@ -1317,37 +1407,47 @@ def run_tunnel_supervisor(
     def _reap_stale_orphans(exclude_pid: int | None = None) -> None:
         if eff_terminate_pid is None:
             return
-        candidates: dict[int, int | None] = {}
+        candidates: dict[int, tuple[int | None, str | Path | None]] = {}
         state_doc = _read_private_json_safe(secrets_dir / _TUNNEL_STATE_FILE, _MAX_STATE_BYTES)
         if isinstance(state_doc, dict):
             raw_pid = state_doc.get("pid")
             raw_port = state_doc.get("port")
             raw_mode = str(state_doc.get("mode") or "quick").strip().lower()
+            recorded_tf = str(state_doc.get("token_file") or "").strip() or eff_token_file
             if (
                 not isinstance(raw_pid, bool)
                 and isinstance(raw_pid, int)
                 and raw_pid > 1
                 and raw_pid != exclude_pid
                 and raw_port == local_port
-                and raw_mode == norm_mode
+                and raw_mode in ("quick", "named")
                 and eff_pid_alive(raw_pid)
+                and (raw_mode == "quick" or bool(recorded_tf))
                 and _is_valid_cloudflared_cmdline(
-                    eff_proc_cmdline(raw_pid), mode=norm_mode, local_port=local_port, token_file=token_file
+                    eff_proc_cmdline(raw_pid), mode=raw_mode, local_port=local_port, token_file=recorded_tf
                 )
             ):
-                candidates[raw_pid] = _read_proc_starttime_ticks(raw_pid) if real_os_reap else None
+                candidates[raw_pid] = (
+                    _read_proc_starttime_ticks(raw_pid) if real_os_reap else None,
+                    recorded_tf if raw_mode == "named" else None,
+                )
         if list_orphan_pids_fn is not None:
             for orphan_pid in list_orphan_pids_fn():
                 if not isinstance(orphan_pid, bool) and isinstance(orphan_pid, int) and orphan_pid > 1 and orphan_pid != exclude_pid:
-                    candidates.setdefault(orphan_pid, None)
+                    candidates.setdefault(orphan_pid, (None, eff_token_file))
         elif real_os_reap:
-            for orphan_pid in _list_matching_cloudflared_pids(
-                mode=norm_mode, local_port=local_port, token_file=token_file
-            ):
-                if orphan_pid != exclude_pid:
-                    candidates[orphan_pid] = _read_proc_starttime_ticks(orphan_pid)
+            scan_modes: list[tuple[str, str | Path | None]] = [("quick", None)]
+            if eff_token_file:
+                scan_modes.append(("named", eff_token_file))
+            for scan_mode, scan_tf in scan_modes:
+                for orphan_pid in _list_matching_cloudflared_pids(
+                    mode=scan_mode, local_port=local_port, token_file=scan_tf
+                ):
+                    if orphan_pid != exclude_pid:
+                        candidates[orphan_pid] = (_read_proc_starttime_ticks(orphan_pid), scan_tf)
         for orphan_pid in sorted(candidates):
-            _do_reap_pid(orphan_pid, expected_starttime=candidates[orphan_pid])
+            st_ticks, pinned_tf = candidates[orphan_pid]
+            _do_reap_pid(orphan_pid, expected_starttime=st_ticks, expected_token_file=pinned_tf)
 
     state_lock = threading.Lock()
     current_url: dict[str, str] = {"value": named_https_url}
@@ -1365,7 +1465,7 @@ def run_tunnel_supervisor(
         local_port=local_port,
         mode=norm_mode,
         named_https_url=named_https_url,
-        token_file=token_file,
+        token_file=eff_token_file,
         proc_cmdline_fn=proc_cmdline_fn,
         pid_alive_fn=eff_pid_alive,
         health_check_fn=health_check_fn,
@@ -1382,6 +1482,7 @@ def run_tunnel_supervisor(
             url=adopted_url,
             port=local_port,
             mode=norm_mode,
+            token_file=eff_token_file,
         )
         _log_safe("adopted_running_cloudflared")
     elif popen_factory is not None:
@@ -1419,6 +1520,7 @@ def run_tunnel_supervisor(
                 url=url_val,
                 port=local_port,
                 mode=norm_mode,
+                token_file=eff_token_file,
             )
 
     def _stderr_reader() -> None:
@@ -1680,6 +1782,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Terminate child or adopted cloudflared cleanly on SIGTERM/SIGINT instead of preserving.",
     )
+    ap.add_argument(
+        "--allow-quick-fallback",
+        action="store_true",
+        help="Disaster fallback only: fall back to Quick Tunnel when named credentials are unprovisioned (never masks insecure 0644/symlink token files).",
+    )
     args = ap.parse_args(argv)
 
     stop_event = threading.Event()
@@ -1705,6 +1812,7 @@ def main(argv: list[str] | None = None) -> int:
         ttl_ms=args.ttl_ms,
         stop_event=stop_event,
         preserve_healthy_on_stop=False if args.no_preserve_on_stop else None,
+        allow_quick_fallback=bool(args.allow_quick_fallback),
     )
 
 

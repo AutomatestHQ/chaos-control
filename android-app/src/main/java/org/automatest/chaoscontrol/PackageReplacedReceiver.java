@@ -14,6 +14,11 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
     private static final String TAG = "ChaosControl";
     static final String ACTION_MY_PACKAGE_REPLACED = "android.intent.action.MY_PACKAGE_REPLACED";
     static final String ACTION_BOOT_COMPLETED = "android.intent.action.BOOT_COMPLETED";
+    static final String ACTION_FLEET_INSTALL_STATUS = "org.automatest.chaoscontrol.FLEET_INSTALL_STATUS";
+    private static final String EXTRA_STATUS = "android.content.pm.extra.STATUS";
+    private static final String EXTRA_INTENT = "android.intent.extra.INTENT";
+    private static final int STATUS_PENDING_USER_ACTION = -1;
+    private static final int STATUS_SUCCESS = 0;
 
     static boolean isRestartAction(String action) {
         return ACTION_MY_PACKAGE_REPLACED.equals(action)
@@ -113,6 +118,10 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
             return;
         }
         String action = intent.getAction();
+        if (ACTION_FLEET_INSTALL_STATUS.equals(action)) {
+            handleFleetInstallStatus(context, intent);
+            return;
+        }
         if (!isRestartAction(action)) {
             return;
         }
@@ -142,6 +151,28 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
             Log.w(TAG, "Relay auto-restart skipped: " + exc.getClass().getSimpleName());
             cfg.markPostUpdateRecoveryPending(System.currentTimeMillis());
             notifyPostUpdateRecoveryBestEffort(context, action);
+        }
+    }
+
+    private static void handleFleetInstallStatus(Context context, Intent intent) {
+        try {
+            int status = (int) Intent.class
+                    .getMethod("getIntExtra", String.class, int.class)
+                    .invoke(intent, EXTRA_STATUS, -999);
+            if (status == STATUS_PENDING_USER_ACTION) {
+                Object rawConfirm = Intent.class
+                        .getMethod("getParcelableExtra", String.class)
+                        .invoke(intent, EXTRA_INTENT);
+                if (rawConfirm instanceof Intent) {
+                    Intent confirm = (Intent) rawConfirm;
+                    Intent.class.getMethod("addFlags", int.class).invoke(confirm, 0x10000000);
+                    Context.class.getMethod("startActivity", Intent.class).invoke(context, confirm);
+                }
+            } else if (status != STATUS_SUCCESS) {
+                Log.w(TAG, "Fleet PackageInstaller status=" + status);
+            }
+        } catch (Throwable exc) {
+            Log.w(TAG, "Fleet install callback skipped: " + exc.getClass().getSimpleName());
         }
     }
 

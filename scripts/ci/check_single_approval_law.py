@@ -186,6 +186,9 @@ RUNTIME_PYTHON_FILES = (
     "desktop-agent/vr_copilot_relay_bridge.py",
     "core/file_transfer_contract.py",
     "desktop-agent/file_transfer_backend.py",
+    "core/fleet_app_updater.py",
+    "core/dashboard_device_farm_telemetry_bridge.py",
+    "scripts/release/release_contract.py",
 )
 
 PROTOCOL_MANIFEST_REL = "core/protocol_manifest.json"

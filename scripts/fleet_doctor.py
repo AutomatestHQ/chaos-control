@@ -20,6 +20,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import sys
 import time
 import urllib.error
@@ -105,6 +106,33 @@ def _validate_relay_url(relay_url: str) -> str:
     if parsed.query or parsed.fragment:
         raise ValueError("relay_url must not include query or fragment")
     return clean
+
+
+def inspect_tunnel_token_file(token_file: str | Path) -> dict[str, Any]:
+    """Read-only 0600/0400 permission & non-symlink audit for Cloudflare Named Tunnel token file (#437)."""
+    cand = Path(str(token_file or "").strip()).expanduser()
+    try:
+        st = os.lstat(cand)
+    except OSError:
+        return {"ok": False, "code": "TUNNEL_TOKEN_MISSING", "detail": "Named tunnel token file missing"}
+    if stat.S_ISLNK(st.st_mode) or cand.is_symlink():
+        return {"ok": False, "code": "TUNNEL_TOKEN_PERMS_INSECURE", "detail": "Named tunnel token file is a symlink"}
+    if not stat.S_ISREG(st.st_mode):
+        return {"ok": False, "code": "TUNNEL_TOKEN_PERMS_INSECURE", "detail": "Named tunnel token file is not regular"}
+    if os.name == "posix":
+        mode = stat.S_IMODE(st.st_mode)
+        if st.st_uid != os.getuid():
+            return {"ok": False, "code": "TUNNEL_TOKEN_PERMS_INSECURE", "detail": "Named tunnel token file wrong uid"}
+        if mode not in (0o600, 0o400):
+            return {
+                "ok": False,
+                "code": "TUNNEL_TOKEN_PERMS_INSECURE",
+                "mode_octal": oct(mode),
+                "detail": f"Named tunnel token file mode {oct(mode)} must be 0o600 or 0o400",
+            }
+    if st.st_size <= 0:
+        return {"ok": False, "code": "TUNNEL_TOKEN_EMPTY", "detail": "Named tunnel token file is empty"}
+    return {"ok": True, "code": "OK", "mode_octal": oct(stat.S_IMODE(st.st_mode)) if os.name == "posix" else "0o600"}
 
 
 def _is_loopback_host(hostname: str | None) -> bool:

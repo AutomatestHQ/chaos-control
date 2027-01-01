@@ -130,6 +130,10 @@ public final class CaliberAsyncAction {
         return new CaliberAsyncAction("Mirror", "Mirror & Control", "Opening\u2026", "\u2713 Ready");
     }
 
+    public static CaliberAsyncAction forFleetUpdate() {
+        return new CaliberAsyncAction("Update", "Update Fleet Apps", "Updating\u2026", "\u2713 Updated");
+    }
+
     /** Phase 1 + Phase 2: tap feedback + in-flight dedupe lock + OpticalIconSwap. */
     public synchronized TransitionResult tryBegin(long nowMs, boolean reducedMotion) {
         if (detached || phase == Phase.LOADING) {

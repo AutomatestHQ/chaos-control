@@ -23,6 +23,11 @@ from pathlib import Path
 from typing import Any
 
 _X11_DISPLAY_RE = re.compile(r"^:[0-9]+(?:\.[0-9]+)?$")
+_DNS_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$",
+    re.IGNORECASE,
+)
+_ALLOWED_TUNNEL_TOKEN_MODES = frozenset({0o600, 0o400})
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -114,6 +119,7 @@ def render_tunnel_service_manifest(
     python_executable: str | None = None,
     tunnel_script: str | Path | None = None,
     cloudflared_bin: str = "cloudflared",
+    allow_quick_fallback: bool = False,
 ) -> str:
     """Render v4-managed chaos-control-tunnel.service (quick default or named with --token-file)."""
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
@@ -136,13 +142,15 @@ def render_tunnel_service_manifest(
 
     extra_args = ""
     if norm_mode == "named":
-        clean_host = _validate_systemd_token(str(hostname or "").strip().lower(), "hostname")
-        if not clean_host:
-            raise ValueError("hostname is required when mode='named'")
+        clean_host = _validate_systemd_token(str(hostname or "").strip().lower().rstrip("."), "hostname")
+        if not clean_host or not _DNS_HOSTNAME_RE.fullmatch(clean_host):
+            raise ValueError("hostname must be a valid bare DNS hostname when mode='named'")
         if not token_file:
             raise ValueError("token_file is required when mode='named'")
         clean_tf = _validate_systemd_token(str(Path(token_file).expanduser().resolve()), "token_file")
         extra_args = f' --hostname "{clean_host}" --token-file "{clean_tf}"'
+        if allow_quick_fallback:
+            extra_args += " --allow-quick-fallback"
 
     return (
         f"{V4_MANAGED_UNIT_MARKER}\n"
@@ -166,6 +174,30 @@ def render_tunnel_service_manifest(
     )
 
 
+def _verify_named_tunnel_token_file(token_file: str | Path) -> Path:
+    """Fail-closed 0600/0400 regular non-symlink check for named tunnel token file (#437)."""
+    cand = Path(str(token_file or "").strip()).expanduser()
+    try:
+        st = os.lstat(cand)
+    except OSError as exc:
+        raise ValueError("Named tunnel token_file does not exist or cannot be stat'd") from exc
+    if stat.S_ISLNK(st.st_mode) or cand.is_symlink():
+        raise PermissionError("Refusing symlink named tunnel token_file")
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError("Named tunnel token_file must be a regular file")
+    if os.name == "posix":
+        if st.st_uid != os.getuid():
+            raise PermissionError("Named tunnel token_file must be owned by current uid")
+        mode = stat.S_IMODE(st.st_mode)
+        if mode not in _ALLOWED_TUNNEL_TOKEN_MODES:
+            raise PermissionError(
+                f"Named tunnel token_file permissions too permissive (got {oct(mode)}, require 0o600 or 0o400)"
+            )
+    if st.st_size <= 0:
+        raise ValueError("Named tunnel token_file must not be empty")
+    return cand.resolve()
+
+
 def write_workstation_relay_services(
     *,
     secrets_dir: str | Path,
@@ -182,6 +214,8 @@ def write_workstation_relay_services(
     enable_service: bool = False,
     run_systemctl: bool = True,
     systemctl_runner: Callable[[list[str]], Any] | None = None,
+    validate_token_file: bool = True,
+    allow_quick_fallback: bool = False,
 ) -> dict[str, Any]:
     """Write 0600 relay env file and v4-managed relay/tunnel systemd user unit files."""
     clean_secret = _validate_no_ctrl(relay_secret or "", "relay_secret")
@@ -190,6 +224,10 @@ def write_workstation_relay_services(
     for ch in clean_secret:
         if ch.isspace() or ch in ('"', "'", "\\", "%", "$"):
             raise ValueError(f"relay_secret contains forbidden character {ch!r}")
+
+    norm_mode = str(mode or "quick").strip().lower()
+    if norm_mode == "named" and validate_token_file:
+        _verify_named_tunnel_token_file(token_file or "")
 
     sec_dir = Path(secrets_dir).expanduser().resolve()
     sec_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -224,6 +262,7 @@ def write_workstation_relay_services(
         token_file=token_file,
         python_executable=python_executable,
         cloudflared_bin=cloudflared_bin,
+        allow_quick_fallback=allow_quick_fallback,
     )
     relay_unit_path = target_unit_dir / "chaos-control-relay.service"
     tunnel_unit_path = target_unit_dir / "chaos-control-tunnel.service"
