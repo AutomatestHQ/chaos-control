@@ -795,6 +795,60 @@ class DeviceRegistry:
         self._persist(now_ms=ts_ms)
         return dict(entry)
 
+    def verify_reusable_named_device(
+        self,
+        *,
+        slot: str,
+        nickname: str,
+        platform: str,
+    ) -> dict[str, Any]:
+        """Validate an existing active named device for in-place re-sealing with zero registry mutation (#451)."""
+        clean_slot = (slot or "").strip().lower()
+        clean_platform = (platform or "").strip().lower()
+        self._validate_profile_arg(clean_slot, clean_platform, None)
+        clean_nick = validate_nickname(nickname)
+        if clean_nick in VALID_SLOTS:
+            raise cc.ChaosSecurityError(
+                "NICKNAME_RESERVED",
+                f"Nickname '{clean_nick}' is reserved for canonical slot names {VALID_SLOTS}",
+            )
+        named = self._data.get("named_devices")
+        existing = named.get(clean_nick) if isinstance(named, dict) else None
+        if not isinstance(existing, dict):
+            raise cc.ChaosSecurityError(
+                "DEVICE_NOT_FOUND",
+                f"Named device '{clean_nick}' is not enrolled in registry",
+            )
+        if existing.get("status") != "active":
+            raise cc.ChaosSecurityError(
+                "DEVICE_NOT_ACTIVE",
+                f"Named device '{clean_nick}' is not active (status={existing.get('status')!r})",
+            )
+        if str(existing.get("slot") or "").strip().lower() != clean_slot:
+            raise cc.ChaosSecurityError(
+                "SLOT_MISMATCH",
+                f"Named device '{clean_nick}' slot {existing.get('slot')!r} does not match expected {clean_slot!r}",
+            )
+        if str(existing.get("platform") or "").strip().lower() != clean_platform:
+            raise cc.ChaosSecurityError(
+                "PLATFORM_MISMATCH",
+                f"Named device '{clean_nick}' platform {existing.get('platform')!r} does not match expected {clean_platform!r}",
+            )
+        stored_spki_b64 = str(existing.get("device_spki_b64") or "").strip()
+        stored_spki_sha = str(existing.get("spki_sha256") or "").strip().lower()
+        _, computed_sha = self._validate_spki_and_sha(stored_spki_b64)
+        if not stored_spki_sha or computed_sha != stored_spki_sha:
+            raise cc.ChaosSecurityError(
+                "SPKI_MISMATCH",
+                f"Named device '{clean_nick}' stored SPKI digest does not match device_spki_b64",
+            )
+        if self.is_spki_revoked(stored_spki_sha):
+            raise cc.ChaosSecurityError(
+                "DEVICE_SPKI_REVOKED",
+                f"Named device '{clean_nick}' SPKI is revoked and cannot be reused",
+            )
+        return dict(existing)
+
     def list_named_devices(
         self,
         *,

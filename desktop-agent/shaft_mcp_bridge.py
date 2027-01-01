@@ -2359,6 +2359,7 @@ class LinuxAtSpiAdapter(BaseDesktopUiAdapter):
                     real = cand.resolve(strict=True)
                     st = os.stat(real)
                     parent_st = os.stat(cand.parent)
+                    real_parent_st = os.stat(real.parent)
                 except OSError:
                     return "python3"
                 if (
@@ -2372,6 +2373,8 @@ class LinuxAtSpiAdapter(BaseDesktopUiAdapter):
                             and (st.st_mode & 0o022) == 0
                             and parent_st.st_uid in (0, os.getuid())
                             and (parent_st.st_mode & 0o022) == 0
+                            and real_parent_st.st_uid in (0, os.getuid())
+                            and (real_parent_st.st_mode & 0o022) == 0
                         )
                     )
                 ):

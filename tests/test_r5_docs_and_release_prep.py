@@ -177,10 +177,24 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
             sums_b = (dir_b / "SHA256SUMS.txt").read_bytes()
             self.assertEqual(sums_a, sums_b, "SHA256SUMS.txt is not byte-deterministic")
 
-            sbom_name = f"chaos-control-v{APP_VERSION}.cdx.json"
+            meta_a = (dir_a / "RELEASE_META.json").read_bytes()
+            meta_b = (dir_b / "RELEASE_META.json").read_bytes()
+            self.assertEqual(meta_a, meta_b, "RELEASE_META.json is not byte-deterministic")
+            meta = json.loads(meta_a.decode("utf-8"))
+            derived_ver = str(meta.get("version", "")).strip()
+            self.assertTrue(derived_ver)
+            self.assertGreater(int(meta.get("android_version_code", 0)), 0)
+
+            expected_archives = (
+                f"chaos-control-desktop-v{derived_ver}.tar.gz",
+                f"chaos-control-relay-v{derived_ver}.tar.gz",
+                f"chaos-control-android-source-v{derived_ver}.tar.gz",
+                f"chaos-control-tool-schemas-v{derived_ver}.tar.gz",
+            )
+            sbom_name = f"chaos-control-v{derived_ver}.cdx.json"
             names_a = sorted(p.name for p in dir_a.iterdir())
             names_b = sorted(p.name for p in dir_b.iterdir())
-            expected_names = sorted((*EXPECTED_ARCHIVES, sbom_name, "RELEASE_META.json", "SHA256SUMS.txt"))
+            expected_names = sorted((*expected_archives, sbom_name, "RELEASE_META.json", "SHA256SUMS.txt"))
             self.assertEqual(names_a, expected_names)
             self.assertEqual(names_b, expected_names)
 
@@ -188,7 +202,7 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
             for line in sums_a.decode("utf-8").splitlines():
                 digest, fname = line.split("  ", 1)
                 parsed_sums[fname] = digest
-            self.assertEqual(sorted(parsed_sums.keys()), sorted((*EXPECTED_ARCHIVES, sbom_name, "RELEASE_META.json")))
+            self.assertEqual(sorted(parsed_sums.keys()), sorted((*expected_archives, sbom_name, "RELEASE_META.json")))
             sbom_a = (dir_a / sbom_name).read_bytes()
             sbom_b = (dir_b / sbom_name).read_bytes()
             self.assertEqual(sbom_a, sbom_b, f"{sbom_name} is not byte-deterministic")
@@ -196,15 +210,9 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
             sbom_doc = json.loads(sbom_a.decode("utf-8"))
             self.assertEqual(sbom_doc.get("bomFormat"), "CycloneDX")
             self.assertEqual(sbom_doc.get("specVersion"), "1.5")
-            meta_a = (dir_a / "RELEASE_META.json").read_bytes()
-            meta_b = (dir_b / "RELEASE_META.json").read_bytes()
-            self.assertEqual(meta_a, meta_b, "RELEASE_META.json is not byte-deterministic")
             self.assertEqual(_sha256_bytes(meta_a), parsed_sums["RELEASE_META.json"])
-            meta = json.loads(meta_a.decode("utf-8"))
-            self.assertTrue(str(meta.get("version", "")))
-            self.assertGreater(int(meta.get("android_version_code", 0)), 0)
 
-            for arc_name in EXPECTED_ARCHIVES:
+            for arc_name in expected_archives:
                 raw_a = (dir_a / arc_name).read_bytes()
                 raw_b = (dir_b / arc_name).read_bytes()
                 self.assertEqual(raw_a, raw_b, f"Archive not byte-identical: {arc_name}")
@@ -247,13 +255,13 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
                                 dst.write_bytes(ef.read())
                                 dst.chmod(m.mode)
                         verified = verify_desktop_bundle.verify_bundle_manifest(
-                            extract_root / f"chaos-control-desktop-v{APP_VERSION}"
+                            extract_root / f"chaos-control-desktop-v{derived_ver}"
                         )
                         self.assertTrue(verified["ok"])
                         self.assertGreater(verified["verified_count"], 0)
                     elif "tool-schemas" in arc_name:
                         expected_json = {
-                            f"chaos-control-tool-schemas-v{APP_VERSION}/{fn}"
+                            f"chaos-control-tool-schemas-v{derived_ver}/{fn}"
                             for fn in ("function-declarations.json", "mcp.json", "openai.json", "openapi-3.1.json")
                         }
                         self.assertTrue(expected_json.issubset(set(member_names)))
@@ -477,7 +485,7 @@ class Round5DocsAndReleasePrepTests(unittest.TestCase):
             rel_pre_tar.mkdir()
             (rel_pre_tar / f"chaos-control-tool-schemas-v{APP_VERSION}.tar.gz").symlink_to(sentinel)
             with self.assertRaises(ValueError):
-                release_builder.build_release_assets(REPO_ROOT, rel_pre_tar)
+                release_builder.build_release_assets(REPO_ROOT, rel_pre_tar, version=APP_VERSION)
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "KEEP_INTACT\n")
 
             rel_pre_sum = tmp / "rel_pre_sum"

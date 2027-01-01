@@ -4762,8 +4762,12 @@ def create_a2a_stream_kex_offer(
         "canonical_target_host": clean_host,
         "viewer_identity_spki_sha256": viewer_id_sha,
         "consumed": False,
+        "_lock": threading.Lock(),
     }
     return offer_wire, pending_state
+
+
+_PENDING_A2A_KEX_FALLBACK_LOCK = threading.Lock()
 
 
 def accept_a2a_stream_kex_offer(
@@ -4889,13 +4893,19 @@ def complete_a2a_stream_kex_offer(
     backend: str | None = None,
 ) -> bytes:
     """Verify host e2ee_kex_response + owner-signed host_peer_cert and derive 32B ephemeral session_key."""
-    if not isinstance(pending_state, dict) or pending_state.get("consumed"):
+    if not isinstance(pending_state, dict):
         raise ChaosSecurityError("KEX_VERIFY_FAILED", "pending e2ee_kex offer is missing or already consumed")
-    eph_priv_pem = pending_state.get("eph_priv_pem")
-    viewer_nonce_local = bytes(pending_state.get("viewer_nonce") or b"")
-    pending_state["consumed"] = True
-    pending_state["eph_priv_pem"] = ""
-    pending_state["viewer_nonce"] = b""
+    state_lock = pending_state.get("_lock")
+    if not hasattr(state_lock, "__enter__") or not hasattr(state_lock, "__exit__"):
+        state_lock = _PENDING_A2A_KEX_FALLBACK_LOCK
+    with state_lock:
+        if pending_state.get("consumed"):
+            raise ChaosSecurityError("KEX_VERIFY_FAILED", "pending e2ee_kex offer is missing or already consumed")
+        eph_priv_pem = pending_state.get("eph_priv_pem")
+        viewer_nonce_local = bytes(pending_state.get("viewer_nonce") or b"")
+        pending_state["consumed"] = True
+        pending_state["eph_priv_pem"] = ""
+        pending_state["viewer_nonce"] = b""
 
     if not isinstance(response, dict):
         raise ChaosSecurityError("KEX_VERIFY_FAILED", "e2ee_kex_response must be a JSON object")

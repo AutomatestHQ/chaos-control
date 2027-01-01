@@ -33,6 +33,7 @@ RUNTIME_PYTHON_FILES = (
     "mcp_server.py",
     "security/chaos_crypto.py",
     "scripts/chaos_control.py",
+    "scripts/fleet_doctor.py",
     "relay-server/chaos_control_relay.py",
     "desktop-agent/chaos_desktop_daemon.py",
     "desktop-agent/install_service.py",

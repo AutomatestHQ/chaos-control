@@ -229,27 +229,27 @@ jobs:
               exit 1
             fi
             python3 - "${SBOMS[0]}" "${TAG#v}" <<'PY'
-            import hashlib, json, pathlib, sys
-            sbom_path, expected_ver = sys.argv[1], sys.argv[2]
-            doc = json.loads(open(sbom_path, encoding="utf-8").read())
-            assert doc.get("bomFormat") == "CycloneDX", doc.get("bomFormat")
-            assert doc.get("specVersion") == "1.5", doc.get("specVersion")
-            comp_ver = (doc.get("metadata") or {}).get("component", {}).get("version")
-            assert comp_ver == expected_ver, f"SBOM version {comp_ver!r} != {expected_ver!r}"
-            comps = doc.get("components")
-            assert isinstance(comps, list) and len(comps) >= 4
-            stage_dir = pathlib.Path(".")
-            for c in comps:
-                ref = str(c.get("bom-ref") or "")
-                if ref.startswith("artifact:"):
-                    fname = ref.split("artifact:", 1)[1]
-                    fp = stage_dir / fname
-                    assert fp.is_file(), f"SBOM artifact missing in stage: {fname}"
-                    expected_hash = (c.get("hashes") or [{}])[0].get("content")
-                    actual_hash = hashlib.sha256(fp.read_bytes()).hexdigest().lower()
-                    assert actual_hash == expected_hash, f"SBOM digest mismatch for {fname}"
-            print(f"[PASS] Verified CycloneDX 1.5 SBOM: {sbom_path} (v{comp_ver}, {len(comps)} components)")
-            PY
+          import hashlib, json, pathlib, sys
+          sbom_path, expected_ver = sys.argv[1], sys.argv[2]
+          doc = json.loads(open(sbom_path, encoding="utf-8").read())
+          assert doc.get("bomFormat") == "CycloneDX", doc.get("bomFormat")
+          assert doc.get("specVersion") == "1.5", doc.get("specVersion")
+          comp_ver = (doc.get("metadata") or {}).get("component", {}).get("version")
+          assert comp_ver == expected_ver, f"SBOM version {comp_ver!r} != {expected_ver!r}"
+          comps = doc.get("components")
+          assert isinstance(comps, list) and len(comps) >= 4
+          stage_dir = pathlib.Path(".")
+          for c in comps:
+              ref = str(c.get("bom-ref") or "")
+              if ref.startswith("artifact:"):
+                  fname = ref.split("artifact:", 1)[1]
+                  fp = stage_dir / fname
+                  assert fp.is_file(), f"SBOM artifact missing in stage: {fname}"
+                  expected_hash = (c.get("hashes") or [{}])[0].get("content")
+                  actual_hash = hashlib.sha256(fp.read_bytes()).hexdigest().lower()
+                  assert actual_hash == expected_hash, f"SBOM digest mismatch for {fname}"
+          print(f"[PASS] Verified CycloneDX 1.5 SBOM: {sbom_path} (v{comp_ver}, {len(comps)} components)")
+          PY
             export LC_ALL=C
             mapfile -t ASSETS < <(printf '%s\n' *.tar.gz *.ipa *.cdx.json RELEASE_META.json | sort)
             sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
