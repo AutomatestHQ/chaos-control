@@ -28,6 +28,7 @@ import math
 import os
 import platform
 import re
+import selectors
 import shutil
 import stat
 import subprocess
@@ -4781,6 +4782,8 @@ class ScopedCliRunner:
     MAX_PIPE_CAPTURE_BYTES: int = 262_144  # 256 KiB hard ceiling per stream
     _REAP_TIMEOUT_S: float = 2.0
     _READER_JOIN_TIMEOUT_S: float = 0.5
+    _POST_EXIT_DRAIN_S: float = 0.25
+    _UNCLOSED_PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 
     def __init__(
         self,
@@ -4872,27 +4875,32 @@ class ScopedCliRunner:
             return
         try:
             stream.close()
-        except OSError:
+        except (OSError, ValueError, RuntimeError):
             pass
 
     @staticmethod
-    def _teardown_proc_group(sandboxed: Any, proc: Any) -> None:
+    def _close_win32_job_handle(proc: Any) -> None:
+        if os.name != "nt" or proc is None:
+            return
+        job_handle = getattr(proc, "_chaos_job", None)
+        if job_handle:
+            try:
+                import ctypes
+
+                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(job_handle)
+                proc._chaos_job = None
+            except Exception:
+                pass
+
+    @classmethod
+    def _teardown_proc_group(cls, sandboxed: Any, proc: Any) -> None:
         supervisor = getattr(sandboxed, "render_supervisor", None)
         if supervisor is not None and callable(getattr(supervisor, "teardown", None)) and os.name != "nt":
             try:
                 supervisor.teardown()
             except Exception:
                 pass
-        if os.name == "nt":
-            job_handle = getattr(proc, "_chaos_job", None)
-            if job_handle:
-                try:
-                    import ctypes
-
-                    ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(job_handle)
-                    proc._chaos_job = None
-                except Exception:
-                    pass
+        cls._close_win32_job_handle(proc)
         poll_fn = getattr(proc, "poll", None)
         kill_fn = getattr(proc, "kill", None)
         try:
@@ -4922,6 +4930,115 @@ class ScopedCliRunner:
                 return getattr(proc, "returncode", None)
         except OSError:
             return getattr(proc, "returncode", None)
+
+    @classmethod
+    def _read_pipes_posix_selector(
+        cls,
+        proc: Any,
+        *,
+        max_bytes: int,
+        deadline: float,
+    ) -> tuple[bytes, bytes, bool, bool, bool, bool]:
+        """Non-blocking POSIX selector loop avoiding CPython BufferedReader.close() deadlocks."""
+        out_fd = proc.stdout.fileno()
+        err_fd = proc.stderr.fileno()
+        os.set_blocking(out_fd, False)
+        os.set_blocking(err_fd, False)
+
+        state: dict[int, dict[str, Any]] = {
+            out_fd: {"chunks": [], "captured": 0, "cap_exceeded": False},
+            err_fd: {"chunks": [], "captured": 0, "cap_exceeded": False},
+        }
+        cap_breached = False
+        timed_out = False
+        lingering_open = False
+        drain_deadline: float | None = None
+
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(out_fd, selectors.EVENT_READ)
+            sel.register(err_fd, selectors.EVENT_READ)
+            while sel.get_map():
+                now = time.monotonic()
+                exited = proc.poll() is not None
+                if exited:
+                    if drain_deadline is None:
+                        drain_deadline = min(deadline, now + cls._POST_EXIT_DRAIN_S)
+                    rem = drain_deadline - now
+                    if rem <= 0.0:
+                        lingering_open = True
+                        break
+                    wait_s = min(0.05, rem)
+                else:
+                    rem = deadline - now
+                    if rem <= 0.0:
+                        timed_out = True
+                        break
+                    wait_s = min(0.05, rem)
+
+                ready = sel.select(timeout=wait_s)
+                for key, _mask in ready:
+                    fd = int(key.fd)
+                    st = state[fd]
+                    while True:
+                        try:
+                            chunk = os.read(fd, 8192)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            try:
+                                sel.unregister(fd)
+                            except (KeyError, ValueError):
+                                pass
+                            break
+                        if not chunk:
+                            try:
+                                sel.unregister(fd)
+                            except (KeyError, ValueError):
+                                pass
+                            break
+                        remaining = max_bytes - st["captured"]
+                        if len(chunk) > remaining:
+                            if remaining > 0:
+                                st["chunks"].append(chunk[:remaining])
+                                st["captured"] += remaining
+                            st["cap_exceeded"] = True
+                            cap_breached = True
+                            try:
+                                sel.unregister(fd)
+                            except (KeyError, ValueError):
+                                pass
+                            break
+                        st["chunks"].append(chunk)
+                        st["captured"] += len(chunk)
+                    if cap_breached:
+                        break
+                if cap_breached:
+                    break
+            # If process is still running after both pipes closed EOF, wait bounded until deadline.
+            while not cap_breached and not timed_out and not lingering_open and proc.poll() is None:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    timed_out = True
+                    break
+                try:
+                    proc.wait(timeout=min(0.05, rem))
+                except subprocess.TimeoutExpired:
+                    pass
+        finally:
+            try:
+                sel.close()
+            except OSError:
+                pass
+
+        return (
+            b"".join(state[out_fd]["chunks"]),
+            b"".join(state[err_fd]["chunks"]),
+            bool(state[out_fd]["cap_exceeded"]),
+            bool(state[err_fd]["cap_exceeded"]),
+            timed_out,
+            lingering_open,
+        )
 
     @classmethod
     def _read_pipe_bounded(
@@ -4958,6 +5075,9 @@ class ScopedCliRunner:
                         chunks.append(chunk[:remaining])
                         captured += remaining
                     exceeded = True
+                    # Publish results BEFORE signaling cap_breached so main thread cannot race.
+                    result_box["data"] = b"".join(chunks)
+                    result_box["cap_exceeded"] = True
                     cap_breached.set()
                     cls._close_stream_quietly(stream)
                     break
@@ -4967,20 +5087,19 @@ class ScopedCliRunner:
             result_box["data"] = b"".join(chunks)
             result_box["cap_exceeded"] = exceeded
 
-    @staticmethod
-    def _redact_unclosed_pem(text: str) -> str:
-        begin_idx = text.find("-----BEGIN ")
-        if begin_idx < 0:
-            return text
-        tail = text[begin_idx:]
-        if "PRIVATE KEY-----" in tail and "-----END " not in tail:
-            return text[:begin_idx] + "[REDACTED_PRIVATE_KEY]"
+    @classmethod
+    def _redact_unclosed_pem(cls, text: str) -> str:
+        # Runs AFTER scrub_sensitive_telemetry has already replaced all closed private-key blocks,
+        # so any remaining PRIVATE KEY header is unclosed (even if benign certificates appeared earlier).
+        m = cls._UNCLOSED_PEM_PRIVATE_KEY_RE.search(text)
+        if m is not None:
+            return text[: m.start()] + "[REDACTED_PRIVATE_KEY]"
         return text
 
     @classmethod
     def _truncate_and_scrub(
         cls,
-        raw: bytes | str,
+        raw: bytes | str | None,
         *,
         cap_exceeded: bool,
         max_chars: int,
@@ -4989,13 +5108,24 @@ class ScopedCliRunner:
         secret_values: dict[str, str],
     ) -> tuple[str, bool, int, int]:
         window_chars = max_chars + tail_overlap
-        if isinstance(raw, bytes):
+        if raw is None:
+            decoded_prefix = ""
+            extra_bytes = 0
+            extra_chars = 0
+        elif isinstance(raw, bytes):
             decode_byte_limit = window_chars * 4
             decoded_prefix = raw[:decode_byte_limit].decode("utf-8", errors="replace")
-            extra_bytes = max(0, len(raw) - decode_byte_limit)
+            if len(raw) > decode_byte_limit:
+                tail_slice = raw[decode_byte_limit:]
+                extra_bytes = len(tail_slice)
+                extra_chars = len(tail_slice.decode("utf-8", errors="replace"))
+            else:
+                extra_bytes = 0
+                extra_chars = 0
         else:
             decoded_prefix = str(raw)
             extra_bytes = 0
+            extra_chars = 0
 
         if len(decoded_prefix) > window_chars:
             window = decoded_prefix[:window_chars]
@@ -5013,14 +5143,23 @@ class ScopedCliRunner:
             scrubbed_window = str(
                 scrub_placeholders_fn(scrubbed_window, secrets_to_scrub=secret_values)
             )
-        if truncated_before_scrub or cap_exceeded:
-            scrubbed_window = cls._redact_unclosed_pem(scrubbed_window)
+        redacted_pem_window = cls._redact_unclosed_pem(scrubbed_window)
+        pem_tail_redacted = redacted_pem_window != scrubbed_window
+        scrubbed_window = redacted_pem_window
 
         scrubbed_bytes = len(scrubbed_window.encode("utf-8"))
-        total_chars = len(scrubbed_window) + discarded_prefix_chars + extra_bytes
+        total_chars = len(scrubbed_window) + discarded_prefix_chars + extra_chars
         total_bytes = scrubbed_bytes + discarded_prefix_bytes + extra_bytes
         is_truncated = cap_exceeded or truncated_before_scrub or (len(scrubbed_window) > max_chars)
-        return scrubbed_window[:max_chars], is_truncated, total_chars, total_bytes
+
+        # If input was cut at window_chars and earlier redactions shrank scrubbed_window heavily,
+        # keep a tail guard so a partial secret split across window_chars cannot shift into [:max_chars].
+        eff_limit = max_chars
+        if truncated_before_scrub and not pem_tail_redacted:
+            secret_max = max((len(v) for v in secret_values.values()), default=0)
+            tail_guard = min(tail_overlap, max(512, secret_max))
+            eff_limit = min(max_chars, max(0, len(scrubbed_window) - tail_guard))
+        return scrubbed_window[:eff_limit], is_truncated, total_chars, total_bytes
 
     def run_scoped(
         self,
@@ -5115,6 +5254,18 @@ class ScopedCliRunner:
                 and getattr(proc, "stderr", None) is not None
                 and callable(getattr(proc, "poll", None))
             )
+            use_posix_selector = False
+            if has_pipes and os.name == "posix":
+                out_fn = getattr(proc.stdout, "fileno", None)
+                err_fn = getattr(proc.stderr, "fileno", None)
+                if callable(out_fn) and callable(err_fn):
+                    try:
+                        int(out_fn())
+                        int(err_fn())
+                        use_posix_selector = True
+                    except (OSError, ValueError, TypeError):
+                        use_posix_selector = False
+
             if not has_pipes:
                 # Backwards-compatible path for lightweight mock Popen doubles without pipe streams.
                 try:
@@ -5124,6 +5275,50 @@ class ScopedCliRunner:
                     self._reap_proc_bounded(proc)
                     raise
                 returncode = getattr(proc, "returncode", 0)
+            elif use_posix_selector:
+                deadline = time.monotonic() + bounded_timeout
+                (
+                    raw_out,
+                    raw_err,
+                    out_cap_exceeded,
+                    err_cap_exceeded,
+                    timed_out,
+                    lingering_open,
+                ) = self._read_pipes_posix_selector(
+                    proc,
+                    max_bytes=self._max_pipe_capture_bytes,
+                    deadline=deadline,
+                )
+                if out_cap_exceeded or err_cap_exceeded:
+                    cap_breached.set()
+                if cap_breached.is_set() or timed_out or lingering_open:
+                    self._teardown_proc_group(sandboxed, proc)
+                returncode = self._reap_proc_bounded(proc)
+                self._close_stream_quietly(getattr(proc, "stdout", None))
+                self._close_stream_quietly(getattr(proc, "stderr", None))
+                if timed_out and not cap_breached.is_set():
+                    safe_out, _, _, _ = self._truncate_and_scrub(
+                        raw_out,
+                        cap_exceeded=out_cap_exceeded,
+                        max_chars=max_chars,
+                        tail_overlap=tail_overlap,
+                        scrub_placeholders_fn=scrub_placeholders_and_secrets,
+                        secret_values=secret_values,
+                    )
+                    safe_err, _, _, _ = self._truncate_and_scrub(
+                        raw_err,
+                        cap_exceeded=err_cap_exceeded,
+                        max_chars=max_chars,
+                        tail_overlap=tail_overlap,
+                        scrub_placeholders_fn=scrub_placeholders_and_secrets,
+                        secret_values=secret_values,
+                    )
+                    raise subprocess.TimeoutExpired(
+                        argv,
+                        bounded_timeout,
+                        output=safe_out,
+                        stderr=safe_err,
+                    )
             else:
                 out_box: dict[str, Any] = {"data": b"", "cap_exceeded": False}
                 err_box: dict[str, Any] = {"data": b"", "cap_exceeded": False}
@@ -5172,10 +5367,12 @@ class ScopedCliRunner:
                     stop_reading.set()
                     self._teardown_proc_group(sandboxed, proc)
                     returncode = self._reap_proc_bounded(proc)
-                    self._close_stream_quietly(getattr(proc, "stdout", None))
-                    self._close_stream_quietly(getattr(proc, "stderr", None))
                     for rt in reader_threads:
                         rt.join(timeout=self._READER_JOIN_TIMEOUT_S)
+                    if not t_out.is_alive():
+                        self._close_stream_quietly(getattr(proc, "stdout", None))
+                    if not t_err.is_alive():
+                        self._close_stream_quietly(getattr(proc, "stderr", None))
                     raw_out = out_box.get("data", b"")
                     raw_err = err_box.get("data", b"")
                     out_cap_exceeded = bool(out_box.get("cap_exceeded", False))
@@ -5205,16 +5402,19 @@ class ScopedCliRunner:
                         )
                 else:
                     returncode = self._reap_proc_bounded(proc)
-                    drain_deadline = max(deadline, time.monotonic() + self._READER_JOIN_TIMEOUT_S)
+                    drain_deadline = min(deadline, time.monotonic() + self._POST_EXIT_DRAIN_S)
                     for rt in reader_threads:
-                        join_rem = max(0.05, min(2.0, drain_deadline - time.monotonic()))
+                        join_rem = max(0.02, drain_deadline - time.monotonic())
                         rt.join(timeout=join_rem)
                     if any(rt.is_alive() for rt in reader_threads):
                         stop_reading.set()
-                        self._close_stream_quietly(getattr(proc, "stdout", None))
-                        self._close_stream_quietly(getattr(proc, "stderr", None))
+                        self._teardown_proc_group(sandboxed, proc)
                         for rt in reader_threads:
                             rt.join(timeout=self._READER_JOIN_TIMEOUT_S)
+                    if not t_out.is_alive():
+                        self._close_stream_quietly(getattr(proc, "stdout", None))
+                    if not t_err.is_alive():
+                        self._close_stream_quietly(getattr(proc, "stderr", None))
                     raw_out = out_box.get("data", b"")
                     raw_err = err_box.get("data", b"")
                     out_cap_exceeded = bool(out_box.get("cap_exceeded", False))
@@ -5227,12 +5427,16 @@ class ScopedCliRunner:
                 poll_fn = getattr(proc, "poll", None)
                 if callable(poll_fn) and poll_fn() is None:
                     self._teardown_proc_group(sandboxed, proc)
+                else:
+                    # Always close Win32 Job Object handle on Windows even after normal exit (#468).
+                    self._close_win32_job_handle(proc)
                 self._reap_proc_bounded(proc)
-                self._close_stream_quietly(getattr(proc, "stdout", None))
-                self._close_stream_quietly(getattr(proc, "stderr", None))
-            for rt in reader_threads:
-                if rt.is_alive():
-                    rt.join(timeout=self._READER_JOIN_TIMEOUT_S)
+                for rt in reader_threads:
+                    if rt.is_alive():
+                        rt.join(timeout=self._READER_JOIN_TIMEOUT_S)
+                if not any(rt.is_alive() for rt in reader_threads):
+                    self._close_stream_quietly(getattr(proc, "stdout", None))
+                    self._close_stream_quietly(getattr(proc, "stderr", None))
             if egress is not None:
                 egress.stop()
             if egress_dir is not None:
@@ -5256,7 +5460,7 @@ class ScopedCliRunner:
             scrub_placeholders_fn=scrub_placeholders_and_secrets,
             secret_values=secret_values,
         )
-        output_cap_exceeded = out_cap_exceeded or err_cap_exceeded
+        output_cap_exceeded = out_cap_exceeded or err_cap_exceeded or cap_breached.is_set()
         return {
             "ok": (returncode == 0) and not output_cap_exceeded,
             "cmd": "cli.exec_scoped",

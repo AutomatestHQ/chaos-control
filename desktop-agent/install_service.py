@@ -895,10 +895,23 @@ def write_service_manifest(
     }
 
 
+def _assert_live_systemctl_allowed(cmd: list[str]) -> None:
+    """Fail closed if a test attempts to run real live systemctl --user without a mock or CHAOS_SKIP_SYSTEMCTL=1 (#461)."""
+    forbid_live = (
+        os.environ.get("CHAOS_TEST_FORBID_LIVE_SYSTEMD", "").strip() == "1"
+        or bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    if forbid_live:
+        raise PermissionError(
+            "LIVE_SYSTEMD_MUTATION_FORBIDDEN_IN_TEST: refusing to execute live "
+            f"{' '.join(cmd)} during tests without mocked systemctl_runner or CHAOS_SKIP_SYSTEMCTL=1"
+        )
+
+
 def detect_legacy_v1_artifacts(home_dir: Path | None = None) -> dict[str, Any]:
     """Detect legacy ChaosControl v1.0.0 systemd user units and relay data directory."""
     home = (home_dir or Path.home()).expanduser().resolve()
-    unit_dir = home / ".config" / "systemd" / "user"
+    unit_dir = _systemd_user_unit_dir(home_dir)
     found_units: list[str] = []
     found_unit_names: list[str] = []
     for unit_name in LEGACY_V1_SYSTEMD_UNITS:
@@ -929,6 +942,9 @@ def _invoke_systemctl(
         res = systemctl_runner(cmd)
         rc = getattr(res, "returncode", 0) if res is not None else 0
         return {"cmd": cmd, "returncode": int(rc) if isinstance(rc, int) else 0}
+    if os.environ.get("CHAOS_SKIP_SYSTEMCTL", "").strip() == "1":
+        return {"cmd": cmd, "returncode": 0, "skipped": "chaos_skip_systemctl"}
+    _assert_live_systemctl_allowed(cmd)
     if shutil.which("systemctl") is None:
         return {"cmd": cmd, "returncode": None, "skipped": "systemctl_not_found"}
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -952,10 +968,11 @@ def migrate_legacy_v1_artifacts(
     tmux, ~/.chaos-control/secrets, and ~/.config/chaos-control/.secrets/.
     """
     home = (home_dir or Path.home()).expanduser().resolve()
-    detected = detect_legacy_v1_artifacts(home_dir=home)
+    detected = detect_legacy_v1_artifacts(home_dir=home_dir)
     unit_dir = _systemd_user_unit_dir(home_dir)
     if not dry_run:
         _assert_systemd_unit_path_safe(unit_dir)
+    skip_sc = os.environ.get("CHAOS_SKIP_SYSTEMCTL", "").strip() == "1"
 
     removed_units: list[str] = []
     systemctl_calls: list[dict[str, Any]] = []
@@ -969,7 +986,7 @@ def migrate_legacy_v1_artifacts(
         if unit_name in _V4_MANAGED_RELAY_UNITS and is_v4_managed_systemd_unit(unit_path):
             continue
         if not dry_run:
-            if run_systemctl:
+            if run_systemctl and not skip_sc:
                 systemctl_calls.append(
                     _invoke_systemctl(
                         ["systemctl", "--user", "stop", unit_name],
@@ -986,7 +1003,7 @@ def migrate_legacy_v1_artifacts(
         removed_units.append(str(unit_path))
 
     daemon_reloaded = False
-    if removed_units and run_systemctl and not dry_run:
+    if removed_units and run_systemctl and not skip_sc and not dry_run:
         systemctl_calls.append(
             _invoke_systemctl(
                 ["systemctl", "--user", "daemon-reload"],
@@ -1043,13 +1060,12 @@ def refresh_systemd_user_unit(
     venv_py = default_daemon_venv_python(dest)
     use_venv_py = str(venv_py) if (venv_py.is_file() and _python_has_compiled_cryptography(str(venv_py))) else ""
     if (
-        use_venv_py
-        and _is_ephemeral_temp_path(use_venv_py)
+        (_is_ephemeral_temp_path(dest) or (use_venv_py and _is_ephemeral_temp_path(use_venv_py)))
         and _is_within_dir(unit_path, _real_live_systemd_user_dir())
         and os.environ.get("CHAOS_ALLOW_EPHEMERAL_UNIT_VENV", "").strip() != "1"
     ):
         raise ValueError(
-            f"Refusing to point live systemd unit {unit_path} at ephemeral venv python: {use_venv_py}"
+            f"Refusing to refresh live systemd unit {unit_path} from ephemeral install/venv path: {use_venv_py or dest}"
         )
     safe_display, safe_xauth = _detect_safe_x11_env()
 

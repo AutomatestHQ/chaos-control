@@ -80,11 +80,10 @@ class TestScopedCliRunnerBoundedCaptureAndReap468(unittest.TestCase):
     def test_noisy_10mib_stdout_and_stderr_bounded_scrubbed_and_zero_zombies(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cc-468-noisy-") as td:
             root = Path(td)
-            secret_tok = "ghp_" + ("Z" * 30)
             noisy_out_py = root / "noisy_out.py"
             noisy_out_py.write_text(
                 "import sys\n"
-                f"sys.stdout.write('A' * 16370 + '{secret_tok}' + 'B' * 1000)\n"
+                "sys.stdout.write('A' * 16370 + 'ghp_' + 'Z' * 30 + 'B' * 1000)\n"
                 "chunk = 'C' * 65536\n"
                 "for _ in range(180):\n"  # > 11 MiB
                 "    sys.stdout.write(chunk)\n"
@@ -94,7 +93,7 @@ class TestScopedCliRunnerBoundedCaptureAndReap468(unittest.TestCase):
             noisy_err_py = root / "noisy_err.py"
             noisy_err_py.write_text(
                 "import sys\n"
-                f"sys.stderr.write('E' * 16370 + '{secret_tok}' + 'F' * 1000)\n"
+                "sys.stderr.write('E' * 16370 + 'ghp_' + 'Z' * 30 + 'F' * 1000)\n"
                 "chunk = 'G' * 65536\n"
                 "for _ in range(180):\n"  # > 11 MiB
                 "    sys.stderr.write(chunk)\n"
@@ -131,12 +130,11 @@ class TestScopedCliRunnerBoundedCaptureAndReap468(unittest.TestCase):
     def test_truncate_before_scrub_preserves_valid_large_output_and_redacts_split_secrets(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cc-468-scrub-") as td:
             root = Path(td)
-            secret_tok = "ghp_" + ("Q" * 30)
             # 80 KiB output (> learning_engine._MAX_SCRUB_CHARS=65536, < 256 KiB pipe cap)
             big_py = root / "big_valid.py"
             big_py.write_text(
                 "import sys\n"
-                f"sys.stdout.write('X' * 16370 + '{secret_tok}' + 'Y' * 66000)\n",
+                "sys.stdout.write('X' * 16370 + 'ghp_' + 'Q' * 30 + ' ' + 'Y' * 66000)\n",
                 encoding="utf-8",
             )
             runner = bridge_mod.ScopedCliRunner([root])
@@ -152,9 +150,10 @@ class TestScopedCliRunnerBoundedCaptureAndReap468(unittest.TestCase):
             self.assertNotIn("ghp_", res["stdout"])
             self.assertIn("[REDACTED_TOKE", res["stdout"])
 
-            # Unclosed PEM private key cut at truncation boundary must still be redacted
-            pem_hdr = "-----BEGIN " + "PRIVATE KEY-----\n"
-            raw_pem = ("P" * 16300 + pem_hdr + "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj" * 400).encode("utf-8")
+            # Unclosed PEM private key AFTER an earlier closed certificate MUST still be redacted (R1 P1 #2)
+            cert_blk = "-----BEGIN CERTIFICATE-----\nCERTDATA\n-----END CERTIFICATE-----\n"
+            pem_hdr = "-----BEGIN RSA " + "PRIVATE KEY-----\n"
+            raw_pem = (cert_blk + "P" * 16200 + pem_hdr + "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj" * 400).encode("utf-8")
             out_txt, truncated, _, _ = bridge_mod.ScopedCliRunner._truncate_and_scrub(
                 raw_pem,
                 cap_exceeded=False,
@@ -166,6 +165,50 @@ class TestScopedCliRunnerBoundedCaptureAndReap468(unittest.TestCase):
             self.assertTrue(truncated)
             self.assertNotIn("MIIEvQIBADAN", out_txt)
             self.assertIn("[REDACTED_PRIVATE_KEY]", out_txt)
+
+            # Heavy redaction shrink MUST NOT pull an unguarded partial secret across window_chars into stdout (R1 P1 #3)
+            closed_pem = (
+                "-----BEGIN " + "PRIVATE KEY-----\n"
+                + ("K" * 2500) + "\n"
+                + "-----END " + "PRIVATE KEY-----\n"
+            )
+            window_chars = bridge_mod.ScopedCliRunner.MAX_OUTPUT_CHARS + bridge_mod.ScopedCliRunner.SCRUB_TAIL_OVERLAP
+            prefix_two_pems = closed_pem + closed_pem
+            filler_len = window_chars - len(prefix_two_pems) - 18
+            split_pat_raw = (prefix_two_pems + ("M" * filler_len) + "ghp_" + ("W" * 30) + ("Z" * 500)).encode("utf-8")
+            shrink_out, shrink_trunc, _, _ = bridge_mod.ScopedCliRunner._truncate_and_scrub(
+                split_pat_raw,
+                cap_exceeded=False,
+                max_chars=bridge_mod.ScopedCliRunner.MAX_OUTPUT_CHARS,
+                tail_overlap=bridge_mod.ScopedCliRunner.SCRUB_TAIL_OVERLAP,
+                scrub_placeholders_fn=None,
+                secret_values={},
+            )
+            self.assertTrue(shrink_trunc)
+            self.assertNotIn("ghp_", shrink_out)
+            self.assertNotIn("WWWWWWWW", shrink_out)
+
+    def test_parent_exit_with_grandchild_holding_stdout_does_not_deadlock(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cc-468-grandchild-") as td:
+            root = Path(td)
+            parent_py = root / "spawn_and_exit.py"
+            parent_py.write_text(
+                "import subprocess, sys\n"
+                "subprocess.Popen([sys.executable, '-c', 'import threading; threading.Event().wait(30)'])\n"
+                "sys.stdout.write('parent-done\\n')\n"
+                "sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            runner = bridge_mod.ScopedCliRunner([root])
+            t0 = time.monotonic()
+            res = runner.run_scoped(
+                {"cmd": "cli.exec_scoped", "argv": [sys.executable, str(parent_py)], "timeout_s": 10.0}
+            )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 4.0, f"parent exit with open grandchild pipe deadlocked ({elapsed:.2f}s)")
+            self.assertTrue(res["ok"])
+            self.assertIn("parent-done", res["stdout"])
+            self.assertEqual(_zombie_children_of_self(), [])
 
     def test_timeout_tears_down_process_group_and_leaves_zero_zombies(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cc-468-timeout-") as td:
@@ -334,7 +377,30 @@ class TestSystemdMemorySwapAndIsolation468And461(unittest.TestCase):
                         run_systemctl=False,
                     )
 
-            # Even outside test guard, refresh_systemd_user_unit refuses pointing a live unit at /tmp/* venv
+                # Live systemctl --user execution MUST also fail closed in tests without mock or CHAOS_SKIP_SYSTEMCTL=1 (R1 P1 #4)
+                with mock.patch.dict(os.environ, {"CHAOS_SKIP_SYSTEMCTL": "0"}):
+                    with self.assertRaises(PermissionError) as ctx_sc:
+                        install_service._invoke_systemctl(
+                            ["systemctl", "--user", "daemon-reload"],
+                            systemctl_runner=None,
+                        )
+                    self.assertIn("LIVE_SYSTEMD_MUTATION_FORBIDDEN_IN_TEST", str(ctx_sc.exception))
+
+            # detect_legacy_v1_artifacts and migrate_legacy_v1_artifacts must honor XDG_CONFIG_HOME consistently (R1 P2 #3)
+            xdg_home = root / "xdg_home"
+            xdg_cfg = root / "custom_xdg_cfg"
+            xdg_units = xdg_cfg / "systemd" / "user"
+            xdg_units.mkdir(parents=True)
+            (xdg_units / "chaos-control-relay.service").write_text("[Unit]\nDescription=Old\n", encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {"HOME": str(xdg_home), "XDG_CONFIG_HOME": str(xdg_cfg), "CHAOS_SKIP_SYSTEMCTL": "1"},
+            ):
+                det = install_service.detect_legacy_v1_artifacts()
+                self.assertTrue(det["detected"])
+                self.assertIn("chaos-control-relay.service", det["unit_names"])
+
+            # Even outside test guard & WITHOUT a venv, refresh_systemd_user_unit refuses ephemeral /tmp/* install_home against live unit (R1 P2 #2)
             sim_live_home = root / "sim_live_home"
             sim_live_unit_dir = sim_live_home / ".config" / "systemd" / "user"
             sim_live_unit_dir.mkdir(parents=True)
@@ -343,18 +409,14 @@ class TestSystemdMemorySwapAndIsolation468And461(unittest.TestCase):
                 '[Unit]\nDescription=ChaosControl Live\n\n[Service]\nExecStart="/usr/bin/python3" "/opt/d.py"\n',
                 encoding="utf-8",
             )
-            fake_install = root / "ephemeral_install"
-            fake_venv_py = fake_install / "venv" / "bin" / "python3"
-            fake_venv_py.parent.mkdir(parents=True)
-            fake_venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_install = root / "ephemeral_install_no_venv"
+            fake_install.mkdir(parents=True)
 
             env_override = {
                 "CHAOS_TEST_FORBID_LIVE_SYSTEMD": "0",
                 "CHAOS_LIVE_SYSTEMD_USER_DIR": str(sim_live_unit_dir),
             }
-            with mock.patch.dict(os.environ, env_override), mock.patch.object(
-                install_service, "_python_has_compiled_cryptography", return_value=True
-            ):
+            with mock.patch.dict(os.environ, env_override):
                 os.environ.pop("PYTEST_CURRENT_TEST", None)
                 with self.assertRaises(ValueError) as ctx_ephem:
                     install_service.refresh_systemd_user_unit(
@@ -362,7 +424,7 @@ class TestSystemdMemorySwapAndIsolation468And461(unittest.TestCase):
                         home_dir=sim_live_home,
                         run_systemctl=False,
                     )
-                self.assertIn("ephemeral venv python", str(ctx_ephem.exception))
+                self.assertIn("ephemeral install/venv path", str(ctx_ephem.exception))
 
         after_snap = _live_desktop_unit_snapshot()
         self.assertEqual(before_snap, after_snap, "Live ~/.config/systemd/user/chaos-control-desktop.service mutated!")
@@ -407,6 +469,21 @@ class TestSystemdMemorySwapAndIsolation468And461(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertTrue((dest_dir / "chaos-control").is_file())
             self.assertTrue((bin_dir / "chaos-control").is_symlink())
+
+            # restart_service=True WITHOUT CHAOS_SKIP_SYSTEMCTL=1 under CHAOS_TEST_FORBID_LIVE_SYSTEMD=1 MUST fail closed (R1 P1 #4)
+            bad_env = dict(iso_env)
+            bad_env["CHAOS_SKIP_SYSTEMCTL"] = "0"
+            with self.assertRaises(PermissionError) as ctx_rs:
+                release_contract.upgrade_local_desktop(
+                    bundle_dir,
+                    install_dir=dest_dir,
+                    bin_dir=bin_dir,
+                    restart_service=True,
+                    dry_run=False,
+                    allow_ephemeral_install_dir=True,
+                    env=bad_env,
+                )
+            self.assertIn("LIVE_SYSTEMD_MUTATION_FORBIDDEN_IN_TEST", str(ctx_rs.exception))
 
         after_snap = _live_desktop_unit_snapshot()
         self.assertEqual(before_snap, after_snap, "Live ~/.config/systemd/user/chaos-control-desktop.service mutated!")

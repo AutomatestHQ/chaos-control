@@ -717,20 +717,30 @@ def upgrade_local_desktop(
         )
     service_restarted = False
     if restart_service:
-        sc_proc = subprocess.run(
-            ["systemctl", "--user", "restart", "--", service_name],
-            env=sub_env,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-        if sc_proc.returncode != 0:
-            raise RuntimeError(
-                f"systemctl --user restart {service_name} failed (rc={sc_proc.returncode}): "
-                f"{(sc_proc.stderr or sc_proc.stdout).strip()}"
+        eff_env = sub_env if sub_env is not None else os.environ
+        if str(eff_env.get("CHAOS_SKIP_SYSTEMCTL") or "").strip() != "1":
+            if (
+                str(eff_env.get("CHAOS_TEST_FORBID_LIVE_SYSTEMD") or "").strip() == "1"
+                or bool(eff_env.get("PYTEST_CURRENT_TEST"))
+            ):
+                raise PermissionError(
+                    "LIVE_SYSTEMD_MUTATION_FORBIDDEN_IN_TEST: refusing to execute live "
+                    f"systemctl --user restart {service_name} during tests without CHAOS_SKIP_SYSTEMCTL=1"
+                )
+            sc_proc = subprocess.run(
+                ["systemctl", "--user", "restart", "--", service_name],
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
             )
-        service_restarted = True
+            if sc_proc.returncode != 0:
+                raise RuntimeError(
+                    f"systemctl --user restart {service_name} failed (rc={sc_proc.returncode}): "
+                    f"{(sc_proc.stderr or sc_proc.stdout).strip()}"
+                )
+            service_restarted = True
     return {
         "ok": True,
         "action": "upgrade-local",
