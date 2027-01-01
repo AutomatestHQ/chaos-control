@@ -1878,6 +1878,14 @@ public final class ChaosEnvelopeVerifier {
         String hostScopeVal = ((String) hostScopeRaw).trim();
         m.put("allowed_ops", opsList);
         m.put("cert_epoch", mapLongOrDefault(parsed, "cert_epoch", 0L));
+        if (parsed.containsKey("enrolled_device_spki_sha256")) {
+            Object enrolledRaw = parsed.get("enrolled_device_spki_sha256");
+            if (!(enrolledRaw instanceof String) || !isLowerHex64((String) enrolledRaw)) {
+                throw new SecurityException(
+                        "STREAM_CERT_INVALID: enrolled_device_spki_sha256 must be 64-char lowercase hex");
+            }
+            m.put("enrolled_device_spki_sha256", (String) enrolledRaw);
+        }
         m.put("expires_at_ms", mapLongOrDefault(parsed, "expires_at_ms", 0L));
         m.put("host_scope", hostScopeVal);
         m.put("issued_at_ms", mapLongOrDefault(parsed, "issued_at_ms", 0L));
@@ -2014,12 +2022,37 @@ public final class ChaosEnvelopeVerifier {
         return "remote-host";
     }
 
+    public static final class VerifiedPeerStreamCert {
+        public final String viewerDeviceSpkiSha256;
+        public final String enrolledDeviceSpkiSha256;
+
+        public VerifiedPeerStreamCert(String viewerDeviceSpkiSha256, String enrolledDeviceSpkiSha256) {
+            this.viewerDeviceSpkiSha256 = viewerDeviceSpkiSha256;
+            this.enrolledDeviceSpkiSha256 = enrolledDeviceSpkiSha256 == null ? "" : enrolledDeviceSpkiSha256;
+        }
+    }
+
     /**
      * Fail-closed verification of an owner-signed PeerStreamCapabilityCert (schema, owner CA
      * ECDSA P-256 signature, revocation list, min cert epoch, TTL/skew, and allowed_ops).
      * Returns the certified 64-char lowercase hex device SPKI SHA-256 digest.
      */
     public static String verifyPeerStreamCertOnly(
+            JSONObject cert,
+            String ownerSpkiB64,
+            Set<String> revokedSpkis,
+            int minCertEpoch,
+            long nowMs
+    ) {
+        return verifyPeerStreamCertDetails(cert, ownerSpkiB64, revokedSpkis, minCertEpoch, nowMs)
+                .viewerDeviceSpkiSha256;
+    }
+
+    /**
+     * Fail-closed verification returning both the certified TEE stream key SPKI SHA-256 and
+     * the optional owner-signed enrolled pairing SPKI SHA-256 (empty string if omitted).
+     */
+    public static VerifiedPeerStreamCert verifyPeerStreamCertDetails(
             JSONObject cert,
             String ownerSpkiB64,
             Set<String> revokedSpkis,
@@ -2074,10 +2107,26 @@ public final class ChaosEnvelopeVerifier {
         if (!isLowerHex64(viewerSha)) {
             throw new SecurityException("STREAM_CERT_VIEWER_INVALID: viewer_device_spki_sha256 must be 64-char lowercase hex");
         }
+        String enrolledSha = "";
+        if (certMap.containsKey("enrolled_device_spki_sha256")) {
+            Object enrolledRaw = certMap.get("enrolled_device_spki_sha256");
+            if (!(enrolledRaw instanceof String) || !isLowerHex64((String) enrolledRaw)) {
+                throw new SecurityException(
+                        "STREAM_CERT_INVALID: enrolled_device_spki_sha256 must be 64-char lowercase hex");
+            }
+            enrolledSha = (String) enrolledRaw;
+        }
         if (revokedSpkis != null) {
             for (String rev : revokedSpkis) {
-                if (rev != null && constantTimeEqualsAscii(viewerSha, rev.trim().toLowerCase(Locale.ROOT))) {
+                if (rev == null) {
+                    continue;
+                }
+                String cleanRev = rev.trim().toLowerCase(Locale.ROOT);
+                if (constantTimeEqualsAscii(viewerSha, cleanRev)) {
                     throw new SecurityException("STREAM_CERT_REVOKED: viewer SPKI is revoked");
+                }
+                if (!enrolledSha.isEmpty() && constantTimeEqualsAscii(enrolledSha, cleanRev)) {
+                    throw new SecurityException("STREAM_CERT_REVOKED: enrolled SPKI is revoked");
                 }
             }
         }
@@ -2116,7 +2165,7 @@ public final class ChaosEnvelopeVerifier {
         if (!(hostScopeRaw instanceof String)) {
             throw new SecurityException("STREAM_CERT_INVALID: host_scope must be a string");
         }
-        return viewerSha;
+        return new VerifiedPeerStreamCert(viewerSha, enrolledSha);
     }
 
     public static String verifyPeerStreamAuth(

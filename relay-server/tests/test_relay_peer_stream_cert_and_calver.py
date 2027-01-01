@@ -86,6 +86,7 @@ def _issue_cert_any(
     ttl_ms: int,
     cert_epoch: int,
     now_ms: int,
+    enrolled_device_spki_sha256: str | None = None,
 ) -> dict:
     if cc is not None:
         return cc.issue_peer_stream_cert(
@@ -97,8 +98,9 @@ def _issue_cert_any(
             ttl_ms=ttl_ms,
             cert_epoch=cert_epoch,
             now_ms=now_ms,
+            enrolled_device_spki_sha256=enrolled_device_spki_sha256,
         )
-    claims = {
+    claims: dict = {
         "allowed_ops": sorted(set(allowed_ops)),
         "cert_epoch": cert_epoch,
         "expires_at_ms": now_ms + ttl_ms,
@@ -108,6 +110,8 @@ def _issue_cert_any(
         "schema": "chaos-peer-stream-cert/v1",
         "viewer_device_spki_sha256": hashlib.sha256(viewer_spki_der).hexdigest(),
     }
+    if enrolled_device_spki_sha256 is not None:
+        claims["enrolled_device_spki_sha256"] = enrolled_device_spki_sha256
     sig_der = _stdlib_test_sign(int(owner_priv), relay._canonical_stream_json_bytes(claims))
     return {**claims, "signature_b64": base64.b64encode(sig_der).decode("ascii")}
 
@@ -1027,6 +1031,100 @@ class TestRelayEndpointsCalVerAndPeerStreamCert(unittest.IsolatedAsyncioTestCase
         self.assertEqual(frames[3]["type"], "stream.cert_request")
         self.assertNotIn("src_nickname", frames[3])
         self.assertNotIn("src_subslot_device_id", frames[3])
+
+    def test_dual_key_enrolled_spki_stdlib_and_sender_binding(self) -> None:
+        _, enrolled_spki_der = _make_keypair()
+        enrolled_sha = hashlib.sha256(enrolled_spki_der).hexdigest()
+        _, other_spki_der = _make_keypair()
+        other_sha = hashlib.sha256(other_spki_der).hexdigest()
+        now_ms = self.state.now_ms()
+
+        cert = _issue_cert_any(
+            owner_priv=self.owner_priv_pem,
+            owner_spki_der=self.owner_spki_der,
+            viewer_spki_der=self.viewer_spki_der,
+            host_scope="*",
+            allowed_ops=("stream.start", "stream.input", "stream.stop", "stream.status"),
+            ttl_ms=600_000,
+            cert_epoch=2,
+            now_ms=now_ms,
+            enrolled_device_spki_sha256=enrolled_sha,
+        )
+        pop = _sign_pop_any(
+            viewer_priv=self.viewer_priv_pem,
+            viewer_spki_der=self.viewer_spki_der,
+            cmd="stream.start",
+            target_host=self.host_id,
+            generation_epoch=1,
+            ts_ms=now_ms,
+            challenge_nonce="dual-key-nonce-0001",
+        )
+
+        # Valid dual-key cert verified by stdlib fallback
+        stdlib_res = relay._verify_peer_stream_auth_stdlib(
+            cert=cert,
+            pop=pop,
+            owner_spki_b64=self.owner_spki_b64,
+            expected_cmd="stream.start",
+            expected_host=self.host_id,
+            min_cert_epoch=2,
+            now_ms=now_ms,
+        )
+        self.assertTrue(stdlib_res["ok"])
+        self.assertEqual(stdlib_res["viewer_device_spki_sha256"], self.viewer_sha)
+        self.assertEqual(stdlib_res["enrolled_device_spki_sha256"], enrolled_sha)
+
+        # Revoked enrolled_device_spki_sha256 rejected
+        with self.assertRaisesRegex(ValueError, "STREAM_CERT_REVOKED"):
+            relay._verify_peer_stream_auth_stdlib(
+                cert=cert,
+                pop=pop,
+                owner_spki_b64=self.owner_spki_b64,
+                expected_cmd="stream.start",
+                expected_host=self.host_id,
+                revoked_spkis={enrolled_sha},
+                min_cert_epoch=2,
+                now_ms=now_ms,
+            )
+
+        # Tampered enrolled_device_spki_sha256 rejected
+        bad_cert = dict(cert, enrolled_device_spki_sha256=other_sha)
+        with self.assertRaisesRegex(ValueError, "STREAM_CERT_INVALID"):
+            relay._verify_peer_stream_auth_stdlib(
+                cert=bad_cert,
+                pop=pop,
+                owner_spki_b64=self.owner_spki_b64,
+                expected_cmd="stream.start",
+                expected_host=self.host_id,
+                min_cert_epoch=2,
+                now_ms=now_ms,
+            )
+
+        # Sender SPKI binding accepts enrolled SPKI match, rejects unrelated SPKI
+        enrolled_dev_id = f"dev-android-{enrolled_sha[:12]}"
+        self.state.fleet_peers[enrolled_dev_id] = {
+            "device_id": enrolled_dev_id,
+            "slot": "mobile",
+            "nickname": "dual-key-phone",
+            "platform": "android",
+            "spki_sha256": enrolled_sha,
+            "last_seen_ms": now_ms,
+        }
+        ok, err_code, _ = relay._verify_peer_cert_sender_spki(self.state, stdlib_res, enrolled_dev_id)
+        self.assertTrue(ok, err_code)
+
+        other_dev_id = f"dev-android-{other_sha[:12]}"
+        self.state.fleet_peers[other_dev_id] = {
+            "device_id": other_dev_id,
+            "slot": "mobile",
+            "nickname": "other-phone",
+            "platform": "android",
+            "spki_sha256": other_sha,
+            "last_seen_ms": now_ms,
+        }
+        ok2, err_code2, _ = relay._verify_peer_cert_sender_spki(self.state, stdlib_res, other_dev_id)
+        self.assertFalse(ok2)
+        self.assertEqual(err_code2, "STREAM_CERT_SENDER_SPKI_MISMATCH")
 
 
 if __name__ == "__main__":

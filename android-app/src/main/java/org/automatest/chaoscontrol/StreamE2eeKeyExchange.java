@@ -411,15 +411,20 @@ public final class StreamE2eeKeyExchange {
             String hostIdSha = ChaosEnvelopeVerifier.sha256Hex(hostSpkiDer);
 
             JSONObject hostPeerCert = response.optJSONObject("host_peer_cert");
-            String certifiedHostSha = ChaosEnvelopeVerifier.verifyPeerStreamCertOnly(
-                    hostPeerCert, ownerSpkiB64, revokedSpkis, minCertEpoch, nowMs);
-            if (!ChaosEnvelopeVerifier.constantTimeEqualsAscii(hostIdSha, certifiedHostSha)) {
+            ChaosEnvelopeVerifier.VerifiedPeerStreamCert verifiedCert =
+                    ChaosEnvelopeVerifier.verifyPeerStreamCertDetails(
+                            hostPeerCert, ownerSpkiB64, revokedSpkis, minCertEpoch, nowMs);
+            if (!ChaosEnvelopeVerifier.constantTimeEqualsAscii(hostIdSha, verifiedCert.viewerDeviceSpkiSha256)) {
                 throw new SecurityException("KEX_HOST_IDENTITY_MISMATCH: host_spki_b64 does not match host_peer_cert");
             }
 
             String targetHostLower = offer.canonicalTargetHost.toLowerCase(Locale.ROOT);
             if (targetHostLower.startsWith("dev-android-")) {
-                String expectedCanonical = deriveCanonicalAndroidDeviceId(certifiedHostSha);
+                String identityBindingSha = (verifiedCert.enrolledDeviceSpkiSha256 != null
+                        && !verifiedCert.enrolledDeviceSpkiSha256.isEmpty())
+                        ? verifiedCert.enrolledDeviceSpkiSha256
+                        : verifiedCert.viewerDeviceSpkiSha256;
+                String expectedCanonical = deriveCanonicalAndroidDeviceId(identityBindingSha);
                 if (!ChaosEnvelopeVerifier.constantTimeEqualsAscii(expectedCanonical, targetHostLower)) {
                     throw new SecurityException(
                             "KEX_HOST_IDENTITY_MISMATCH: responding host SPKI does not match target canonical device ID");

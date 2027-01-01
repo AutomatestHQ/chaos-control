@@ -250,14 +250,33 @@ public final class ChaosRelayService extends Service {
                     certViewerSha.getBytes(StandardCharsets.US_ASCII))) {
                 return false;
             }
+            String certEnrolledSha = "";
+            if (cert.has("enrolled_device_spki_sha256")) {
+                if (cert.isNull("enrolled_device_spki_sha256")) {
+                    return false;
+                }
+                Object rawEnrolled = cert.opt("enrolled_device_spki_sha256");
+                if (!(rawEnrolled instanceof String) || !ChaosEnvelopeVerifier.isLowerHex64((String) rawEnrolled)) {
+                    return false;
+                }
+                certEnrolledSha = (String) rawEnrolled;
+            }
             if (revokedSpkis != null) {
                 byte[] viewerBytes = certViewerSha.getBytes(StandardCharsets.US_ASCII);
+                byte[] enrolledBytes = certEnrolledSha.isEmpty()
+                        ? null
+                        : certEnrolledSha.getBytes(StandardCharsets.US_ASCII);
                 for (String rev : revokedSpkis) {
                     if (rev == null) continue;
                     String cleanRev = rev.trim().toLowerCase(Locale.ROOT);
-                    if (cleanRev.length() == 64 && MessageDigest.isEqual(
-                            viewerBytes, cleanRev.getBytes(StandardCharsets.US_ASCII))) {
-                        return false;
+                    if (cleanRev.length() == 64) {
+                        byte[] revBytes = cleanRev.getBytes(StandardCharsets.US_ASCII);
+                        if (MessageDigest.isEqual(viewerBytes, revBytes)) {
+                            return false;
+                        }
+                        if (enrolledBytes != null && MessageDigest.isEqual(enrolledBytes, revBytes)) {
+                            return false;
+                        }
                     }
                 }
             }
@@ -473,8 +492,10 @@ public final class ChaosRelayService extends Service {
                 ? ""
                 : ChaosEnvelopeVerifier.resolveCanonicalStreamTargetHost(targetHost, "");
         try {
+            JSONObject storedCert = getStoredPeerStreamCert(ctx);
             if (hasValidPeerStreamCert(ctx, canonicalTargetHost)
-                    && certGrantsFileTransfer(getStoredPeerStreamCert(ctx))) {
+                    && certGrantsFileTransfer(storedCert)
+                    && certMatchesEnrolledDeviceSpki(ctx, storedCert)) {
                 return false;
             }
             ChaosConfigStore cfg = ChaosConfigStore.get(ctx);
@@ -512,6 +533,20 @@ public final class ChaosRelayService extends Service {
                             + MultiTransportFailover.redactSensitive(AuditLogBuffer.formatRedactedThrowable(t)));
             return false;
         }
+    }
+
+    static boolean certMatchesEnrolledDeviceSpki(Context ctx, JSONObject cert) {
+        if (ctx == null || cert == null) {
+            return false;
+        }
+        String expected = ChaosConfigStore.get(ctx).deviceSpkiSha256().trim().toLowerCase(Locale.ROOT);
+        if (expected.length() != 64 || !expected.matches("^[0-9a-f]{64}$")) {
+            return true;
+        }
+        String actual = cert.optString("enrolled_device_spki_sha256", "").trim().toLowerCase(Locale.ROOT);
+        return actual.length() == 64 && MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.US_ASCII),
+                actual.getBytes(StandardCharsets.US_ASCII));
     }
 
     static JSONObject getStoredPeerStreamCert(Context ctx) {
@@ -2022,11 +2057,13 @@ public final class ChaosRelayService extends Service {
                                             byte[] verifiedViewerSpkiDer = java.util.Base64.getDecoder().decode(viewerSpkiB64);
                                             KeyPair hostKp = getOrCreateDeviceStreamKeyPair();
                                             JSONObject hostCert = getStoredPeerStreamCert(ChaosRelayService.this);
-                                            boolean hostCertValid = hostCert != null && isPeerStreamCertValidForKey(
-                                                    ChaosRelayService.this,
-                                                    hostCert,
-                                                    hostKp.getPublic().getEncoded(),
-                                                    System.currentTimeMillis());
+                                            boolean hostCertValid = hostCert != null
+                                                    && isPeerStreamCertValidForKey(
+                                                            ChaosRelayService.this,
+                                                            hostCert,
+                                                            hostKp.getPublic().getEncoded(),
+                                                            System.currentTimeMillis())
+                                                    && certMatchesEnrolledDeviceSpki(ChaosRelayService.this, hostCert);
                                             if (!hostCertValid) {
                                                 requestPeerStreamCertIfNeeded(ChaosRelayService.this, "");
                                                 throw new SecurityException(

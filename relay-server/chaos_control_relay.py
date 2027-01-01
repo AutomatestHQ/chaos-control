@@ -9780,9 +9780,18 @@ def _verify_peer_stream_auth_stdlib(
     if not isinstance(viewer_sha, str) or not _HEX64_RE.fullmatch(viewer_sha):
         raise ValueError("STREAM_CERT_INVALID: viewer_device_spki_sha256 must be 64 lowercase hex chars")
 
+    enrolled_sha: str | None = None
+    if "enrolled_device_spki_sha256" in cert:
+        raw_enrolled = cert.get("enrolled_device_spki_sha256")
+        if not isinstance(raw_enrolled, str) or not _HEX64_RE.fullmatch(raw_enrolled):
+            raise ValueError("STREAM_CERT_INVALID: enrolled_device_spki_sha256 must be 64 lowercase hex chars")
+        enrolled_sha = raw_enrolled
+
     eff_revoked = _parse_env_revoked_spkis(revoked_spkis)
     if viewer_sha in eff_revoked:
         raise ValueError("STREAM_CERT_REVOKED: viewer_device_spki_sha256 is revoked")
+    if enrolled_sha is not None and enrolled_sha in eff_revoked:
+        raise ValueError("STREAM_CERT_REVOKED: enrolled_device_spki_sha256 is revoked")
 
     ops_raw = cert.get("allowed_ops")
     if not isinstance(ops_raw, list) or not ops_raw:
@@ -9824,6 +9833,8 @@ def _verify_peer_stream_auth_stdlib(
         "schema": cert_schema,
         "viewer_device_spki_sha256": viewer_sha,
     }
+    if enrolled_sha is not None:
+        cert_claims["enrolled_device_spki_sha256"] = enrolled_sha
     if not _ecdsa_p256_verify_stdlib(owner_der, _canonical_stream_json_bytes(cert_claims), cert_sig_der):
         raise ValueError("STREAM_CERT_INVALID: owner ECDSA P-256 certificate signature invalid")
 
@@ -9892,7 +9903,7 @@ def _verify_peer_stream_auth_stdlib(
     if not _ecdsa_p256_verify_stdlib(viewer_der, _canonical_stream_json_bytes(pop_claims), pop_sig_der):
         raise ValueError("STREAM_POP_INVALID: device-key ECDSA P-256 PoP signature invalid")
 
-    return {
+    auth_res: dict[str, Any] = {
         "ok": True,
         "viewer_device_spki_sha256": derived_viewer_sha,
         "cert_epoch": cert_epoch,
@@ -9901,6 +9912,9 @@ def _verify_peer_stream_auth_stdlib(
         "auth_mode": "peer_stream_cert_pop",
         "challenge_nonce": nonce,
     }
+    if enrolled_sha is not None:
+        auth_res["enrolled_device_spki_sha256"] = enrolled_sha
+    return auth_res
 
 
 def _verify_peer_stream_auth_at_edge(
@@ -9998,7 +10012,12 @@ def _verify_peer_cert_sender_spki(
     if not reg_spki or not _HEX64_RE.fullmatch(reg_spki):
         return True, "", ""
     cert_spki = str(verified_peer_cert.get("viewer_device_spki_sha256") or "").strip().lower()
-    if not cert_spki or not _HEX64_RE.fullmatch(cert_spki) or not hmac.compare_digest(cert_spki, reg_spki):
+    enrolled_spki = str(verified_peer_cert.get("enrolled_device_spki_sha256") or "").strip().lower()
+    tee_match = bool(cert_spki and _HEX64_RE.fullmatch(cert_spki) and hmac.compare_digest(cert_spki, reg_spki))
+    enrolled_match = bool(
+        enrolled_spki and _HEX64_RE.fullmatch(enrolled_spki) and hmac.compare_digest(enrolled_spki, reg_spki)
+    )
+    if not tee_match and not enrolled_match:
         return (
             False,
             "STREAM_CERT_SENDER_SPKI_MISMATCH",

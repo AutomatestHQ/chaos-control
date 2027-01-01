@@ -1935,6 +1935,9 @@ class DesktopRelayWsClient:
                 ttl_ms=_STREAM_CERT_DEFAULT_TTL_MS,
                 cert_epoch=eff_min_cert_epoch,
                 now_ms=now_ms,
+                enrolled_device_spki_sha256=(
+                    bound_enrolled_spki if _HEX64_RE.fullmatch(bound_enrolled_spki) else None
+                ),
             )
         except Exception as exc:
             return {
