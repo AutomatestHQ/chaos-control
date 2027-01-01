@@ -96,8 +96,9 @@ def _build_real_v2_signed_apk(
     extra_payload: bytes = b"dex-payload",
     corrupt_signature: bool = False,
     corrupt_content_digest: bool = False,
+    include_v3: bool = False,
 ) -> Path:
-    """Construct a real cryptographically signed APK Signature Scheme v2 file."""
+    """Construct a real cryptographically signed APK Signature Scheme v2 (and optionally v3) file."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
         zf.writestr("AndroidManifest.xml", b"manifest")
@@ -125,25 +126,39 @@ def _build_real_v2_signed_apk(
     if corrupt_content_digest:
         content_digest[0] ^= 0xFF
 
-    encoded_signers: list[bytes] = []
+    encoded_v2_signers: list[bytes] = []
+    encoded_v3_signers: list[bytes] = []
     for key_pem, cert_der in signers:
         _, _, _, spki_der = fau.inspect_x509_rsa_public_key(cert_der)
         digest_entry = struct.pack("<I", fau.SIG_ALG_RSA_PKCS1_V15_SHA256) + _lp(bytes(content_digest))
-        signed_data = _lp(_lp(digest_entry)) + _lp(_lp(cert_der)) + _lp(b"")
-        sig_bytes = bytearray(_sign_sha256_rsa(key_pem, signed_data))
+        signed_data_v2 = _lp(_lp(digest_entry)) + _lp(_lp(cert_der)) + _lp(b"")
+        sig_v2 = bytearray(_sign_sha256_rsa(key_pem, signed_data_v2))
         if corrupt_signature:
-            sig_bytes[0] ^= 0xFF
-        sig_entry = struct.pack("<I", fau.SIG_ALG_RSA_PKCS1_V15_SHA256) + _lp(bytes(sig_bytes))
-        signer = _lp(signed_data) + _lp(_lp(sig_entry)) + _lp(spki_der)
-        encoded_signers.append(_lp(signer))
+            sig_v2[0] ^= 0xFF
+        sig_entry_v2 = struct.pack("<I", fau.SIG_ALG_RSA_PKCS1_V15_SHA256) + _lp(bytes(sig_v2))
+        signer_v2 = _lp(signed_data_v2) + _lp(_lp(sig_entry_v2)) + _lp(spki_der)
+        encoded_v2_signers.append(_lp(signer_v2))
 
-    v2_val = _lp(b"".join(encoded_signers))
-    pair_body = struct.pack("<I", fau.APK_SIG_SCHEME_V2_ID) + v2_val
-    pair = struct.pack("<Q", len(pair_body)) + pair_body
-    block_size = len(pair) + 24
+        if include_v3:
+            sdk_range = struct.pack("<II", 31, 0x7FFFFFFF)
+            signed_data_v3 = _lp(_lp(digest_entry)) + _lp(_lp(cert_der)) + sdk_range + _lp(b"")
+            sig_v3 = bytearray(_sign_sha256_rsa(key_pem, signed_data_v3))
+            if corrupt_signature:
+                sig_v3[0] ^= 0xFF
+            sig_entry_v3 = struct.pack("<I", fau.SIG_ALG_RSA_PKCS1_V15_SHA256) + _lp(bytes(sig_v3))
+            signer_v3 = _lp(signed_data_v3) + sdk_range + _lp(_lp(sig_entry_v3)) + _lp(spki_der)
+            encoded_v3_signers.append(_lp(signer_v3))
+
+    pairs = bytearray()
+    v2_body = struct.pack("<I", fau.APK_SIG_SCHEME_V2_ID) + _lp(b"".join(encoded_v2_signers))
+    pairs.extend(struct.pack("<Q", len(v2_body)) + v2_body)
+    if include_v3:
+        v3_body = struct.pack("<I", fau.APK_SIG_SCHEME_V3_ID) + _lp(b"".join(encoded_v3_signers))
+        pairs.extend(struct.pack("<Q", len(v3_body)) + v3_body)
+    block_size = len(pairs) + 24
     signing_block = (
         struct.pack("<Q", block_size)
-        + pair
+        + bytes(pairs)
         + struct.pack("<Q", block_size)
         + fau.APK_SIG_BLOCK_MAGIC
     )
@@ -178,6 +193,7 @@ class TestFleetAppUpdater438(unittest.TestCase):
         pin_fp: str | None = None,
         corrupt_signature: bool = False,
         corrupt_content_digest: bool = False,
+        include_v3: bool = False,
     ) -> tuple[Path, fau.FleetAppRelease, dict[str, str]]:
         sub.mkdir(parents=True, exist_ok=True)
         eff_signers = signers if signers is not None else [(self.owner_key, self.owner_der)]
@@ -189,6 +205,7 @@ class TestFleetAppUpdater438(unittest.TestCase):
             eff_signers,
             corrupt_signature=corrupt_signature,
             corrupt_content_digest=corrupt_content_digest,
+            include_v3=include_v3,
         )
         sha = fau.sha256_regular_file(apk_path)
         vc = version_resolver.version_to_android_code(version)
@@ -209,8 +226,8 @@ class TestFleetAppUpdater438(unittest.TestCase):
         sums = fau.parse_sha256sums(f"{sha}  {apk_name}\n")
         return apk_path, releases[0], sums
 
-    def test_positive_real_v2_crypto_and_chaos_control_last_ordering(self) -> None:
-        apk_path, rel, sums = self._make_manifest_and_apk(self.td / "pos")
+    def test_positive_real_v2_and_v3_crypto_and_chaos_control_last_ordering(self) -> None:
+        apk_path, rel, sums = self._make_manifest_and_apk(self.td / "pos-v3", include_v3=True)
         res = fau.verify_apk_before_install(
             apk_path,
             rel,
@@ -328,8 +345,12 @@ class TestFleetAppUpdater438(unittest.TestCase):
         classes = work / "classes"
         classes.mkdir(parents=True, exist_ok=True)
 
-        apk_term, rel_term, _ = self._make_manifest_and_apk(work / "apks", pkg=fau.PKG_CHAOS_TERMINAL, version="4.20270101.3")
-        apk_ctl, rel_ctl, _ = self._make_manifest_and_apk(work / "apks", pkg=fau.PKG_CHAOS_CONTROL, version="4.20270101.3")
+        apk_term, rel_term, _ = self._make_manifest_and_apk(
+            work / "apks", pkg=fau.PKG_CHAOS_TERMINAL, version="4.20270101.3", include_v3=True
+        )
+        apk_ctl, rel_ctl, _ = self._make_manifest_and_apk(
+            work / "apks", pkg=fau.PKG_CHAOS_CONTROL, version="4.20270101.3", include_v3=True
+        )
         apk_bad_rsa, rel_bad_rsa, _ = self._make_manifest_and_apk(
             work / "bad-rsa", pkg=fau.PKG_CHAOS_VR, version="1.20270101.2", corrupt_signature=True
         )
@@ -500,6 +521,20 @@ public final class FleetUpdaterE2eDriver {
                 throw new AssertionError("Expected DOWNGRADE_REJECTED, got " + ve.errorCode);
             }
         }
+        // 7. Sequential session guard rejects unknown sessions & advances only on tracked sessionId
+        Path fakeStaged = work.resolve("staged-cleanup.apk");
+        Files.write(fakeStaged, new byte[]{1, 2, 3});
+        final boolean[] advanced = new boolean[]{false};
+        FleetAppUpdater.registerActiveInstallSession(42, fakeStaged, () -> advanced[0] = true, () -> {});
+        if (FleetAppUpdater.isActiveInstallSession(99) || !FleetAppUpdater.isActiveInstallSession(42)) {
+            throw new AssertionError("Active session tracking mismatch");
+        }
+        if (FleetAppUpdater.completeActiveInstallSession(99, true)) {
+            throw new AssertionError("Unknown session accepted");
+        }
+        if (!FleetAppUpdater.completeActiveInstallSession(42, true) || !advanced[0] || Files.exists(fakeStaged)) {
+            throw new AssertionError("Tracked session completion/cleanup failed");
+        }
         System.out.println("JAVA_FLEET_UPDATER_CRYPTO_E2E_OK");
     }
 }
@@ -631,9 +666,20 @@ class TestReleaseContractD25A(unittest.TestCase):
     def test_build_sealed_requires_owner_email_and_upgrade_local_executes_real_bundle(self) -> None:
         with tempfile.TemporaryDirectory(prefix="cc-rc-upg-") as td:
             root = Path(td)
-            # build-sealed without --owner-email must fail closed
+            # build-sealed without --owner-email or with path-traversal --named-device must fail closed
             rc = release_contract.main(["build-sealed", "--dist-dir", str(root / "dist"), "--json"])
             self.assertEqual(rc, 1)
+            rc_bad_dev = release_contract.main([
+                "build-sealed",
+                "--dist-dir",
+                str(root / "dist"),
+                "--owner-email",
+                "owner@example.com",
+                "--named-device",
+                "../evil",
+                "--json",
+            ])
+            self.assertEqual(rc_bad_dev, 1)
 
             # Real end-to-end upgrade_local_desktop(dry_run=False) against a real built bundle
             bundle_dir = root / "bundle"
@@ -681,6 +727,14 @@ class TestNamedTunnelD1A437(unittest.TestCase):
                     mode="named", hostname="relay.automatest.org", token_file=link, allow_quick_fallback=True
                 )
 
+            # Missing hostname MUST NOT mask insecure 0644 token_file even with allow_quick_fallback=True
+            os.chmod(tok, 0o644)
+            with self.assertRaises(PermissionError):
+                tunnel_mod.resolve_tunnel_mode_config(
+                    mode="named", hostname="", token_file=tok, allow_quick_fallback=True
+                )
+            os.chmod(tok, 0o600)
+
             fb = tunnel_mod.resolve_tunnel_mode_config(
                 mode="named",
                 hostname="relay.automatest.org",
@@ -701,6 +755,14 @@ class TestNamedTunnelD1A437(unittest.TestCase):
             os.chmod(tok, 0o644)
 
             self.assertEqual(fleet_doctor.inspect_tunnel_token_file(tok)["code"], "TUNNEL_TOKEN_PERMS_INSECURE")
+            doc_bad = fleet_doctor.run_fleet_doctor(
+                skip_relay=True,
+                skip_process_check=True,
+                secrets_dir=sec,
+                tunnel_token_file=tok,
+            )
+            self.assertFalse(doc_bad["ok"])
+            self.assertIn("TUNNEL_TOKEN_PERMS_INSECURE", doc_bad["finding_codes"])
             with self.assertRaises(PermissionError):
                 install_service.write_workstation_relay_services(
                     secrets_dir=sec,
@@ -714,6 +776,13 @@ class TestNamedTunnelD1A437(unittest.TestCase):
 
             os.chmod(tok, 0o600)
             self.assertTrue(fleet_doctor.inspect_tunnel_token_file(tok)["ok"])
+            doc_ok = fleet_doctor.run_fleet_doctor(
+                skip_relay=True,
+                skip_process_check=True,
+                secrets_dir=sec,
+                tunnel_token_file=tok,
+            )
+            self.assertTrue(doc_ok["ok"])
             res = install_service.write_workstation_relay_services(
                 secrets_dir=sec,
                 relay_secret="a" * 64,

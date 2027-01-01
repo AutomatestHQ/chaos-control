@@ -366,9 +366,9 @@ def inspect_x509_rsa_public_key(cert_der: bytes) -> tuple[int, int, int, bytes]:
     if not isinstance(cert_der, (bytes, bytearray)) or len(cert_der) < 32:
         raise FleetUpdateVerificationError("INVALID_CERT_DER", "Certificate DER is empty or too short")
     raw = bytes(cert_der)
-    tag, v_start, v_end, _ = _read_der_tlv(raw, 0)
-    if tag != 0x30:
-        raise FleetUpdateVerificationError("INVALID_CERT_DER", "Certificate outer tag is not SEQUENCE")
+    tag, v_start, v_end, next_after = _read_der_tlv(raw, 0)
+    if tag != 0x30 or next_after != len(raw):
+        raise FleetUpdateVerificationError("INVALID_CERT_DER", "Certificate outer tag is not a single DER SEQUENCE")
     tbs_tag, tbs_pos, tbs_end, _ = _read_der_tlv(raw, v_start)
     if tbs_tag != 0x30 or tbs_end > v_end:
         raise FleetUpdateVerificationError("INVALID_CERT_DER", "TBSCertificate is not SEQUENCE")
@@ -533,10 +533,12 @@ def _parse_and_verify_scheme_block_from_fd(
     block_start: int,
     cd_offset: int,
     eocd_offset: int,
+    scheme_id: int,
     scheme_val: bytes,
     expected_pin: str,
 ) -> tuple[str, int]:
-    """Verify EVERY signer in the chosen APK v2/v3 block cryptographically against expected_pin."""
+    """Verify EVERY signer in the chosen APK v2/v3/v3.1 block cryptographically against expected_pin."""
+    is_v3_scheme = scheme_id in (APK_SIG_SCHEME_V3_ID, APK_SIG_SCHEME_V31_ID)
     signers_buf, tail_pos = _read_lp_bytes(scheme_val, 0)
     if tail_pos != len(scheme_val) or not signers_buf:
         raise FleetUpdateVerificationError("INVALID_SIGNING_BLOCK", "Empty or malformed signers sequence")
@@ -550,12 +552,32 @@ def _parse_and_verify_scheme_block_from_fd(
         signer_count += 1
         s_pos = 0
         signed_data_buf, s_pos = _read_lp_bytes(signer_buf, s_pos)
+        signer_min_sdk = 0
+        signer_max_sdk = 0
+        if is_v3_scheme:
+            if s_pos + 8 > len(signer_buf):
+                raise FleetUpdateVerificationError("INVALID_SIGNING_BLOCK", "Truncated v3 signer minSDK/maxSDK")
+            signer_min_sdk, signer_max_sdk = struct.unpack_from("<II", signer_buf, s_pos)
+            s_pos += 8
         sigs_buf, s_pos = _read_lp_bytes(signer_buf, s_pos)
         pub_key_der, s_pos = _read_lp_bytes(signer_buf, s_pos)
+        if s_pos != len(signer_buf):
+            raise FleetUpdateVerificationError("INVALID_SIGNING_BLOCK", "Trailing bytes in APK signer record")
 
         sd_pos = 0
         digests_seq, sd_pos = _read_lp_bytes(signed_data_buf, sd_pos)
         certs_seq, sd_pos = _read_lp_bytes(signed_data_buf, sd_pos)
+        if is_v3_scheme:
+            if sd_pos + 8 > len(signed_data_buf):
+                raise FleetUpdateVerificationError("INVALID_SIGNING_BLOCK", "Truncated v3 signed_data minSDK/maxSDK")
+            sd_min_sdk, sd_max_sdk = struct.unpack_from("<II", signed_data_buf, sd_pos)
+            sd_pos += 8
+            if signer_min_sdk != sd_min_sdk or signer_max_sdk != sd_max_sdk or signer_min_sdk > signer_max_sdk:
+                raise FleetUpdateVerificationError("INVALID_SIGNING_BLOCK", "v3 signer/signed_data SDK range mismatch")
+        if sd_pos < len(signed_data_buf):
+            _, sd_pos = _read_lp_bytes(signed_data_buf, sd_pos)
+        if sd_pos != len(signed_data_buf):
+            raise FleetUpdateVerificationError("INVALID_SIGNING_BLOCK", "Trailing bytes in APK signed_data")
         if not certs_seq:
             raise FleetUpdateVerificationError("UNSIGNED_APK", "Signer contains zero certificates")
         leaf_cert_der, _ = _read_lp_bytes(certs_seq, 0)
@@ -641,9 +663,12 @@ def _verify_apk_v2_v3_from_fd(fd: int, file_size: int, expected_pin: str) -> tup
     if eocd_rel < 0:
         raise FleetUpdateVerificationError("INVALID_APK_ZIP", "APK missing ZIP End of Central Directory")
     eocd_offset = tail_start + eocd_rel
+    if eocd_offset >= 20 and _pread_exact(fd, eocd_offset - 20, 4) == b"PK\x06\x07":
+        raise FleetUpdateVerificationError("INVALID_APK_ZIP", "ZIP64 APK is not supported")
+    cd_size = struct.unpack_from("<I", tail, eocd_rel + 12)[0]
     cd_offset = struct.unpack_from("<I", tail, eocd_rel + 16)[0]
-    if cd_offset < 32 or cd_offset > eocd_offset:
-        raise FleetUpdateVerificationError("UNSIGNED_APK", "APK has no space for APK Signing Block")
+    if cd_offset < 32 or cd_offset > eocd_offset or cd_offset + cd_size != eocd_offset:
+        raise FleetUpdateVerificationError("UNSIGNED_APK", "APK has invalid Central Directory bounds")
 
     footer = _pread_exact(fd, cd_offset - 24, 24)
     if footer[8:24] != APK_SIG_BLOCK_MAGIC:
@@ -683,6 +708,7 @@ def _verify_apk_v2_v3_from_fd(fd: int, file_size: int, expected_pin: str) -> tup
                 block_start,
                 cd_offset,
                 eocd_offset,
+                chosen_id,
                 scheme_blocks[chosen_id],
                 expected_pin,
             )

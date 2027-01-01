@@ -12834,7 +12834,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             manifest_path = Path(manifest_env).expanduser()
 
             def _read_manifest_sync() -> dict[str, Any]:
-                fd = os.open(str(manifest_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                fd = os.open(str(manifest_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
                 try:
                     st = os.fstat(fd)
                     if not stat.S_ISREG(st.st_mode) or st.st_size > 262_144:
@@ -12888,7 +12888,8 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
             stage_root = manifest_path.resolve().parent
 
             def _open_apk_meta_sync() -> tuple[int, int]:
-                mfd = os.open(str(manifest_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                mfd = os.open(str(manifest_path), open_flags)
                 try:
                     mst = os.fstat(mfd)
                     if not stat.S_ISREG(mst.st_mode) or mst.st_size > 262_144:
@@ -12913,7 +12914,7 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                 apk_cand = stage_root / matched_name
                 if apk_cand.resolve().parent != stage_root:
                     raise ValueError("APK path escapes manifest staging directory")
-                fd = os.open(str(apk_cand), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                fd = os.open(str(apk_cand), open_flags)
                 try:
                     st = os.fstat(fd)
                     if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 512 * 1024 * 1024:
@@ -12940,15 +12941,17 @@ async def handle_client(state: RelayState, reader: asyncio.StreamReader, writer:
                     "Connection: close\r\n\r\n"
                 ).encode("ascii")
                 writer.write(hdr)
-                await writer.drain()
+                await asyncio.wait_for(writer.drain(), timeout=15.0)
                 remaining = apk_size
                 while remaining > 0:
                     chunk = await asyncio.to_thread(os.read, apk_fd, min(remaining, 65_536))
                     if not chunk:
                         break
                     writer.write(chunk)
-                    await writer.drain()
+                    await asyncio.wait_for(writer.drain(), timeout=15.0)
                     remaining -= len(chunk)
+            except (asyncio.TimeoutError, ConnectionError, OSError):
+                pass
             finally:
                 os.close(apk_fd)
             return

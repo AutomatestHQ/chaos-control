@@ -428,6 +428,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         pairAction.detach();
         mirrorAction.detach();
         fleetUpdateAction.detach();
+        FleetAppUpdater.setForegroundConfirmHandler(null);
         if (pullRefreshLayout != null) {
             pullRefreshLayout.detach();
         }
@@ -4073,10 +4074,17 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             Signature[] signers = si.hasMultipleSigners()
                     ? si.getApkContentsSigners()
                     : si.getSigningCertificateHistory();
-            if (signers == null || signers.length != 1 || signers[0] == null) {
+            if (signers == null || signers.length == 0) {
                 return "";
             }
-            byte[] dig = MessageDigest.getInstance("SHA-256").digest(signers[0].toByteArray());
+            if (si.hasMultipleSigners() && signers.length != 1) {
+                return "";
+            }
+            Signature currentSigner = signers[signers.length - 1];
+            if (currentSigner == null) {
+                return "";
+            }
+            byte[] dig = MessageDigest.getInstance("SHA-256").digest(currentSigner.toByteArray());
             StringBuilder sb = new StringBuilder(64);
             for (byte b : dig) {
                 sb.append(String.format(Locale.US, "%02x", b & 0xFF));
@@ -4186,7 +4194,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 });
 
         actionBtn.setOnClickListener(v -> runFleetUpdateCheckAndInstall(
-                dialogCtx, p, dialogRef, actionBtn, bannerView, appRows, installed));
+                dialogCtx, p, dialogRef, actionBtn, bannerView, appRows));
 
         AlertDialog dialog = newThemedDialogBuilder(p)
                 .setCustomTitle(titleHeader)
@@ -4326,18 +4334,37 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 }
                 long total = 0L;
                 byte[] buf = new byte[65_536];
-                try (InputStream in = conn.getInputStream();
-                     OutputStream out = java.nio.file.Files.newOutputStream(destPath)) {
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        total += n;
-                        if (total > FleetAppUpdater.MAX_APK_VERIFY_BYTES) {
-                            throw new SecurityException("APK_TOO_LARGE");
-                        }
-                        out.write(buf, 0, n);
-                    }
+                java.nio.file.Path parentDir = destPath.getParent();
+                java.nio.file.Path partPath = parentDir.resolve(destPath.getFileName().toString() + ".part").normalize();
+                if (!partPath.startsWith(parentDir.normalize())) {
+                    throw new SecurityException("INVALID_APK_PART_PATH");
                 }
-                return;
+                try {
+                    try (InputStream in = conn.getInputStream();
+                         OutputStream out = java.nio.file.Files.newOutputStream(partPath)) {
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            total += n;
+                            if (total > FleetAppUpdater.MAX_APK_VERIFY_BYTES) {
+                                throw new SecurityException("APK_TOO_LARGE");
+                            }
+                            out.write(buf, 0, n);
+                        }
+                    }
+                    java.nio.file.Files.move(
+                            partPath,
+                            destPath,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    return;
+                } catch (Throwable dlErr) {
+                    try {
+                        java.nio.file.Files.deleteIfExists(partPath);
+                    } catch (Throwable ignored) {
+                    }
+                    throw dlErr;
+                }
+            } catch (SecurityException se) {
+                throw se;
             } catch (Exception e) {
                 lastErr = e;
             } finally {
@@ -4353,8 +4380,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
             AlertDialog[] dialogRef,
             Button actionBtn,
             TextView bannerView,
-            LinearLayout appRows,
-            Map<String, FleetAppUpdater.InstalledAppInfo> installed) {
+            LinearLayout appRows) {
         if (pendingFleetUpdateResetRunnable != null) {
             uiHandler.removeCallbacks(pendingFleetUpdateResetRunnable);
             pendingFleetUpdateResetRunnable = null;
@@ -4368,8 +4394,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         performCaliberHaptic(actionBtn, begin.haptic);
         applyOpticalLabelSwap(actionBtn, begin.displayLabel, begin.tapScale, begin.motionDurationMs);
         bannerView.setVisibility(View.GONE);
+        final Map<String, FleetAppUpdater.InstalledAppInfo> installed = collectInstalledFleetApps();
 
         submitUserAction(() -> {
+            List<java.nio.file.Path> downloadedPaths = new ArrayList<>();
             try {
                 JSONObject resp = executeRelayRestCall("GET", "/fleet/updates/manifest", null);
                 int code = resp.optInt("_http_status", 0);
@@ -4383,7 +4411,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 List<FleetAppUpdater.AppComparison> comparisons = FleetAppUpdater.compareInstalledVsLatest(releases, installed);
                 List<FleetAppUpdater.AppReleaseSpec> eligible = new ArrayList<>();
                 for (FleetAppUpdater.AppComparison c : comparisons) {
-                    if (c.status.eligibleForInstall && c.latest != null) {
+                    // Queue only installed apps with a newer update so uninstalled sibling apps
+                    // (which have no local OS-verified signing cert yet) never abort the batch.
+                    if (c.status == FleetAppUpdater.UpdateStatus.UPDATE_AVAILABLE && c.latest != null) {
                         eligible.add(c.latest);
                     }
                 }
@@ -4391,6 +4421,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 String nudge = FleetAppUpdater.postUpdateReopenNudgeText(ordered);
 
                 if (!ordered.isEmpty()) {
+                    if (!getPackageManager().canRequestPackageInstalls()) {
+                        uiHandler.post(() -> {
+                            try {
+                                Intent permIntent = new Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:" + getPackageName()));
+                                startActivity(permIntent);
+                            } catch (Throwable ignored) {
+                            }
+                        });
+                        throw new IllegalStateException("Allow 'Install unknown apps' for Chaos Control, then tap Retry.");
+                    }
                     java.nio.file.Path cacheRoot = new java.io.File(getCacheDir(), "fleet-updates").toPath();
                     java.nio.file.Files.createDirectories(cacheRoot);
                     Map<String, java.nio.file.Path> stagedApks = new LinkedHashMap<>();
@@ -4398,7 +4440,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     for (FleetAppUpdater.AppReleaseSpec spec : ordered) {
                         String localPin = getInstalledSignerCertSha256(spec.packageName);
                         if (localPin.isEmpty()) {
-                            // Fail closed unless an on-device OS-verified signing cert exists for the target package.
                             throw new FleetAppUpdater.VerificationException(
                                     "SIGNER_UNPINNED",
                                     "No local pinned RSA-4096 signer certificate for " + spec.packageName);
@@ -4410,19 +4451,28 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                                     "APK destination escapes update cache for " + spec.packageName);
                         }
                         downloadRelayBinaryToPath("/fleet/updates/apk/" + spec.apkFilename, dest);
+                        downloadedPaths.add(dest);
                         stagedApks.put(spec.packageName, dest);
                         pinnedSigners.put(spec.packageName, localPin);
                     }
+                    List<FleetAppUpdater.AppReleaseSpec> verifiedOrder = new ArrayList<>();
                     FleetAppUpdater.runVerifiedFleetUpdate(
                             ordered,
                             stagedApks,
                             sha256Sums,
                             installed,
                             pinnedSigners,
-                            (spec, verifiedApk, isSelf) -> installVerifiedApkWithPackageInstaller(
-                                    spec, verifiedApk, sha256Sums,
-                                    installed.containsKey(spec.packageName) ? installed.get(spec.packageName).versionCode : 0L,
-                                    pinnedSigners.get(spec.packageName)));
+                            (spec, verifiedApk, isSelf) -> verifiedOrder.add(spec));
+                    FleetAppUpdater.setForegroundConfirmHandler(confirmObj -> {
+                        if (confirmObj instanceof Intent) {
+                            uiHandler.post(() -> {
+                                if (!isFinishing() && !isDestroyed()) {
+                                    startActivity((Intent) confirmObj);
+                                }
+                            });
+                        }
+                    });
+                    commitFleetInstallSequentially(verifiedOrder, 0, stagedApks);
                 }
 
                 final String settledBanner = !nudge.isEmpty()
@@ -4430,7 +4480,10 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                         : (ordered.isEmpty() ? "All Chaos fleet apps are up to date." : "Verified updates handed to Android PackageInstaller.");
 
                 uiHandler.post(() -> {
+                    CaliberAsyncAction.TransitionResult okTr = fleetUpdateAction.completeSuccess(
+                            token, System.currentTimeMillis(), isReducedMotionEnabled());
                     if (isFinishing() || isDestroyed() || dialogRef[0] == null || !dialogRef[0].isShowing()) {
+                        fleetUpdateAction.onAutoResetTimer(token);
                         return;
                     }
                     appRows.removeAllViews();
@@ -4445,8 +4498,6 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     bannerView.setText(settledBanner);
                     bannerView.setVisibility(View.VISIBLE);
 
-                    CaliberAsyncAction.TransitionResult okTr = fleetUpdateAction.completeSuccess(
-                            token, System.currentTimeMillis(), isReducedMotionEnabled());
                     if (okTr.accepted) {
                         performCaliberHaptic(actionBtn, okTr.haptic);
                         String displayLbl = ordered.isEmpty() ? "\u2713 Up to date" : okTr.displayLabel;
@@ -4455,11 +4506,9 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                             uiHandler.removeCallbacks(pendingFleetUpdateResetRunnable);
                         }
                         pendingFleetUpdateResetRunnable = () -> {
-                            if (isFinishing() || isDestroyed() || dialogRef[0] == null || !dialogRef[0].isShowing()) {
-                                return;
-                            }
                             CaliberAsyncAction.TransitionResult rst = fleetUpdateAction.onAutoResetTimer(token);
-                            if (rst.accepted) {
+                            if (rst.accepted && !isFinishing() && !isDestroyed()
+                                    && dialogRef[0] != null && dialogRef[0].isShowing()) {
                                 actionBtn.setText(rst.displayLabel);
                             }
                         };
@@ -4467,12 +4516,18 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     }
                 });
             } catch (Throwable t) {
+                for (java.nio.file.Path pFile : downloadedPaths) {
+                    try {
+                        java.nio.file.Files.deleteIfExists(pFile);
+                    } catch (Throwable ignored) {
+                    }
+                }
                 uiHandler.post(() -> {
+                    CaliberAsyncAction.TransitionResult errTr = fleetUpdateAction.completeError(
+                            token, t, System.currentTimeMillis(), isReducedMotionEnabled());
                     if (isFinishing() || isDestroyed() || dialogRef[0] == null || !dialogRef[0].isShowing()) {
                         return;
                     }
-                    CaliberAsyncAction.TransitionResult errTr = fleetUpdateAction.completeError(
-                            token, t, System.currentTimeMillis(), isReducedMotionEnabled());
                     if (errTr.accepted) {
                         performCaliberHaptic(actionBtn, errTr.haptic);
                         actionBtn.setText("Retry");
@@ -4484,17 +4539,50 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         });
     }
 
+    private void commitFleetInstallSequentially(
+            List<FleetAppUpdater.AppReleaseSpec> ordered,
+            int index,
+            Map<String, java.nio.file.Path> stagedApks) throws Exception {
+        if (index >= ordered.size()) {
+            return;
+        }
+        FleetAppUpdater.AppReleaseSpec spec = ordered.get(index);
+        java.nio.file.Path apkPath = stagedApks.get(spec.packageName);
+        Runnable onNext = () -> submitUserAction(() -> {
+            try {
+                commitFleetInstallSequentially(ordered, index + 1, stagedApks);
+            } catch (Throwable ignored) {
+                cleanupRemainingFleetApks(ordered, index + 1, stagedApks);
+            }
+        });
+        Runnable onAbort = () -> cleanupRemainingFleetApks(ordered, index + 1, stagedApks);
+        commitVerifiedApkSession(spec, apkPath, onNext, onAbort);
+    }
+
+    private static void cleanupRemainingFleetApks(
+            List<FleetAppUpdater.AppReleaseSpec> ordered,
+            int startIndex,
+            Map<String, java.nio.file.Path> stagedApks) {
+        for (int i = startIndex; i < ordered.size(); i++) {
+            java.nio.file.Path path = stagedApks.get(ordered.get(i).packageName);
+            if (path != null) {
+                try {
+                    java.nio.file.Files.deleteIfExists(path);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
     /**
-     * Launch standard user-consented Android PackageInstaller session strictly AFTER
-     * FleetAppUpdater.verifyApkBeforeInstall succeeds (never bypassing OS consent or Play Protect).
+     * Launch one standard user-consented Android PackageInstaller session strictly AFTER
+     * FleetAppUpdater.runVerifiedFleetUpdate verified the entire batch (chaos-control commits last).
      */
-    void installVerifiedApkWithPackageInstaller(
+    void commitVerifiedApkSession(
             FleetAppUpdater.AppReleaseSpec release,
             java.nio.file.Path apkPath,
-            Map<String, String> sha256Sums,
-            long installedVersionCode,
-            String pinnedSignerSha256) throws Exception {
-        FleetAppUpdater.verifyApkBeforeInstall(apkPath, release, sha256Sums, installedVersionCode, pinnedSignerSha256);
+            Runnable onSuccessNext,
+            Runnable onAbortCleanup) throws Exception {
         PackageInstaller installer = getPackageManager().getPackageInstaller();
         PackageInstaller.SessionParams params =
                 new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
@@ -4512,6 +4600,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                 }
                 session.fsync(out);
             }
+            FleetAppUpdater.registerActiveInstallSession(sessionId, apkPath, onSuccessNext, onAbortCleanup);
             Intent callback = new Intent(this, PackageReplacedReceiver.class);
             callback.setAction(PackageReplacedReceiver.ACTION_FLEET_INSTALL_STATUS);
             PendingIntent statusIntent = PendingIntent.getBroadcast(
@@ -4521,6 +4610,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
             session.commit(statusIntent.getIntentSender());
         } catch (Throwable exc) {
+            FleetAppUpdater.clearActiveInstallSession();
             if (session != null) {
                 try {
                     session.abandon();

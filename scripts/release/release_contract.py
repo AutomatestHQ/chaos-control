@@ -39,6 +39,8 @@ _VERSION_IN_NAME_RE = re.compile(r"-v(\d+\.\d{8}\.\d+)(?:-[^.]+)?\.(?:apk|tar\.g
 _LEGACY_VERSION_DIR_RE = re.compile(r"^v\d+\.\d{8}\.\d+$")
 _FLAT_REMOTE_VERSION_TAIL_RE = re.compile(r"/v\d+\.\d{8}\.\d+/?$")
 _SAFE_SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_NAMED_DEVICE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,23}$")
+_MAX_DEX_TOTAL_BYTES = 64 * 1024 * 1024
 _SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9@._:-]+$")
 _MANAGED_DRIVE_ASSET_RE = re.compile(
     r"^chaos-control(?:-[a-z0-9_-]+)?-v\d+\.\d{8}\.\d+[^/\\]*\.(?:apk|tar\.gz|zip)$",
@@ -160,7 +162,6 @@ def _find_android_build_tools_dir() -> Path | None:
         Path.home() / "Android" / "Sdk",
         Path("/opt/android-sdk"),
         Path("/usr/local/lib/android/sdk"),
-        Path("/tmp/android-sdk"),
     ])
     for sdk in sdk_cands:
         bt_root = sdk / "build-tools"
@@ -302,13 +303,26 @@ def verify_sealed_apk_dex(apk_path: Path) -> dict[str, Any]:
     if safe_fs.is_link_or_junction(apk_path) or not apk_path.is_file():
         raise ValueError(f"Invalid or symlink APK: {apk_path}")
     dex_blobs: list[bytes] = []
+    total_dex_bytes = 0
     with zipfile.ZipFile(apk_path, "r") as zf:
         for info in zf.infolist():
             name = info.filename
             if name.startswith("/") or ".." in Path(name).parts:
                 raise RuntimeError(f"Unsafe ZIP entry in APK {apk_path.name}: {name!r}")
             if name == "classes.dex" or (name.startswith("classes") and name.endswith(".dex")):
-                dex_blobs.append(zf.read(name))
+                if info.file_size > _MAX_DEX_TOTAL_BYTES - total_dex_bytes:
+                    raise RuntimeError(f"DEX payload in {apk_path.name} exceeds {_MAX_DEX_TOTAL_BYTES} byte cap")
+                chunks: list[bytes] = []
+                with zf.open(info, "r") as entry_fh:
+                    while True:
+                        chunk = entry_fh.read(65_536)
+                        if not chunk:
+                            break
+                        total_dex_bytes += len(chunk)
+                        if total_dex_bytes > _MAX_DEX_TOTAL_BYTES:
+                            raise RuntimeError(f"DEX payload in {apk_path.name} exceeds {_MAX_DEX_TOTAL_BYTES} byte cap")
+                        chunks.append(chunk)
+                dex_blobs.append(b"".join(chunks))
     if not dex_blobs:
         raise RuntimeError(f"APK {apk_path.name} contains no classes.dex")
     merged = b"".join(dex_blobs)
@@ -761,11 +775,17 @@ def main(argv: list[str] | None = None) -> int:
                 owner_email = args.owner_email.strip()
                 if not owner_email:
                     raise ValueError("--owner-email is required for build-sealed unless --skip-apk is set")
+                raw_named = args.named_device.strip().lower()
+                if raw_named and not _SAFE_NAMED_DEVICE_RE.fullmatch(raw_named):
+                    raise ValueError(f"Invalid --named-device {args.named_device!r}: expected ^[a-z0-9][a-z0-9_-]{{1,23}}$")
                 apk_name = (
-                    f"chaos-control-{args.named_device.strip().lower()}-v{meta['version']}.apk"
-                    if args.named_device.strip()
+                    f"chaos-control-{raw_named}-v{meta['version']}.apk"
+                    if raw_named
                     else f"chaos-control-v{meta['version']}.apk"
                 )
+                apk_out = (dist / apk_name).resolve()
+                if apk_out.parent != dist:
+                    raise ValueError(f"Refusing APK output path outside dist dir: {apk_out}")
                 cmd = [
                     sys.executable,
                     str(ROOT / "scripts" / "chaos_control.py"),
@@ -773,10 +793,10 @@ def main(argv: list[str] | None = None) -> int:
                     "--owner-email",
                     owner_email,
                     "--output",
-                    str(dist / apk_name),
+                    str(apk_out),
                 ]
-                if args.named_device.strip():
-                    cmd += ["--named-device", args.named_device.strip()]
+                if raw_named:
+                    cmd += ["--named-device", raw_named]
                 if args.reuse_device_key:
                     cmd.append("--reuse-device-key")
                 if args.rotate:
@@ -784,6 +804,9 @@ def main(argv: list[str] | None = None) -> int:
                 proc = subprocess.run(cmd, check=False, timeout=600)
                 if proc.returncode != 0:
                     raise RuntimeError(f"init-and-seal exited with code {proc.returncode}")
+            leaks = scan_release_dir_for_forbidden_files(dist)
+            if leaks:
+                raise RuntimeError("Forbidden release artifact in dist dir: " + "; ".join(leaks))
             files_to_hash = sorted(
                 p for p in dist.iterdir()
                 if p.is_file() and not p.is_symlink() and p.name != "SHA256SUMS.txt"

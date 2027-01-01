@@ -72,10 +72,91 @@ public final class FleetAppUpdater {
     private static final int APK_SIG_SCHEME_V3_ID = 0xF05368C0;
     private static final int APK_SIG_SCHEME_V31_ID = 0x1B93AD61;
 
-    private static final int SIG_ALG_RSA_PSS_SHA256 = 0x0101;
-    private static final int SIG_ALG_RSA_PSS_SHA512 = 0x0102;
     private static final int SIG_ALG_RSA_PKCS1_V15_SHA256 = 0x0103;
     private static final int SIG_ALG_RSA_PKCS1_V15_SHA512 = 0x0104;
+
+    private static final Object INSTALL_QUEUE_LOCK = new Object();
+    private static int activeInstallSessionId = -1;
+    private static Path activeInstallApkPath = null;
+    private static Runnable activeOnSuccessNext = null;
+    private static Runnable activeOnAbortCleanup = null;
+    private static java.util.function.Consumer<Object> foregroundConfirmHandler = null;
+
+    public static void setForegroundConfirmHandler(java.util.function.Consumer<Object> handler) {
+        synchronized (INSTALL_QUEUE_LOCK) {
+            foregroundConfirmHandler = handler;
+        }
+    }
+
+    public static void registerActiveInstallSession(
+            int sessionId,
+            Path stagedApkPath,
+            Runnable onSuccessNext,
+            Runnable onAbortCleanup) {
+        synchronized (INSTALL_QUEUE_LOCK) {
+            activeInstallSessionId = sessionId;
+            activeInstallApkPath = stagedApkPath;
+            activeOnSuccessNext = onSuccessNext;
+            activeOnAbortCleanup = onAbortCleanup;
+        }
+    }
+
+    public static boolean isActiveInstallSession(int sessionId) {
+        synchronized (INSTALL_QUEUE_LOCK) {
+            return sessionId > 0 && activeInstallSessionId == sessionId;
+        }
+    }
+
+    public static boolean dispatchConfirmIntentToForeground(int sessionId, Object confirmIntent) {
+        java.util.function.Consumer<Object> handler;
+        synchronized (INSTALL_QUEUE_LOCK) {
+            if (sessionId <= 0 || activeInstallSessionId != sessionId || foregroundConfirmHandler == null) {
+                return false;
+            }
+            handler = foregroundConfirmHandler;
+        }
+        try {
+            handler.accept(confirmIntent);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static boolean completeActiveInstallSession(int sessionId, boolean succeeded) {
+        Path finishedApk;
+        Runnable nextStep;
+        synchronized (INSTALL_QUEUE_LOCK) {
+            if (sessionId <= 0 || activeInstallSessionId != sessionId) {
+                return false;
+            }
+            finishedApk = activeInstallApkPath;
+            nextStep = succeeded ? activeOnSuccessNext : activeOnAbortCleanup;
+            activeInstallSessionId = -1;
+            activeInstallApkPath = null;
+            activeOnSuccessNext = null;
+            activeOnAbortCleanup = null;
+        }
+        if (finishedApk != null) {
+            try {
+                Files.deleteIfExists(finishedApk);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (nextStep != null) {
+            nextStep.run();
+        }
+        return true;
+    }
+
+    public static void clearActiveInstallSession() {
+        synchronized (INSTALL_QUEUE_LOCK) {
+            activeInstallSessionId = -1;
+            activeInstallApkPath = null;
+            activeOnSuccessNext = null;
+            activeOnAbortCleanup = null;
+        }
+    }
 
     private static final LocalDate CALVER_EPOCH = LocalDate.of(2026, 1, 1);
     private static final DateTimeFormatter CALVER_DATE_FMT = DateTimeFormatter.ofPattern("yyyyMMdd", Locale.ROOT);
@@ -622,9 +703,18 @@ public final class FleetAppUpdater {
             throw new VerificationException("INVALID_APK_ZIP", "Missing ZIP EOCD");
         }
         long eocdOffset = tailStart + eocdRel;
+        if (eocdOffset >= 20L) {
+            byte[] zip64Sig = new byte[4];
+            raf.seek(eocdOffset - 20L);
+            raf.readFully(zip64Sig);
+            if (zip64Sig[0] == 0x50 && zip64Sig[1] == 0x4B && zip64Sig[2] == 0x06 && zip64Sig[3] == 0x07) {
+                throw new VerificationException("INVALID_APK_ZIP", "ZIP64 APK is not supported");
+            }
+        }
+        long cdSize = Integer.toUnsignedLong(readInt32LE(tail, eocdRel + 12));
         long cdOffset = Integer.toUnsignedLong(readInt32LE(tail, eocdRel + 16));
-        if (cdOffset < 32L || cdOffset > eocdOffset) {
-            throw new VerificationException("UNSIGNED_APK", "APK has no APK Signing Block");
+        if (cdOffset < 32L || cdOffset > eocdOffset || cdOffset + cdSize != eocdOffset) {
+            throw new VerificationException("UNSIGNED_APK", "APK has invalid Central Directory bounds");
         }
 
         byte[] footer = new byte[24];
@@ -681,7 +771,7 @@ public final class FleetAppUpdater {
             int[] range = schemeRanges.get(chosen);
             if (range != null) {
                 return verifyChosenSchemeBlock(
-                        raf, fileSize, blockStart, cdOffset, eocdOffset, blockBytes, range[0], range[1], expectedPin);
+                        raf, fileSize, blockStart, cdOffset, eocdOffset, chosen, blockBytes, range[0], range[1], expectedPin);
             }
         }
         throw new VerificationException("UNSIGNED_APK", "No v2/v3 APK Signature Scheme block present");
@@ -693,10 +783,12 @@ public final class FleetAppUpdater {
             long blockStart,
             long cdOffset,
             long eocdOffset,
+            int schemeId,
             byte[] blockBytes,
             int valStart,
             int valEnd,
             String expectedPin) throws IOException {
+        boolean isV3Scheme = (schemeId == APK_SIG_SCHEME_V3_ID || schemeId == APK_SIG_SCHEME_V31_ID);
         int[] signersRange = readLengthPrefixedRange(blockBytes, valStart, valEnd);
         if (signersRange[1] != valEnd || signersRange[0] == signersRange[1]) {
             throw new VerificationException("INVALID_SIGNING_BLOCK", "Empty or malformed signers sequence");
@@ -718,20 +810,53 @@ public final class FleetAppUpdater {
             signerCount++;
 
             int[] signedDataRange = readLengthPrefixedRange(blockBytes, signerRange[0], signerRange[1]);
-            int[] sigsRange = readLengthPrefixedRange(blockBytes, signedDataRange[1], signerRange[1]);
+            int afterSignedData = signedDataRange[1];
+            long signerMinSdk = 0L;
+            long signerMaxSdk = 0L;
+            if (isV3Scheme) {
+                if (afterSignedData > signerRange[1] - 8) {
+                    throw new VerificationException("INVALID_SIGNING_BLOCK", "Truncated v3 signer minSDK/maxSDK");
+                }
+                signerMinSdk = Integer.toUnsignedLong(readInt32LE(blockBytes, afterSignedData));
+                signerMaxSdk = Integer.toUnsignedLong(readInt32LE(blockBytes, afterSignedData + 4));
+                afterSignedData += 8;
+            }
+            int[] sigsRange = readLengthPrefixedRange(blockBytes, afterSignedData, signerRange[1]);
             int[] pubKeyRange = readLengthPrefixedRange(blockBytes, sigsRange[1], signerRange[1]);
+            if (pubKeyRange[1] != signerRange[1]) {
+                throw new VerificationException("INVALID_SIGNING_BLOCK", "Trailing bytes in APK signer record");
+            }
 
             int[] digestsRange = readLengthPrefixedRange(blockBytes, signedDataRange[0], signedDataRange[1]);
             int[] certsRange = readLengthPrefixedRange(blockBytes, digestsRange[1], signedDataRange[1]);
+            int afterCerts = certsRange[1];
+            if (isV3Scheme) {
+                if (afterCerts > signedDataRange[1] - 8) {
+                    throw new VerificationException("INVALID_SIGNING_BLOCK", "Truncated v3 signed_data minSDK/maxSDK");
+                }
+                long sdMinSdk = Integer.toUnsignedLong(readInt32LE(blockBytes, afterCerts));
+                long sdMaxSdk = Integer.toUnsignedLong(readInt32LE(blockBytes, afterCerts + 4));
+                afterCerts += 8;
+                if (signerMinSdk != sdMinSdk || signerMaxSdk != sdMaxSdk || signerMinSdk > signerMaxSdk) {
+                    throw new VerificationException("INVALID_SIGNING_BLOCK", "v3 signer/signed_data SDK range mismatch");
+                }
+            }
+            if (afterCerts < signedDataRange[1]) {
+                int[] addAttrsRange = readLengthPrefixedRange(blockBytes, afterCerts, signedDataRange[1]);
+                afterCerts = addAttrsRange[1];
+            }
+            if (afterCerts != signedDataRange[1]) {
+                throw new VerificationException("INVALID_SIGNING_BLOCK", "Trailing bytes in APK signed_data");
+            }
             if (certsRange[0] == certsRange[1]) {
                 throw new VerificationException("UNSIGNED_APK", "Signer contains zero certificates");
             }
             int[] leafCertRange = readLengthPrefixedRange(blockBytes, certsRange[0], certsRange[1]);
+            byte[] leafCertBytes = Arrays.copyOfRange(blockBytes, leafCertRange[0], leafCertRange[1]);
 
             X509Certificate leafCert;
             try {
-                leafCert = (X509Certificate) cf.generateCertificate(
-                        new ByteArrayInputStream(blockBytes, leafCertRange[0], leafCertRange[1] - leafCertRange[0]));
+                leafCert = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(leafCertBytes));
             } catch (Exception e) {
                 throw new VerificationException("INVALID_CERT_DER", "Failed to parse leaf X.509 certificate");
             }
@@ -753,7 +878,7 @@ public final class FleetAppUpdater {
 
             String certFp;
             try {
-                certFp = toLowerHex(MessageDigest.getInstance("SHA-256").digest(leafCert.getEncoded()));
+                certFp = toLowerHex(MessageDigest.getInstance("SHA-256").digest(leafCertBytes));
             } catch (Exception e) {
                 throw new VerificationException("CERT_HASH_ERROR", "Unable to hash signer certificate");
             }
@@ -791,12 +916,6 @@ public final class FleetAppUpdater {
                     hashAlg = "SHA-256";
                 } else if (algId == SIG_ALG_RSA_PKCS1_V15_SHA512) {
                     jcaSigAlg = "SHA512withRSA";
-                    hashAlg = "SHA-512";
-                } else if (algId == SIG_ALG_RSA_PSS_SHA256) {
-                    jcaSigAlg = "SHA256withRSA/PSS";
-                    hashAlg = "SHA-256";
-                } else if (algId == SIG_ALG_RSA_PSS_SHA512) {
-                    jcaSigAlg = "SHA512withRSA/PSS";
                     hashAlg = "SHA-512";
                 } else {
                     continue;

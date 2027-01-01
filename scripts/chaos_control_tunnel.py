@@ -230,6 +230,14 @@ def resolve_tunnel_mode_config(
 
     raw_host = str(hostname or "").strip()
     raw_tf = str(token_file or "").strip()
+    if raw_host:
+        clean_host = validate_named_tunnel_hostname(raw_host)
+    else:
+        clean_host = ""
+    if raw_tf:
+        cand_tf = Path(raw_tf).expanduser()
+        if os.path.lexists(cand_tf):
+            validate_tunnel_token_file(cand_tf)
     if not raw_host or not raw_tf:
         if allow_quick_fallback:
             return {
@@ -245,7 +253,6 @@ def resolve_tunnel_mode_config(
             validate_named_tunnel_hostname(raw_host)
         validate_tunnel_token_file(raw_tf)
 
-    clean_host = validate_named_tunnel_hostname(raw_host)
     cand = Path(raw_tf).expanduser()
     if not os.path.lexists(cand):
         if allow_quick_fallback:

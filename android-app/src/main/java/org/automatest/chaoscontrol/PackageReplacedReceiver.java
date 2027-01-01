@@ -16,9 +16,11 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
     static final String ACTION_BOOT_COMPLETED = "android.intent.action.BOOT_COMPLETED";
     static final String ACTION_FLEET_INSTALL_STATUS = "org.automatest.chaoscontrol.FLEET_INSTALL_STATUS";
     private static final String EXTRA_STATUS = "android.content.pm.extra.STATUS";
+    private static final String EXTRA_SESSION_ID = "android.content.pm.extra.SESSION_ID";
     private static final String EXTRA_INTENT = "android.intent.extra.INTENT";
     private static final int STATUS_PENDING_USER_ACTION = -1;
     private static final int STATUS_SUCCESS = 0;
+    private static final int FLAG_SYSTEM = 0x00000001;
 
     static boolean isRestartAction(String action) {
         return ACTION_MY_PACKAGE_REPLACED.equals(action)
@@ -154,8 +156,41 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
         }
     }
 
+    private static boolean isSystemConfirmIntent(Context context, Intent confirm) {
+        try {
+            Object pm = Context.class.getMethod("getPackageManager").invoke(context);
+            if (pm == null) {
+                return false;
+            }
+            Object resolveInfo = pm.getClass().getMethod("resolveActivity", Intent.class, int.class)
+                    .invoke(pm, confirm, 0);
+            if (resolveInfo == null) {
+                return false;
+            }
+            Object activityInfo = resolveInfo.getClass().getField("activityInfo").get(resolveInfo);
+            if (activityInfo == null) {
+                return false;
+            }
+            Object appInfo = activityInfo.getClass().getField("applicationInfo").get(activityInfo);
+            if (appInfo == null) {
+                return false;
+            }
+            int flags = appInfo.getClass().getField("flags").getInt(appInfo);
+            return (flags & FLAG_SYSTEM) != 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     private static void handleFleetInstallStatus(Context context, Intent intent) {
         try {
+            int sessionId = (int) Intent.class
+                    .getMethod("getIntExtra", String.class, int.class)
+                    .invoke(intent, EXTRA_SESSION_ID, -1);
+            if (!FleetAppUpdater.isActiveInstallSession(sessionId)) {
+                Log.w(TAG, "Ignoring untracked Fleet PackageInstaller callback");
+                return;
+            }
             int status = (int) Intent.class
                     .getMethod("getIntExtra", String.class, int.class)
                     .invoke(intent, EXTRA_STATUS, -999);
@@ -165,11 +200,21 @@ public final class PackageReplacedReceiver extends BroadcastReceiver {
                         .invoke(intent, EXTRA_INTENT);
                 if (rawConfirm instanceof Intent) {
                     Intent confirm = (Intent) rawConfirm;
-                    Intent.class.getMethod("addFlags", int.class).invoke(confirm, 0x10000000);
-                    Context.class.getMethod("startActivity", Intent.class).invoke(context, confirm);
+                    if (!isSystemConfirmIntent(context, confirm)) {
+                        Log.w(TAG, "Refusing non-system PackageInstaller confirmation intent");
+                        FleetAppUpdater.completeActiveInstallSession(sessionId, false);
+                        return;
+                    }
+                    if (!FleetAppUpdater.dispatchConfirmIntentToForeground(sessionId, confirm)) {
+                        Intent.class.getMethod("addFlags", int.class).invoke(confirm, 0x10000000);
+                        Context.class.getMethod("startActivity", Intent.class).invoke(context, confirm);
+                    }
                 }
-            } else if (status != STATUS_SUCCESS) {
+            } else if (status == STATUS_SUCCESS) {
+                FleetAppUpdater.completeActiveInstallSession(sessionId, true);
+            } else {
                 Log.w(TAG, "Fleet PackageInstaller status=" + status);
+                FleetAppUpdater.completeActiveInstallSession(sessionId, false);
             }
         } catch (Throwable exc) {
             Log.w(TAG, "Fleet install callback skipped: " + exc.getClass().getSimpleName());

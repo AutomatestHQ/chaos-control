@@ -65,11 +65,16 @@ class TestDashboardDeviceFarmTelemetryBridge(unittest.TestCase):
         self.assertTrue(any("workstation_thermal_headroom_low" in b for b in blockers))
 
     def test_scrubs_pii_and_tokens_in_frame_metadata(self) -> None:
-        raw = 'User alice@example.com Bearer eyJhbGciOi+/== token="abc123" +1-555-234-5678 ts=1735689600123'
+        raw = (
+            'User alice@example.com Bearer eyJhbGciOi+/== Authorization: Basic dXNlcjpwYXNz '
+            'token="abc123" api_secret=topval99 +1-555-234-5678 ts=1735689600123'
+        )
         cleaned = scrub_pii_and_tokens(raw)
         self.assertNotIn("alice@example.com", cleaned)
         self.assertNotIn("eyJhbGciOi+/==", cleaned)
+        self.assertNotIn("dXNlcjpwYXNz", cleaned)
         self.assertNotIn("abc123", cleaned)
+        self.assertNotIn("topval99", cleaned)
         self.assertNotIn("555-234-5678", cleaned)
         self.assertIn("1735689600123", cleaned)
         frame = scrub_timeline_frame_metadata(raw, slot="mobile")
@@ -96,7 +101,7 @@ class TestDashboardDeviceFarmTelemetryBridge(unittest.TestCase):
         merged = merge_environment_metadata([p, w])
         self.assertTrue(merged["allReady"])
         self.assertEqual(len(merged["devices"]), 2)
-        self.assertEqual(merged["versionCode"], 38)
+        self.assertEqual(merged["versionCode"], CHAOS_CONTROL_VERSION_CODE)
 
 
 if __name__ == "__main__":
