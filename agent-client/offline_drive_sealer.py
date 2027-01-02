@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -189,6 +190,50 @@ def build_github_issue_batch(
     )
 
 
+MAX_GITHUB_WAVE_REPOS = 25
+MAX_GITHUB_WAVE_BYTES = 2 * 1024 * 1024
+
+
+def build_multi_repo_github_wave_batch(
+    repo_batches: list[dict[str, Any]],
+    *,
+    target_nickname: str = "",
+    stop_bg_on_complete: bool = True,
+    batch_timeout_ms: int | None = None,
+) -> dict[str, Any]:
+    """Build and validate a multi-repo `github.issue_batch` wave payload (1..25 repos, <= 2 MiB)."""
+    if not isinstance(repo_batches, list) or not (1 <= len(repo_batches) <= MAX_GITHUB_WAVE_REPOS):
+        raise ValueError(f"repo_batches must be a list of 1..{MAX_GITHUB_WAVE_REPOS} repo batch dicts")
+
+    steps: list[dict[str, Any]] = []
+    for idx, entry in enumerate(repo_batches):
+        if not isinstance(entry, dict):
+            raise ValueError(f"repo_batches[{idx}] must be a dict")
+        single = build_github_issue_batch(
+            str(entry.get("owner") or ""),
+            str(entry.get("repo") or ""),
+            entry.get("operations"),  # type: ignore[arg-type]
+            dry_run=bool(entry.get("dry_run", False)),
+        )
+        steps.append(single["steps"][0])
+
+    batch = build_live_shaft_batch(
+        steps,
+        target_slot="desktop",
+        target_nickname=target_nickname,
+        stop_bg_on_complete=stop_bg_on_complete,
+        batch_timeout_ms=batch_timeout_ms,
+    )
+    encoded_bytes = len(
+        json.dumps(batch, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    )
+    if encoded_bytes > MAX_GITHUB_WAVE_BYTES:
+        raise ValueError(
+            f"Multi-repo wave batch ({encoded_bytes} B) exceeds {MAX_GITHUB_WAVE_BYTES} B ceiling"
+        )
+    return batch
+
+
 def seal_drive_queue_task(
     inner_task: dict[str, Any],
     vault_dict: dict[str, Any],
@@ -218,6 +263,12 @@ def seal_drive_queue_task(
             raise ValueError(f"{container_key} must be a list when present")
     if "batch_timeout_ms" in inner_task and inner_task["batch_timeout_ms"] is not None:
         _validate_batch_timeout_ms(inner_task["batch_timeout_ms"])
+
+    from core.campaign_runner import enforce_upfront_lease_admission
+    from core.task_file import scan_task_payload
+
+    scan_task_payload(inner_task, "inner_task")
+    enforce_upfront_lease_admission(inner_task)
 
     if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int):
         raise ValueError("ttl_ms must be a non-bool int")

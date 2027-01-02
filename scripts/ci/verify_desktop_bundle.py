@@ -177,6 +177,12 @@ REQUIRED_CORE_FILES: tuple[str, ...] = (
     "core/bloodshot_spki_and_vulkan_dgpu_guard.py",
     "core/drive_claim_recovery.py",
     "core/voice_refinement_checkpoint_and_cors_guard.py",
+    "core/webshot_studio_security_and_paid_gen_fence.py",
+    "core/social_publish_draft_and_dsh_fence_guard.py",
+    "core/articulatory_rig_and_vst_plugin_fence.py",
+    "core/console_recomp_soak_and_byod_guard.py",
+    "core/dory2_looped_runtime_and_vram_fence.py",
+    "desktop-agent/gpu_arch_quant_admission_gate.py",
     "scripts/release/release_contract.py",
 )
 

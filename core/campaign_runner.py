@@ -46,12 +46,91 @@ def _iter_plan_dicts(node: Any) -> list[dict[str, Any]]:
             found.append(cur)
             for value in cur.values():
                 walk(value)
-        elif isinstance(cur, list):
+        elif isinstance(cur, (list, tuple, set, frozenset)):
             for item in cur:
                 walk(item)
 
     walk(node)
     return found
+
+
+_PURE_GITHUB_META_CMDS: frozenset[str] = frozenset({"github.issue_batch", "github.repo_metadata"})
+_GPU_LEASE_KEYS: frozenset[str] = frozenset({
+    "capability",
+    "model",
+    "checkpoint",
+    "template",
+    "estimated_peak_vram_mib",
+    "vram_mib",
+    "mcp_server",
+    "mcp_descriptor",
+    "command",
+    "args",
+    "argv",
+    "port",
+    "url",
+    "socket",
+    "cpu_nice",
+    "max_threads",
+    "gpu_temp_c",
+})
+_GH_TEXT_KEYS: frozenset[str] = frozenset({"body", "title"})
+_VALID_GH_ISSUE_OPS: frozenset[str] = frozenset({"create_issue", "update_issue", "set_labels", "graphql_issue_op"})
+
+
+def _has_gpu_or_mcp_key(node: dict[str, Any]) -> bool:
+    for item in _iter_plan_dicts(node):
+        for k in item:
+            low = str(k).strip().lower()
+            if low in _GPU_LEASE_KEYS:
+                return True
+            if item is not node and low == "cmd":
+                return True
+    return False
+
+
+def _strip_gh_operation_text(op: Any) -> Any:
+    """Strip only string title/body inside a validated GitHub issue-op dict; preserve all other keys."""
+    if not isinstance(op, dict):
+        return op
+    op_name = op.get("op")
+    if not isinstance(op_name, str) or op_name.strip() not in _VALID_GH_ISSUE_OPS:
+        return op
+    if _has_gpu_or_mcp_key(op):
+        return op
+    return {
+        k: v
+        for k, v in op.items()
+        if not (k in _GH_TEXT_KEYS and isinstance(v, str))
+    }
+
+
+def _strip_pure_github_metadata_prose(node: Any) -> Any:
+    """Exclude only string title/body inside pure GitHub metadata/issue-op dicts from 3D/audio flattening.
+
+    Every non-prose field (including unknown custom keys like `weights_ref`), any non-GitHub step,
+    or any GitHub step carrying GPU/model/MCP/exec keys or nested `cmd` is preserved verbatim.
+    """
+    if isinstance(node, (list, tuple, set, frozenset)):
+        return [_strip_pure_github_metadata_prose(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    cmd = node.get("cmd")
+    if (
+        isinstance(cmd, str)
+        and cmd.strip().lower() in _PURE_GITHUB_META_CMDS
+        and not _has_gpu_or_mcp_key(node)
+    ):
+        cleaned: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in _GH_TEXT_KEYS and isinstance(v, str):
+                continue
+            if k == "operations" and isinstance(v, list):
+                cleaned[k] = [_strip_gh_operation_text(op) for op in v]
+            else:
+                cleaned[k] = v
+        return cleaned
+    return {k: _strip_pure_github_metadata_prose(v) for k, v in node.items()}
 
 
 def enforce_upfront_lease_admission(plan: dict[str, Any] | None) -> None:
@@ -78,7 +157,7 @@ def enforce_upfront_lease_admission(plan: dict[str, Any] | None) -> None:
                 "MCP raw-exec or unpinned launcher denied",
             )
 
-    deny_3d(validator.validate(req))
+    deny_3d(validator.validate(_strip_pure_github_metadata_prose(req)))
     render = reject_unauthenticated_render_bind(req)
     if not render.get("ok"):
         raise cc.ChaosSecurityError(
