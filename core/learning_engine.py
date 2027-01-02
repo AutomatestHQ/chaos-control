@@ -88,7 +88,13 @@ _FILENAME_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
 _FILENAME_SUFFIX_RE = re.compile(r"^(?:\.(?:txt|json|patch|log|tmp|bin|xml|png|jpg|jpeg|csv|bak)\b|-[A-Za-z0-9_])")
 _ISSUE_BACKUP_PREFIX_RE = re.compile(r"(?i)issue-$")
 _ISSUE_BACKUP_TOKEN_RE = re.compile(r"^\d{1,8}-[12]\d{12}$")
-_ISSUE_BACKUP_SUFFIX_RE = re.compile(r"^\.(?:json|patch)\b")
+_ISSUE_BACKUP_SUFFIX_RE = re.compile(r"^\.(?:json|patch)(?:$|\s)")
+_URL_MEDIA_ID_PREFIX_RE = re.compile(
+    r"(?i)https?://[A-Za-z0-9.-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~%-]{1,64}){0,2}"
+    r"/(?:reel|reels|videos|posts|status|statuses|share/r|share/v|photo|photos|media)"
+    r"/(?:[A-Za-z0-9._~%-]{1,64}/)?$"
+)
+_URL_MEDIA_ID_SUFFIX_RE = re.compile(r"^(?:$|[/?#\s),;\"'>])")
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
@@ -174,6 +180,9 @@ def _redact_luhn_pan(match: re.Match[str], *, parent_key: str = "") -> str:
     ):
         return raw
     if not has_sep:
+        url_prefix = src[max(0, match.start() - 160) : match.start()]
+        if _URL_MEDIA_ID_PREFIX_RE.search(url_prefix) and _URL_MEDIA_ID_SUFFIX_RE.search(suffix):
+            return raw
         if len(digits) == 13 and digits[0] in ("1", "2"):
             if (parent_key and _TIMESTAMP_KEY_NAME_RE.fullmatch(parent_key.strip())) or _TIMESTAMP_KEY_PREFIX_RE.search(prefix):
                 return raw
