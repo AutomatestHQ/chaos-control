@@ -103,6 +103,48 @@ class TestDuplexVoiceBargeInAndEgressGuard(unittest.TestCase):
         self.assertFalse(traversal_ws["ok"])
         self.assertIn("remote_ws_path_traversal_forbidden", list(traversal_ws["violations"]))
 
+        for bad_ref in (
+            "ab_test/ref_t3_c011.wav?v=1",
+            "ab_test/ref_t3_c011.wav#frag",
+            "ab_test/ref_t3_c011.wav.",
+            "ab_test/ref_t3_c011.wav:stream",
+        ):
+            r = validate_duplex_transport_and_pcm_contract(
+                device_alias="desktop",
+                local_bind_host="127.0.0.1",
+                has_bearer_or_spki=True,
+                client_aec_enabled=True,
+                client_ns_enabled=True,
+                uplink_rate_hz=16000,
+                uplink_frame_bytes=640,
+                downlink_rate_hz=24000,
+                downlink_frame_bytes=960,
+                uploaded_voice_ref=bad_ref,
+            )
+            self.assertFalse(r["ok"], f"Expected biometric ref blocked: {bad_ref!r}")
+            self.assertTrue(
+                any("biometric_voice_ref_cloud_egress_forbidden" in str(v) for v in list(r["violations"]))
+            )
+
+        for bad_ws in (
+            "/api-ws/v1/live?x=%0d%0aX-Injected:1",
+            "/api-ws/v1/live?x=%00",
+        ):
+            r_ws = validate_duplex_transport_and_pcm_contract(
+                device_alias="desktop",
+                local_bind_host="127.0.0.1",
+                has_bearer_or_spki=True,
+                client_aec_enabled=True,
+                client_ns_enabled=True,
+                uplink_rate_hz=16000,
+                uplink_frame_bytes=640,
+                downlink_rate_hz=24000,
+                downlink_frame_bytes=960,
+                remote_ws_path=bad_ws,
+            )
+            self.assertFalse(r_ws["ok"], f"Expected bad ws path blocked: {bad_ws!r}")
+            self.assertIn("invalid_remote_ws_path", list(r_ws["violations"]))
+
     def test_rejects_bool_and_non_finite_numeric_inputs(self) -> None:
         with self.assertRaises(ValueError):
             validate_duplex_transport_and_pcm_contract(

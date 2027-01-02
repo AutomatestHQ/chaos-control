@@ -66,10 +66,11 @@ class SkhPrivateSyncTests(unittest.TestCase):
             build_workstation_private_sync_plan(
                 CANONICAL_PRIVATE_SKILL_REPOS, max_zip_entries=True  # type: ignore[arg-type]
             )
-        with self.assertRaises(ValueError):
-            build_workstation_private_sync_plan(
-                CANONICAL_PRIVATE_SKILL_REPOS, drive_folder_id="../escape"
-            )
+        for bad_folder in ("../escape", "..", "folder?x=1", "folder#frag", "a&b", "a%20b"):
+            with self.assertRaises(ValueError):
+                build_workstation_private_sync_plan(
+                    CANONICAL_PRIVATE_SKILL_REPOS, drive_folder_id=bad_folder
+                )
 
         weak = audit_grok_config_posture(
             """

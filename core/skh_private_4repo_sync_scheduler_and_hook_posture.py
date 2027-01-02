@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tomllib
 from typing import Any, Mapping, Sequence
 
@@ -36,6 +37,8 @@ PROTECTED_SECRET_GLOBS: tuple[str, ...] = (
     "**/gdrive-queue.env",
     "*vault*.json",
 )
+
+_DRIVE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 _REQUIRED_COMPAT_DISABLED_KEYS: tuple[str, ...] = (
     "skills",
@@ -77,10 +80,10 @@ def build_workstation_private_sync_plan(
     if resolved_folder is None:
         source_env = env if env is not None else os.environ
         resolved_folder = source_env.get(DRIVE_FOLDER_ID_ENV, "")
-    if not isinstance(resolved_folder, str) or len(resolved_folder) > 128 or has_cf_or_control_char(resolved_folder):
+    if not isinstance(resolved_folder, str) or has_cf_or_control_char(resolved_folder):
         raise ValueError("drive_folder_id must be a clean string")
-    if any(ch.isspace() or ch in "/\\" for ch in resolved_folder):
-        raise ValueError("drive_folder_id must not contain whitespace or path separators")
+    if resolved_folder and not _DRIVE_FOLDER_ID_RE.fullmatch(resolved_folder):
+        raise ValueError("drive_folder_id must match ^[A-Za-z0-9_-]{1,128}$")
 
     repo_set = set(repos)
     missing = [r for r in CANONICAL_PRIVATE_SKILL_REPOS if r not in repo_set]

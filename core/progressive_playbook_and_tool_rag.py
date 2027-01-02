@@ -12,6 +12,7 @@ import html
 import math
 import re
 from typing import Mapping, Sequence
+import unicodedata
 
 from core._ctl3_hardening import (
     MAX_DECODE_CHARS,
@@ -104,31 +105,61 @@ def scrub_pii(text: str) -> str:
     return _SPACE_LABELED_TOKEN_RE.sub(lambda m: f"{m.group(1)} [REDACTED_PII]", cleaned)
 
 
+_INVISIBLE_FILLER_RE = re.compile(
+    r"[\u034f\u115f\u1160\u17b4\u17b5\u180e\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
+
+
+def _has_forbidden_control_char(text: str) -> bool:
+    for ch in text:
+        if ch in ("\t", "\n", "\r"):
+            continue
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F or unicodedata.category(ch) in ("Cc", "Cs"):
+            return True
+    return False
+
+
+def _strip_invisible_joiners(text: str) -> str:
+    cleaned, _, _ = strip_cf_and_bidi(text)
+    return _INVISIBLE_FILLER_RE.sub("", cleaned)
+
+
 def sanitize_untrusted_content_desc(raw_desc: str) -> tuple[str, bool]:
     """Neutralize prompt-injection strings inside Android accessibility content_desc.
 
-    Fails closed (quarantines) on oversized inputs, escape-encoded injection payloads,
-    or fence breakout tags, and HTML-escapes angle brackets in safe payloads.
+    Fails closed (quarantines) on oversized inputs, non-whitespace Cc/Cs control chars,
+    excessive nested encoding, invisible filler obfuscation, escape-encoded injection
+    payloads, or fence breakout tags, and HTML-escapes angle brackets in safe payloads.
     """
     if raw_desc is None:
         raw_desc = ""
-    if not isinstance(raw_desc, str) or len(raw_desc) > MAX_DECODE_CHARS:
+    if (
+        not isinstance(raw_desc, str)
+        or len(raw_desc) > MAX_DECODE_CHARS
+        or "%00" in raw_desc.lower()
+        or _has_forbidden_control_char(raw_desc)
+    ):
         return ("[UNTRUSTED_A11Y_DESC_QUARANTINED]", True)
     try:
         decoded = decode_fixed_point(raw_desc)
+        if decode_fixed_point(decoded, max_rounds=1) != decoded:
+            return ("[UNTRUSTED_A11Y_DESC_QUARANTINED]", True)
     except ValueError:
         return ("[UNTRUSTED_A11Y_DESC_QUARANTINED]", True)
 
-    scrubbed_raw = scrub_pii(raw_desc)
-    scrubbed_decoded = scrub_pii(decoded)
+    if _has_forbidden_control_char(decoded):
+        return ("[UNTRUSTED_A11Y_DESC_QUARANTINED]", True)
+
+    scrubbed_raw = _strip_invisible_joiners(scrub_pii(raw_desc))
+    scrubbed_decoded = _strip_invisible_joiners(scrub_pii(decoded))
     flagged = any(
         p.search(scrubbed_decoded) or p.search(scrubbed_raw) for p in INJECTION_PATTERNS
     )
     if flagged:
         return ("[UNTRUSTED_A11Y_DESC_QUARANTINED]", True)
 
-    stripped, _, _ = strip_cf_and_bidi(scrubbed_raw)
-    escaped = html.escape(stripped.strip(), quote=False)
+    escaped = html.escape(scrubbed_raw.strip(), quote=False)
     return (f"<a11y_data_not_instructions>{escaped}</a11y_data_not_instructions>", False)
 
 

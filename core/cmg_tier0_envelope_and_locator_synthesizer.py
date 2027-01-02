@@ -9,6 +9,7 @@ import re
 import stat
 import sys
 from typing import Dict, List, Mapping, Sequence
+import unicodedata
 
 from core._ctl3_hardening import (
     assert_confined_regular_file,
@@ -31,6 +32,7 @@ DEFAULT_EXCLUDE_PACKAGES = frozenset(
 ALLOWED_TIER0_ACTIONS = frozenset({"tap", "double_tap", "long_press", "swipe", "type_text", "scroll", "focus"})
 
 _POINTER_REF_RE = re.compile(r"^@n([1-9][0-9]*)$")
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -46,17 +48,59 @@ def _is_symlink_or_reparse(path: Path) -> bool:
     return stat.S_ISLNK(st.st_mode) or is_reparse
 
 
+def _stat_size_via_dirfd_nofollow(base_dir: Path, rel_parts: tuple[str, ...]) -> int:
+    """Walk POSIX directories via dir_fd + O_DIRECTORY|O_NOFOLLOW and fstat leaf_fd atomically."""
+    if not rel_parts:
+        raise ValueError("Invalid .cmg1 cartridge path")
+    dir_fd: int | None = None
+    leaf_fd: int | None = None
+    try:
+        dir_fd = os.open(os.fspath(base_dir), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+        cur = base_dir
+        for seg in rel_parts[:-1]:
+            cur = cur / seg
+            seg_flags = os.O_RDONLY | _O_DIRECTORY
+            if not (sys.platform == "darwin" and os.fspath(cur) in _DARWIN_SYSTEM_SYMLINKS):
+                seg_flags |= _O_NOFOLLOW
+            next_fd = os.open(seg, seg_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        leaf_fd = os.open(rel_parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
+        st = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size >= MAX_CARTRIDGE_BYTES:
+            raise ValueError("Invalid or oversized .cmg1 cartridge")
+        return int(st.st_size)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"Symlink rejected in .cmg1 cartridge path: {base_dir}") from exc
+        raise
+    finally:
+        if leaf_fd is not None:
+            os.close(leaf_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
 def verify_cartridge_nofollow(path: str | Path, *, allowed_root: str | Path | None = None) -> int:
     """Verify a .cmg1 cartridge is a regular, non-symlinked file strictly under 1 MiB."""
     raw_path = os.fspath(path)
     if has_raw_traversal_segment(raw_path):
         raise ValueError("Path traversal segment '..' rejected for .cmg1 cartridge")
 
+    use_posix_dirfd = os.name == "posix" and bool(_O_NOFOLLOW) and (os.open in os.supports_dir_fd)
+
     if allowed_root is not None:
         confined = assert_confined_regular_file(allowed_root, raw_path)
+        if use_posix_dirfd:
+            real_root = Path(os.path.realpath(os.path.abspath(os.fspath(allowed_root))))
+            rel_parts = confined.relative_to(real_root).parts
+            return _stat_size_via_dirfd_nofollow(real_root, rel_parts)
         target_str = os.fspath(confined)
     else:
         abs_path = Path(os.path.abspath(raw_path))
+        if use_posix_dirfd and abs_path.anchor:
+            rel_parts = abs_path.parts[1:]
+            return _stat_size_via_dirfd_nofollow(Path(abs_path.anchor), rel_parts)
         cur = Path(abs_path.anchor) if abs_path.anchor else Path(".")
         for seg in abs_path.parts[1 if abs_path.anchor else 0 :]:
             cur = cur / seg
@@ -82,9 +126,21 @@ def verify_cartridge_nofollow(path: str | Path, *, allowed_root: str | Path | No
         os.close(fd)
 
 
+def _has_cc_or_surrogate(text: str) -> bool:
+    for ch in text:
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F or unicodedata.category(ch) in ("Cc", "Cs"):
+            return True
+    return False
+
+
 def _normalize_pkg(raw: object) -> str:
     cleaned, _, _ = strip_cf_and_bidi(str(raw or ""))
-    return cleaned.strip().lower()
+    norm = unicodedata.normalize("NFKC", cleaned)
+    stripped = "".join(
+        ch for ch in norm if ord(ch) >= 0x20 and ord(ch) != 0x7F and unicodedata.category(ch) not in ("Cc", "Cs")
+    )
+    return stripped.strip().lower()
 
 
 def scrub_excluded_packages(
@@ -102,7 +158,10 @@ def scrub_excluded_packages(
     for n in nodes:
         if not isinstance(n, Mapping):
             raise ValueError("each UI node must be a mapping")
-        pkg = _normalize_pkg(n.get("package", ""))
+        raw_pkg = n.get("package", "")
+        if isinstance(raw_pkg, str) and _has_cc_or_surrogate(raw_pkg):
+            continue
+        pkg = _normalize_pkg(raw_pkg)
         if pkg and any(pkg == ex or pkg.startswith(f"{ex}.") for ex in norm_exclude):
             continue
         sanitized: Dict[str, object] = {}

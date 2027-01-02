@@ -30,9 +30,11 @@ PHASE2_DEPLOY_MUTATIONS: frozenset[str] = frozenset(
     {"workers_deploy", "r2_upload", "db_migration", "dns_cutover"}
 )
 _EXACT_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
+_ALLOWED_VISIBILITY_TOKENS: frozenset[str] = frozenset({"model", "app"})
 _ZWJ = 0x200D
 _EXTRA_BIDI_ZW_CODEPOINTS: frozenset[int] = frozenset({0x061C, 0xFEFF})
-_SPDX_SPLIT_RE = re.compile(r"[\s(),/]+")
+_SPDX_SPLIT_RE = re.compile(r"[^A-Z0-9]+")
+_BLOCKED_GPL_TOKEN_RE = re.compile(r"^GPL(?:V?[0-9]+)?$")
 
 
 class FenceViolationError(ValueError):
@@ -99,12 +101,14 @@ class CampaignApprovalLease:
 
 def _is_arabic(ch: str) -> bool:
     o = ord(ch)
-    return 0x0600 <= o <= 0x06FF or 0x0750 <= o <= 0x077F or 0x08A0 <= o <= 0x08FF
+    if not (0x0600 <= o <= 0x06FF or 0x0750 <= o <= 0x077F or 0x08A0 <= o <= 0x08FF):
+        return False
+    return unicodedata.category(ch).startswith("L")
 
 
 def _is_emoji_base(ch: str) -> bool:
     o = ord(ch)
-    return o >= 0x1F000 or 0x2600 <= o <= 0x27BF
+    return (0x1F000 <= o <= 0x1FAFF) or (0x2600 <= o <= 0x27BF)
 
 
 def _is_valid_zwj(text: str, idx: int) -> bool:
@@ -139,14 +143,39 @@ def scan_steganographic_watermarks(text: str) -> list[dict[str, Any]]:
     return findings
 
 
+def _has_ascii_cc_or_surrogate(text: str) -> bool:
+    for ch in text:
+        o = ord(ch)
+        if o < 0x20 or o == 0x7F or unicodedata.category(ch) in ("Cc", "Cs"):
+            return True
+    return False
+
+
+def _decode_strict_fixed_point(text: str) -> str:
+    if "%00" in text.lower():
+        raise ValueError("NUL percent-encoding rejected")
+    decoded = decode_fixed_point(text)
+    if decode_fixed_point(decoded, max_rounds=1) != decoded:
+        raise ValueError("excessive nested encoding rejected")
+    return decoded
+
+
 def _is_blocked_copyleft_spdx(spdx_license: str) -> bool:
     if not spdx_license:
         return False
-    cleaned, _, _ = strip_cf_and_bidi(spdx_license)
+    if has_cf_or_control_char(spdx_license) or "%00" in spdx_license.lower():
+        return True
+    try:
+        decoded = _decode_strict_fixed_point(spdx_license)
+    except ValueError:
+        return True
+    if has_cf_or_control_char(decoded):
+        return True
+    cleaned, _, _ = strip_cf_and_bidi(decoded)
     norm = unicodedata.normalize("NFKC", cleaned).upper().strip()
     tokens = [tok for tok in _SPDX_SPLIT_RE.split(norm) if tok]
     for tok in tokens:
-        if tok.startswith("AGPL") or tok == "GPL" or tok.startswith(("GPL-", "GPLV")):
+        if tok.startswith("AGPL") or _BLOCKED_GPL_TOKEN_RE.fullmatch(tok):
             return True
     return False
 
@@ -157,17 +186,26 @@ def validate_mcp_server_origin(
     """Quarantine untrusted remote HTTP template MCP servers, SSRF targets, and copyleft repos."""
     if not isinstance(endpoint_url, str) or not endpoint_url or len(endpoint_url) > MAX_DECODE_CHARS:
         raise FenceViolationError("MCP_SERVER_MALFORMED_URL", "invalid endpoint_url")
-    if not isinstance(repo_slug, str) or len(repo_slug) > MAX_DECODE_CHARS:
+    if (
+        not isinstance(repo_slug, str)
+        or len(repo_slug) > MAX_DECODE_CHARS
+        or has_cf_or_control_char(repo_slug)
+        or "%00" in repo_slug.lower()
+    ):
         raise FenceViolationError("MCP_SERVER_MALFORMED_REPO", "invalid repo_slug")
     if not isinstance(spdx_license, str) or len(spdx_license) > 256:
         raise FenceViolationError("MCP_SERVER_BLOCKED_LICENSE", "invalid spdx_license")
 
     # Decode first so obfuscated/percent-encoded quarantine targets never evade detection.
     try:
-        decoded_url = decode_fixed_point(endpoint_url).lower()
-        decoded_repo = decode_fixed_point(repo_slug).lower().strip()
+        decoded_url = _decode_strict_fixed_point(endpoint_url).lower()
+        decoded_repo = _decode_strict_fixed_point(repo_slug).lower().strip()
     except ValueError as exc:
         raise FenceViolationError("MCP_SERVER_MALFORMED_URL", str(exc)) from exc
+    if has_cf_or_control_char(decoded_url):
+        raise FenceViolationError("MCP_SERVER_MALFORMED_URL", "control_char_in_decoded_url")
+    if has_cf_or_control_char(decoded_repo):
+        raise FenceViolationError("MCP_SERVER_MALFORMED_REPO", "control_char_in_decoded_repo")
 
     parsed, host, err = safe_split_http_url(
         endpoint_url, allowed_schemes=frozenset({"http", "https"})
@@ -198,18 +236,26 @@ def validate_mcp_server_origin(
 
 
 def _normalize_visibility_tokens(vis: Any) -> list[str]:
+    if vis is None:
+        return []
     if isinstance(vis, str):
         raw_items: list[Any] = [vis]
     elif isinstance(vis, (list, tuple, set, frozenset)):
         raw_items = list(vis)
     else:
-        return []
+        raise FenceViolationError("MCP_UI_INVALID_SPEC", "visibility must be a string or sequence of strings")
+
     out: list[str] = []
     for item in raw_items:
-        cleaned, _, _ = strip_cf_and_bidi(str(item))
+        if not isinstance(item, str) or _has_ascii_cc_or_surrogate(item):
+            raise FenceViolationError("MCP_UI_INVALID_SPEC", "visibility entry must be a clean string")
+        cleaned, _, _ = strip_cf_and_bidi(item)
         tok = unicodedata.normalize("NFKC", cleaned).strip().lower()
-        if tok:
-            out.append(tok)
+        if not tok or tok not in _ALLOWED_VISIBILITY_TOKENS:
+            raise FenceViolationError("MCP_UI_INVALID_SPEC", f"unsupported visibility token: {tok!r}")
+        out.append(tok)
+    if not out:
+        raise FenceViolationError("MCP_UI_INVALID_SPEC", "visibility must not be empty")
     return out
 
 
@@ -227,11 +273,15 @@ def check_mcp_app_ui_invocation(
         raise FenceViolationError("POSTMESSAGE_INVALID_ORIGIN", "target_origin must be a string")
 
     meta = tool_spec.get("_meta")
+    if meta is not None and not isinstance(meta, Mapping):
+        raise FenceViolationError("MCP_UI_INVALID_SPEC", "_meta must be a mapping")
     ui = meta.get("ui") if isinstance(meta, Mapping) else None
+    if ui is not None and not isinstance(ui, Mapping):
+        raise FenceViolationError("MCP_UI_INVALID_SPEC", "_meta.ui must be a mapping")
     vis = ui.get("visibility") if isinstance(ui, Mapping) else None
     vis_tokens = _normalize_visibility_tokens(vis)
     vis_set = set(vis_tokens)
-    if vis_set == {"app"}:
+    if "app" in vis_set and "model" not in vis_set:
         code = "MCP_UI_APP_ONLY_FORBIDDEN" if policy_checked else "MCP_UI_HIDDEN_APP_BYPASS"
         raise FenceViolationError(code, "_meta.ui.visibility=['app'] is blocked")
     if "app" in vis_set and not policy_checked:
@@ -241,7 +291,9 @@ def check_mcp_app_ui_invocation(
     origin = cleaned_origin.strip()
     if origin == "*":
         raise FenceViolationError("POSTMESSAGE_WILDCARD_ORIGIN", "targetOrigin '*' rejected")
-    if target_origin and (not origin or has_cf_or_control_char(target_origin)):
+    if target_origin and (
+        not origin or has_cf_or_control_char(target_origin) or "?" in target_origin or "#" in target_origin
+    ):
         raise FenceViolationError("POSTMESSAGE_INVALID_ORIGIN", repr(target_origin))
     if origin:
         parsed, host, err = safe_split_http_url(
@@ -251,6 +303,13 @@ def check_mcp_app_ui_invocation(
             raise FenceViolationError("POSTMESSAGE_INVALID_ORIGIN", origin)
         if parsed.path not in ("",) or parsed.query or parsed.fragment:
             raise FenceViolationError("POSTMESSAGE_INVALID_ORIGIN", origin)
+        try:
+            decoded_origin = _decode_strict_fixed_point(target_origin).lower()
+        except ValueError as exc:
+            raise FenceViolationError("POSTMESSAGE_INVALID_ORIGIN", str(exc)) from exc
+        for dom in QUARANTINED_DOMAINS:
+            if host == dom or host.endswith(f".{dom}") or dom in decoded_origin:
+                raise FenceViolationError("POSTMESSAGE_QUARANTINED_ORIGIN", dom)
         if is_blocked_ssrf_hostname(host, allow_loopback=False):
             raise FenceViolationError("POSTMESSAGE_INVALID_ORIGIN", host)
     return {"allowed": True, "target_origin": origin}

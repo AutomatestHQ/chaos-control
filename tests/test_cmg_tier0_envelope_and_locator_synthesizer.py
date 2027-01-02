@@ -46,6 +46,8 @@ class TestCmgTier0Envelope(unittest.TestCase):
     def test_scrub_strips_subpackages_cf_obfuscation_and_inline_secrets(self) -> None:
         nodes = [
             {"package": "COM.ANDROID.BANK\u200bING", "text": "PIN"},
+            {"package": "com.android.\uff42anking", "text": "PIN2"},
+            {"package": "com.android.bank\x01ing", "text": "PIN3"},
             {"package": "com.app.demo", "text": "Email alice@example.com Authorization: Bearer secret123456"},
         ]
         cleaned = scrub_excluded_packages(nodes)
@@ -100,6 +102,17 @@ class TestCmgTier0Envelope(unittest.TestCase):
                     verify_cartridge_nofollow(link, allowed_root=root)
                 with self.assertRaises(ValueError):
                     verify_cartridge_nofollow(link)
+                real_sub = root / "real_sub"
+                real_sub.mkdir()
+                nested = real_sub / "tier0.cmg1"
+                nested.write_bytes(b"CMG1" + b"\x00" * 60)
+                self.assertEqual(verify_cartridge_nofollow(nested, allowed_root=root), 64)
+                sym_dir = root / "sym_sub"
+                sym_dir.symlink_to(real_sub)
+                with self.assertRaises(ValueError):
+                    verify_cartridge_nofollow(sym_dir / "tier0.cmg1", allowed_root=root)
+                with self.assertRaises(ValueError):
+                    verify_cartridge_nofollow(sym_dir / "tier0.cmg1")
 
 
 if __name__ == "__main__":

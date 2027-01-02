@@ -52,6 +52,31 @@ class McpUiAndDeployFenceTests(unittest.TestCase):
             "https://example.org/mcp",
             spdx_license="MIT/GPL-3.0-only",
         )
+        for sneaky_spdx in (
+            "MIT+AGPL-3.0",
+            "MIT;GPL-3.0",
+            "GPL3",
+            "GPL_3.0",
+            "GNU-GPL-3.0",
+            "A\x00GPL-3.0",
+            "&#65;GPL-3.0",
+            "AGPL%2D3.0",
+        ):
+            self._assert_code(
+                "MCP_SERVER_BLOCKED_LICENSE",
+                validate_mcp_server_origin,
+                "https://example.org/mcp",
+                spdx_license=sneaky_spdx,
+            )
+        self.assertTrue(
+            validate_mcp_server_origin("https://api.example.org/mcp", spdx_license="LGPL-2.1")["allowed"]
+        )
+        self._assert_code(
+            "MCP_SERVER_MALFORMED_REPO",
+            validate_mcp_server_origin,
+            "https://github.com/org/repo",
+            repo_slug="bogdan239/uber\x01designer-studio",
+        )
         self._assert_code(
             "MCP_SERVER_INSECURE_SCHEME",
             validate_mcp_server_origin,
@@ -94,6 +119,10 @@ class McpUiAndDeployFenceTests(unittest.TestCase):
         self.assertEqual(codes, {"WATERMARK_ZW_BIDI", "WATERMARK_VS", "WATERMARK_TAG"})
         bidi_findings = scan_steganographic_watermarks("hello\u202eworld\u2066")
         self.assertEqual({i["code"] for i in bidi_findings}, {"WATERMARK_ZW_BIDI"})
+        pua_zwj = scan_steganographic_watermarks("\U00100000\u200d\U00100001")
+        self.assertTrue(any(i["code"] == "WATERMARK_ZW_BIDI" for i in pua_zwj))
+        alm_zwj = scan_steganographic_watermarks("\u061c\u200d\u061c")
+        self.assertEqual(len(alm_zwj), 3)
 
     def test_blocks_app_only_iframe_obfuscated_visibility_and_bad_postmessage(self) -> None:
         hidden = {"_meta": {"ui": {"visibility": ["app"]}}}
@@ -123,6 +152,45 @@ class McpUiAndDeployFenceTests(unittest.TestCase):
             check_mcp_app_ui_invocation,
             {"_meta": {"ui": {"visibility": ["model", "app"]}}},
             target_origin="*",
+        )
+        self._assert_code(
+            "MCP_UI_INVALID_SPEC",
+            check_mcp_app_ui_invocation,
+            {"_meta": {"ui": {"visibility": ["app", "hidden"]}}},
+            llm_policy_checked=True,
+            target_origin="https://app.example.org",
+        )
+        self._assert_code(
+            "MCP_UI_INVALID_SPEC",
+            check_mcp_app_ui_invocation,
+            {"_meta": {"ui": {"visibility": ["a\x00pp"]}}},
+            llm_policy_checked=True,
+            target_origin="https://app.example.org",
+        )
+        self._assert_code(
+            "MCP_UI_INVALID_SPEC",
+            check_mcp_app_ui_invocation,
+            {"_meta": {"ui": {"visibility": {"app": True}}}},
+            llm_policy_checked=True,
+            target_origin="https://app.example.org",
+        )
+        self._assert_code(
+            "POSTMESSAGE_QUARANTINED_ORIGIN",
+            check_mcp_app_ui_invocation,
+            {"_meta": {"ui": {"visibility": ["model"]}}},
+            target_origin="https://mcp.uberdesigner.ai",
+        )
+        self._assert_code(
+            "POSTMESSAGE_INVALID_ORIGIN",
+            check_mcp_app_ui_invocation,
+            {"_meta": {"ui": {"visibility": ["model"]}}},
+            target_origin="https://app.example.org?",
+        )
+        self._assert_code(
+            "POSTMESSAGE_INVALID_ORIGIN",
+            check_mcp_app_ui_invocation,
+            {"_meta": {"ui": {"visibility": ["model"]}}},
+            target_origin="https://app.example.org#",
         )
         self._assert_code(
             "POSTMESSAGE_INVALID_ORIGIN",

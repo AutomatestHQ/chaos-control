@@ -80,13 +80,21 @@ def _clean_identifier(raw: object, *, max_len: int = 256) -> tuple[str, bool]:
 def _normalize_ws_path(remote_ws_path: object) -> tuple[str | None, str | None]:
     if not isinstance(remote_ws_path, str) or not remote_ws_path or len(remote_ws_path) > MAX_DECODE_CHARS:
         return None, "invalid_remote_ws_path"
-    if has_cf_or_control_char(remote_ws_path) or any(ch.isspace() for ch in remote_ws_path):
+    if (
+        has_cf_or_control_char(remote_ws_path)
+        or any(ch.isspace() for ch in remote_ws_path)
+        or "%00" in remote_ws_path.lower()
+    ):
         return None, "invalid_remote_ws_path"
     if has_raw_traversal_segment(remote_ws_path):
         return None, "remote_ws_path_traversal_forbidden"
     try:
         decoded = decode_fixed_point(remote_ws_path)
+        if decode_fixed_point(decoded, max_rounds=1) != decoded:
+            return None, "invalid_remote_ws_path"
     except ValueError:
+        return None, "invalid_remote_ws_path"
+    if has_cf_or_control_char(decoded) or any(ch.isspace() for ch in decoded):
         return None, "invalid_remote_ws_path"
     path_only = decoded.split("?", 1)[0].split("#", 1)[0]
     norm = normalize_posix_path_no_traversal(path_only)
@@ -98,15 +106,25 @@ def _normalize_ws_path(remote_ws_path: object) -> tuple[str | None, str | None]:
 def _is_locked_biometric_voice_ref(uploaded_voice_ref: object) -> tuple[bool, str]:
     if not isinstance(uploaded_voice_ref, str) or len(uploaded_voice_ref) > MAX_DECODE_CHARS:
         return True, "invalid_voice_ref"
-    if has_cf_or_control_char(uploaded_voice_ref) or has_raw_traversal_segment(uploaded_voice_ref):
+    if (
+        has_cf_or_control_char(uploaded_voice_ref)
+        or has_raw_traversal_segment(uploaded_voice_ref)
+        or "%00" in uploaded_voice_ref.lower()
+    ):
         return True, "unsafe_voice_ref_path"
     try:
         decoded = decode_fixed_point(uploaded_voice_ref)
+        if decode_fixed_point(decoded, max_rounds=1) != decoded:
+            return True, "invalid_voice_ref"
     except ValueError:
         return True, "invalid_voice_ref"
-    if has_raw_traversal_segment(decoded):
+    if has_cf_or_control_char(decoded) or has_raw_traversal_segment(decoded):
         return True, "unsafe_voice_ref_path"
-    base = decoded.replace("\\", "/").split("/")[-1].strip().lower()
+    path_part = decoded.split("?", 1)[0].split("#", 1)[0]
+    raw_base = path_part.replace("\\", "/").split("/")[-1].strip().lower()
+    if ":" in raw_base:
+        return True, "unsafe_voice_ref_ads"
+    base = raw_base.rstrip(". ")
     if not base:
         return True, "invalid_voice_ref"
     if base in LOCKED_BIOMETRIC_VOICE_FILES or _BIOMETRIC_VOICE_REF_RE.fullmatch(base):
