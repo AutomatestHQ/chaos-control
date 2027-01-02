@@ -77,6 +77,7 @@ jobs:
 
   ios-simulator-contract:
     name: iOS macOS-15 Simulator SwiftUI Contract Proof (#293)
+    needs: hud-proof-macos
     runs-on: macos-15
     timeout-minutes: 15
     steps:
@@ -124,6 +125,7 @@ jobs:
 
   ios-xtool-ipa:
     name: iOS macOS-15 Zero-Secret xtool .ipa Build & Verify (#372)
+    needs: ios-simulator-contract
     runs-on: macos-15
     timeout-minutes: 20
     steps:
@@ -207,3 +209,44 @@ jobs:
           name: chaos-control-ios-unsigned-ipa
           path: ${{ steps.build_ipa.outputs.ipa_path }}
           retention-days: 14
+
+  browserstack-ios-smoke:
+    name: iOS Real Device Smoke Proof on BrowserStack (#293)
+    needs: ios-xtool-ipa
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download verified CalVer .ipa artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chaos-control-ios-unsigned-ipa
+          path: ${{ runner.temp }}/bs-ipa
+
+      - name: Verify Chaos Control .ipa on real BrowserStack iOS device
+        env:
+          BROWSERSTACK_USERNAME: ${{ secrets.BROWSERSTACK_USERNAME }}
+          BROWSERSTACK_ACCESS_KEY: ${{ secrets.BROWSERSTACK_ACCESS_KEY }}
+          IS_PRIMARY_REPO: ${{ github.repository == 'AutomatestHQ/chaos-control' }}
+        run: |
+          set -euo pipefail
+          IPA_PATH="$(find "$RUNNER_TEMP/bs-ipa" -maxdepth 2 -name '*.ipa' | head -n 1)"
+          test -f "$IPA_PATH"
+          EXTRA_ARGS=()
+          if [ "${IS_PRIMARY_REPO:-false}" != "true" ]; then
+            EXTRA_ARGS+=(--allow-missing-credentials)
+          fi
+          python3 scripts/ci/verify_ios_browserstack.py \
+            --ipa "$IPA_PATH" \
+            --build-name "ci-apple-${GITHUB_RUN_ID:-local}" \
+            "${EXTRA_ARGS[@]}"
