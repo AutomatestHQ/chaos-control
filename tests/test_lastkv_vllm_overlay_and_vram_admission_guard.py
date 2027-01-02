@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -207,6 +208,9 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
             ["srv", dash_flag[:-1]],
             ["srv", dash_flag[:7]],
             ["srv", f"{dash_flag[:-3]}=true"],
+            ["sh", "-c", f"srv serve m {dash_flag[:-1]}"],
+            ["sh", "-c", f"srv '{dash_flag[:-3]}=true'"],
+            ["sh", "-c", f"srv;{dash_flag[:7]}"],
         )
         for ev_argv in evasion_argvs:
             res = guard.evaluate_lastkv_workstation_admission(
@@ -220,7 +224,16 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
             self.assertFalse(res["admitted"], f"expected flag block for {ev_argv!r}")
             self.assertIn("TRUST_REMOTE_CODE_BLOCKED", res["reasons"])
 
-        for imp_stmt in (f"from {pkg_part} import {leaf_part}", f"from {pkg_part} import *"):
+        spaced_dotted = dotted_cli.replace(".", " . ")
+        spaced_pkg = pkg_part.replace(".", " . ")
+        for imp_stmt in (
+            f"from {pkg_part} import {leaf_part}",
+            f"from {pkg_part} import *",
+            f"import {spaced_dotted}",
+            f"from {spaced_pkg} import {leaf_part}",
+            f"from {spaced_pkg} import (a, {leaf_part})",
+            f"x = 1; from {spaced_pkg} import {leaf_part}",
+        ):
             res_from = guard.evaluate_lastkv_workstation_admission(
                 bind_host="127.0.0.1",
                 argv=["python3", "-c", imp_stmt],
@@ -231,6 +244,49 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
             )
             self.assertFalse(res_from["admitted"], f"expected CLI block for {imp_stmt!r}")
             self.assertIn("LASTKV_PATCH_VLLM_CLI_BLOCKED", res_from["reasons"])
+
+        # Benign shell-embedded lookalike flags and unrelated imports must stay admitted
+        for benign_argv in (
+            ["sh", "-c", "srv --trusted-proxy 127.0.0.1 --ctx-size 32768"],
+            ["python3", "-c", f"from {pkg_part} import benign_helper"],
+        ):
+            res_ok = guard.evaluate_lastkv_workstation_admission(
+                bind_host="127.0.0.1",
+                argv=benign_argv,
+                site_packages_markers=[],
+                gpu_weights_mib=1000.0,
+                cpu_ngram_ple_mib=0.0,
+                donor_kv_mib=100.0,
+            )
+            self.assertTrue(res_ok["admitted"], f"unexpected block for {benign_argv!r}: {res_ok['reasons']}")
+
+    def test_linear_time_no_redos_on_adversarial_argv_payloads(self) -> None:
+        kv_flag = next(f for f in sorted(self.policy.blocked_flags) if f.endswith("=true"))
+        key_part = kv_flag.split("=", 1)[0]
+        dotted_cli = next(c for c in sorted(self.policy.blocked_cli_commands) if "." in c and not c.endswith(".py"))
+        pkg_part, _ = dotted_cli.rsplit(".", 1)
+
+        # 1. Massive whitespace run (~100k spaces) between key and non-matching value
+        space_argv = [key_part, *([" " * 4096] * 25), "false"]
+        # 2. Repeated 'from <pkg> import ' without ';' or matching leaf (~160KB)
+        rep_token = f"from {pkg_part} import " * 100
+        from_argv = [rep_token] * 40
+        # 3. Repeated '--' inside a huge non-matching shell token
+        dash_argv = ["sh", "-c", "--" + "a--a" * 1000 + "!"]
+
+        for label, payload in (("kv_spaces", space_argv), ("from_repeat", from_argv), ("dash_repeat", dash_argv)):
+            t0 = time.monotonic()
+            res = guard.evaluate_lastkv_workstation_admission(
+                bind_host="127.0.0.1",
+                argv=payload,
+                site_packages_markers=[],
+                gpu_weights_mib=1000.0,
+                cpu_ngram_ple_mib=0.0,
+                donor_kv_mib=100.0,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertTrue(res["admitted"], f"expected benign admit for {label}: {res['reasons']}")
+            self.assertLess(elapsed, 0.5, f"ReDoS regression on {label}: {elapsed:.3f}s")
 
     def test_blocks_fp8_on_sm86_and_non_loopback(self) -> None:
         res = guard.evaluate_lastkv_workstation_admission(

@@ -101,6 +101,9 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _GPU_SM_RE = re.compile(r"^sm_([1-9][0-9]{1,2})[af]?$", re.ASCII)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+", re.ASCII)
 _ALNUM_PART_RE = re.compile(r"[a-z]+|[0-9]+", re.ASCII)
+_WHITESPACE_RUN_RE = re.compile(r"\s+")
+_SHELL_TOKEN_SPLIT_RE = re.compile(r"[\s\"'(),;&|]+")
+_STMT_SPLIT_RE = re.compile(r"[;\n]")
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{8})|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
 _HTML_NUM_CHARREF_RE = re.compile(r"&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));?")
 _INVISIBLE_FILLER_RE = re.compile(
@@ -430,8 +433,13 @@ def _strip_exec_suffix(name: str) -> str:
     return name
 
 
+def _collapse_whitespace(text: str) -> str:
+    return _WHITESPACE_RUN_RE.sub(" ", text)
+
+
 def _matches_kv_flag_expression(text: str, policy: LastKvDenylistPolicy) -> bool:
-    """Detect flexible k=v, JSON, YAML, and whitespace-separated flag assignments from denylist."""
+    """Detect flexible k=v, JSON, YAML, and whitespace-separated flag assignments in O(N) time."""
+    collapsed = _collapse_whitespace(text)
     for flag in policy.blocked_flags:
         if "=" not in flag:
             continue
@@ -445,9 +453,9 @@ def _matches_kv_flag_expression(text: str, policy: LastKvDenylistPolicy) -> bool
         val_pat = re.escape(val_part)
         pattern = (
             rf"(?<![a-z0-9_-])[\"']?(?:--)?{key_pat}[\"']?"
-            rf"\s*(?:[:=]\s*|\s+)[\"']?{val_pat}[\"']?(?![a-z0-9_-])"
+            rf"(?: ?[:=] ?| )[\"']?{val_pat}[\"']?(?![a-z0-9_-])"
         )
-        if re.search(pattern, text):
+        if re.search(pattern, collapsed):
             return True
     return False
 
@@ -466,17 +474,42 @@ def _matches_abbrev_double_dash_flag(hyphen_tok: str, policy: LastKvDenylistPoli
     return False
 
 
+def _matches_embedded_abbrev_flags(collapsed_hyphen: str, policy: LastKvDenylistPolicy) -> bool:
+    """Linearly scan shell-embedded tokens for abbreviated '--' blocked flags."""
+    for piece in _SHELL_TOKEN_SPLIT_RE.split(collapsed_hyphen):
+        if piece.startswith("--") and _matches_abbrev_double_dash_flag(piece, policy):
+            return True
+    return False
+
+
 def _matches_from_import_cli(text: str, policy: LastKvDenylistPolicy) -> bool:
-    """Reject 'from <pkg> import <leaf>' imports of dotted blocked CLI modules."""
+    """Reject dotted imports and 'from <pkg> import <leaf>' (including spaced dots) in O(N) time."""
+    collapsed = _collapse_whitespace(text)
+    statements = _STMT_SPLIT_RE.split(collapsed)
     for cmd in policy.blocked_cli_commands:
         if "." not in cmd or cmd.endswith(".py"):
             continue
+        dotted_pat = r" ?\. ?".join(re.escape(seg) for seg in cmd.split("."))
+        if re.search(rf"\b{dotted_pat}\b", collapsed):
+            return True
         pkg, leaf = cmd.rsplit(".", 1)
         if not pkg or not leaf:
             continue
-        pattern = rf"\bfrom\s+{re.escape(pkg)}\s+import\b(?:[^;\n]*\b{re.escape(leaf)}\b|\s*\*)"
-        if re.search(pattern, text):
-            return True
+        pkg_pat = r" ?\. ?".join(re.escape(seg) for seg in pkg.split("."))
+        from_head_re = re.compile(rf"\bfrom {pkg_pat} import\b")
+        leaf_re = re.compile(rf"\b{re.escape(leaf)}\b")
+        for stmt in statements:
+            head_match = from_head_re.search(stmt)
+            if head_match is None:
+                continue
+            tail = stmt[head_match.end() :]
+            tail_stripped = tail.lstrip()
+            if (
+                leaf_re.search(tail)
+                or tail_stripped.startswith("*")
+                or (tail_stripped.startswith("(") and tail_stripped[1:].lstrip().startswith("*"))
+            ):
+                return True
     return False
 
 
@@ -644,7 +677,7 @@ def evaluate_lastkv_workstation_admission(
                 quarantined_models.add(bm)
 
         if normalized_argv:
-            joined_space = " ".join(normalized_argv)
+            joined_space = _collapse_whitespace(" ".join(normalized_argv))
             joined_hyphen = joined_space.replace("_", "-")
             if not cli_blocked:
                 for cmd in policy.blocked_cli_commands:
@@ -658,6 +691,8 @@ def evaluate_lastkv_workstation_admission(
                     if flag in joined_space or flag.replace("_", "-") in joined_hyphen:
                         flag_blocked = True
                         break
+            if not flag_blocked and _matches_embedded_abbrev_flags(joined_hyphen, policy):
+                flag_blocked = True
             if not flag_blocked and _matches_kv_flag_expression(joined_space, policy):
                 flag_blocked = True
 
