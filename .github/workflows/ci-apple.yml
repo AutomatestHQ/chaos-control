@@ -240,8 +240,12 @@ jobs:
           IS_PRIMARY_REPO: ${{ github.repository == 'AutomatestHQ/chaos-control' }}
         run: |
           set -euo pipefail
-          IPA_PATH="$(find "$RUNNER_TEMP/bs-ipa" -maxdepth 2 -name '*.ipa' | head -n 1)"
-          test -f "$IPA_PATH"
+          mapfile -t IPAS < <(find "$RUNNER_TEMP/bs-ipa" -maxdepth 2 -type f -name '*.ipa' | sort)
+          if [ "${#IPAS[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 .ipa artifact in $RUNNER_TEMP/bs-ipa, found ${#IPAS[@]}" >&2
+            exit 1
+          fi
+          IPA_PATH="${IPAS[0]}"
           EXTRA_ARGS=()
           if [ "${IS_PRIMARY_REPO:-false}" != "true" ]; then
             EXTRA_ARGS+=(--allow-missing-credentials)

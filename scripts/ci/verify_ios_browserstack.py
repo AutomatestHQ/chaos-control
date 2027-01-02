@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import html
+import http.client
 import json
 import os
 import re
@@ -40,16 +42,22 @@ PREFERRED_IOS_DEVICES: tuple[str, ...] = (
     "iPhone 16 Plus",
     "iPhone 14",
 )
-REQUIRED_UI_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("brand_title", ("Chaos Control",)),
-    ("pairing_card", ("Relay", "E2EE Pairing")),
-    ("primary_cta", ("Validate", "Stage Relay")),
-    ("advanced_disclosure", ("Advanced",)),
-    ("single_approval_gate", ("Single-Upfront Approval Gate",)),
+REQUIRED_UI_MARKERS: tuple[tuple[str, str], ...] = (
+    ("brand_title", "Chaos Control"),
+    ("pairing_card", "Relay & E2EE Pairing"),
+    ("primary_cta", "Validate & Stage Relay"),
+    ("advanced_disclosure", "Advanced ▸"),
+    ("single_approval_gate", "Single-Upfront Approval Gate"),
 )
-FORBIDDEN_UI_MARKERS: tuple[str, ...] = ("Open Chaos Terminal", "Open ChaosTerminal")
+FORBIDDEN_UI_MARKERS: tuple[str, ...] = (
+    "Open Chaos Terminal",
+    "Open ChaosTerminal",
+    "chaosterm://",
+)
 _BS_APP_URL_RE = re.compile(r"^bs://[0-9a-fA-F]{16,128}$")
 _SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+_MAX_ERR_READ_BYTES = 4096
+_NETWORK_ERRORS = (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException)
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -65,24 +73,57 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _validate_browserstack_url(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_BROWSERSTACK_HOSTS:
-        raise ValueError(f"Disallowed BrowserStack URL target: {url!r}")
     if parsed.username or parsed.password:
         raise ValueError("Credentials must never be embedded in URLs")
+    if parsed.scheme != "https" or parsed.hostname not in ALLOWED_BROWSERSTACK_HOSTS:
+        raise ValueError(f"Disallowed BrowserStack URL target: {parsed.scheme}://{parsed.hostname or ''}")
+    if parsed.port not in (None, 443):
+        raise ValueError(f"Disallowed BrowserStack port: {parsed.port}")
     return url
 
 
 def _scrub_secrets(text: str, *, username: str, access_key: str, auth_header: str) -> str:
     out = text
-    for secret in (auth_header, access_key, username):
-        if secret and len(secret) >= 4:
-            out = out.replace(secret, "[REDACTED]")
+    raw_b64 = auth_header.removeprefix("Basic ").strip() if auth_header.startswith("Basic ") else ""
+    candidates = [
+        auth_header,
+        raw_b64,
+        urllib.parse.quote(access_key, safe="") if access_key else "",
+        urllib.parse.quote(username, safe="") if username else "",
+        access_key,
+        username,
+    ]
+    # Replace longest sensitive tokens first to avoid partial residue.
+    for secret in sorted({c for c in candidates if c and len(c) >= 4}, key=len, reverse=True):
+        out = out.replace(secret, "[REDACTED]")
     return out
 
 
 def _make_auth_header(username: str, access_key: str) -> str:
     token = base64.b64encode(f"{username}:{access_key}".encode("utf-8")).decode("ascii")
     return f"Basic {token}"
+
+
+def _read_http_error(exc: urllib.error.HTTPError) -> str:
+    body_text = ""
+    try:
+        if exc.fp is not None:
+            raw = exc.read(_MAX_ERR_READ_BYTES)
+            if isinstance(raw, bytes):
+                body_text = raw.decode("utf-8", errors="replace").strip()
+            elif isinstance(raw, str):
+                body_text = raw.strip()
+    except Exception:
+        body_text = ""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    reason = str(exc.reason or "").strip()
+    if reason and body_text and reason not in body_text:
+        return f"{reason}: {body_text[:500]}"
+    return (body_text or reason or "HTTP error")[:500]
 
 
 def _default_urlopen(req: urllib.request.Request, timeout: float) -> tuple[int, bytes]:
@@ -108,12 +149,15 @@ def validate_ipa_archive(ipa_path: Path) -> Path:
     return ipa_path
 
 
-def _parse_ios_version_tuple(raw: object) -> tuple[int, ...]:
+def _parse_ios_version_tuple(raw: object) -> tuple[int, int, int] | None:
     s = str(raw or "").strip()
     parts = re.findall(r"\d+", s)
     if not parts:
-        return ()
-    return tuple(int(p) for p in parts)
+        return None
+    nums = [int(p) for p in parts[:3]]
+    while len(nums) < 3:
+        nums.append(0)
+    return (nums[0], nums[1], nums[2])
 
 
 def select_real_ios_device(
@@ -124,7 +168,7 @@ def select_real_ios_device(
     min_ios_major: int = 17,
 ) -> tuple[str, str]:
     """Select an available real physical iPhone running iOS >= 17 from BrowserStack catalog."""
-    candidates: list[tuple[int, tuple[int, ...], str, str]] = []
+    candidates: list[tuple[int, tuple[int, int, int], str, str]] = []
     pref_dev_norm = (preferred_device or "").strip().lower()
     pref_ver_norm = (preferred_os_version or "").strip()
 
@@ -140,7 +184,7 @@ def select_real_ios_device(
         if not dev_name.startswith("iPhone"):
             continue
         ver_tuple = _parse_ios_version_tuple(os_ver)
-        if not ver_tuple or ver_tuple[0] < min_ios_major:
+        if ver_tuple is None or ver_tuple[0] < min_ios_major:
             continue
         if pref_dev_norm and dev_name.lower() != pref_dev_norm:
             continue
@@ -158,11 +202,11 @@ def select_real_ios_device(
             f"(device={preferred_device!r}, os_version={preferred_os_version!r})"
         )
 
-    # Prefer highest priority device, then newest stable major version (preferring <= 26 over cutting-edge beta when both exist).
-    def _sort_key(item: tuple[int, tuple[int, ...], str, str]) -> tuple[int, int, tuple[int, ...]]:
-        rank, ver_tuple, _dev, _ver = item
-        is_cutting_edge = 1 if ver_tuple[0] >= 27 else 0
-        neg_ver = tuple(-x for x in ver_tuple)
+    # Prefer highest priority device, then newest stable major version (deprioritizing cutting-edge/beta).
+    def _sort_key(item: tuple[int, tuple[int, int, int], str, str]) -> tuple[int, int, tuple[int, int, int]]:
+        rank, ver_tuple, _dev, os_ver = item
+        is_cutting_edge = 1 if (ver_tuple[0] >= 27 or "beta" in os_ver.lower()) else 0
+        neg_ver = (-ver_tuple[0], -ver_tuple[1], -ver_tuple[2])
         return (rank, is_cutting_edge, neg_ver)
 
     candidates.sort(key=_sort_key)
@@ -172,14 +216,16 @@ def select_real_ios_device(
 
 def evaluate_ui_source(source_xml: str) -> dict[str, Any]:
     """Assert required Caliber v2.1 / Single-Approval-Law UI markers and #381 boundary."""
+    normalized = html.unescape(source_xml)
+    normalized_lower = normalized.lower()
     checks: dict[str, bool] = {}
     missing: list[str] = []
-    for key, tokens in REQUIRED_UI_MARKERS:
-        ok = all(tok in source_xml for tok in tokens)
+    for key, marker in REQUIRED_UI_MARKERS:
+        ok = marker in normalized
         checks[key] = ok
         if not ok:
             missing.append(key)
-    forbidden_hits = [tok for tok in FORBIDDEN_UI_MARKERS if tok in source_xml]
+    forbidden_hits = [tok for tok in FORBIDDEN_UI_MARKERS if tok.lower() in normalized_lower]
     checks["no_terminal_launcher"] = len(forbidden_hits) == 0
     return {
         "ok": len(missing) == 0 and len(forbidden_hits) == 0,
@@ -214,11 +260,13 @@ def _http_json(
     try:
         status, raw = opener(req, timeout)
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:500]
-        safe_body = _scrub_secrets(err_body, username=username, access_key=access_key, auth_header=auth_header)
+        safe_body = _scrub_secrets(
+            _read_http_error(exc), username=username, access_key=access_key, auth_header=auth_header
+        )
         raise RuntimeError(f"BrowserStack HTTP {exc.code} on {method} {url}: {safe_body}") from None
-    except urllib.error.URLError as exc:
-        safe_reason = _scrub_secrets(str(exc.reason), username=username, access_key=access_key, auth_header=auth_header)
+    except _NETWORK_ERRORS as exc:
+        detail = str(getattr(exc, "reason", exc))
+        safe_reason = _scrub_secrets(detail, username=username, access_key=access_key, auth_header=auth_header)
         raise RuntimeError(f"BrowserStack network error on {method} {url}: {safe_reason}") from None
     text = raw.decode("utf-8", errors="replace").strip()
     if not text:
@@ -261,10 +309,23 @@ def _upload_ipa(
     try:
         status, raw = opener(req, 120.0)
     except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace")[:500]
-        safe_body = _scrub_secrets(err_body, username=username, access_key=access_key, auth_header=auth_header)
+        safe_body = _scrub_secrets(
+            _read_http_error(exc), username=username, access_key=access_key, auth_header=auth_header
+        )
         raise RuntimeError(f"BrowserStack IPA upload failed (HTTP {exc.code}): {safe_body}") from None
-    resp = json.loads(raw.decode("utf-8"))
+    except _NETWORK_ERRORS as exc:
+        detail = str(getattr(exc, "reason", exc))
+        safe_reason = _scrub_secrets(detail, username=username, access_key=access_key, auth_header=auth_header)
+        raise RuntimeError(f"BrowserStack IPA upload network error: {safe_reason}") from None
+
+    text = raw.decode("utf-8", errors="replace").strip()
+    try:
+        resp = json.loads(text)
+    except json.JSONDecodeError:
+        safe_text = _scrub_secrets(text[:300], username=username, access_key=access_key, auth_header=auth_header)
+        raise RuntimeError(f"Non-JSON BrowserStack upload response (HTTP {status}): {safe_text}") from None
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"Unexpected BrowserStack upload response type (HTTP {status}): {type(resp).__name__}")
     app_url = str(resp.get("app_url") or "")
     if status != 200 or not _BS_APP_URL_RE.fullmatch(app_url):
         raise RuntimeError(f"Unexpected BrowserStack upload response (HTTP {status}): keys={sorted(resp)}")
@@ -319,6 +380,7 @@ def run_browserstack_ios_smoke(
     session_closed = False
     app_deleted = False
     ui_eval: dict[str, Any] = {"ok": False, "checks": {}, "missing": ["session_not_started"], "forbidden_hits": []}
+    last_poll_error = ""
     passed = False
 
     try:
@@ -367,20 +429,37 @@ def run_browserstack_ios_smoke(
 
         deadline = time.monotonic() + max(0.0, float(poll_timeout_s))
         while True:
-            _st_src, src_resp = _http_json(
-                f"{HUB_BASE_URL}/session/{session_id}/source",
-                method="GET",
-                auth_header=auth_header,
-                username=username,
-                access_key=access_key,
-                timeout=60.0,
-                opener=opener,
-            )
-            src_xml = str((src_resp or {}).get("value") or "") if isinstance(src_resp, dict) else ""
-            ui_eval = evaluate_ui_source(src_xml)
-            if ui_eval["ok"]:
-                passed = True
-                break
+            try:
+                _st_src, src_resp = _http_json(
+                    f"{HUB_BASE_URL}/session/{session_id}/source",
+                    method="GET",
+                    auth_header=auth_header,
+                    username=username,
+                    access_key=access_key,
+                    timeout=60.0,
+                    opener=opener,
+                )
+            except RuntimeError as exc:
+                last_poll_error = _scrub_secrets(
+                    str(exc), username=username, access_key=access_key, auth_header=auth_header
+                )
+            else:
+                raw_val = src_resp.get("value") if isinstance(src_resp, dict) else None
+                if isinstance(raw_val, str):
+                    last_poll_error = ""
+                    ui_eval = evaluate_ui_source(raw_val)
+                    if ui_eval["ok"]:
+                        passed = True
+                        break
+                else:
+                    raw_desc = (
+                        str(raw_val.get("message") or raw_val.get("error") or "non-string source payload")
+                        if isinstance(raw_val, dict)
+                        else f"unexpected source value type: {type(raw_val).__name__}"
+                    )
+                    last_poll_error = _scrub_secrets(
+                        raw_desc, username=username, access_key=access_key, auth_header=auth_header
+                    )
             if time.monotonic() >= deadline:
                 break
             sleep_fn(max(0.05, float(poll_interval_s)))
@@ -389,7 +468,11 @@ def run_browserstack_ios_smoke(
         reason_str = (
             f"Chaos Control xtool .ipa verified on real {device_name} (iOS {os_version})"
             if passed
-            else f"Missing UI markers: {ui_eval['missing']} forbidden={ui_eval['forbidden_hits']}"
+            else (
+                f"Poll error: {last_poll_error[:200]}"
+                if last_poll_error
+                else f"Missing UI markers: {ui_eval['missing']} forbidden={ui_eval['forbidden_hits']}"
+            )
         )
         exec_payload = {
             "script": "browserstack_executor: "
@@ -407,7 +490,7 @@ def run_browserstack_ios_smoke(
                 timeout=30.0,
                 opener=opener,
             )
-        except RuntimeError:
+        except Exception:
             pass
     finally:
         if session_id:
@@ -422,7 +505,7 @@ def run_browserstack_ios_smoke(
                     opener=opener,
                 )
                 session_closed = True
-            except RuntimeError:
+            except Exception:
                 session_closed = False
         if not keep_app and app_id:
             try:
@@ -436,7 +519,7 @@ def run_browserstack_ios_smoke(
                     opener=opener,
                 )
                 app_deleted = True
-            except RuntimeError:
+            except Exception:
                 app_deleted = False
 
     result = {
@@ -452,9 +535,10 @@ def run_browserstack_ios_smoke(
         },
     }
     if not passed:
+        extra = f" last_poll_error={last_poll_error}" if last_poll_error else ""
         raise RuntimeError(
             f"Real iPhone UI verification failed on {device_name} (iOS {os_version}): "
-            f"missing={ui_eval['missing']} forbidden={ui_eval['forbidden_hits']}"
+            f"missing={ui_eval['missing']} forbidden={ui_eval['forbidden_hits']}{extra}"
         )
     return result
 
@@ -486,6 +570,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(receipt, sort_keys=True))
         return 0 if args.allow_missing_credentials else 2
 
+    auth_header = _make_auth_header(username, access_key)
     try:
         receipt = run_browserstack_ios_smoke(
             args.ipa,
@@ -499,7 +584,8 @@ def main(argv: list[str] | None = None) -> int:
             keep_app=bool(args.keep_app),
         )
     except Exception as exc:
-        print(f"[FAIL] BrowserStack iOS verification failed: {exc}", file=sys.stderr)
+        safe_err = _scrub_secrets(str(exc), username=username, access_key=access_key, auth_header=auth_header)
+        print(f"[FAIL] BrowserStack iOS verification failed: {safe_err}", file=sys.stderr)
         return 1
 
     print(json.dumps(receipt, sort_keys=True))
