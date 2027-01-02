@@ -1,0 +1,32 @@
+# ChaosControl Grok host isolation and vault/keystore protection (ADR-SKH-004)
+instructions_files = ["AGENTS.md"]
+ignore_paths = [
+  ".secrets/**",
+  "**/*.p12",
+  "**/*.jks",
+  "**/*.keystore",
+  "**/gdrive-queue.env",
+  "*vault*.json",
+]
+
+[tools]
+respect_gitignore = true
+
+[features]
+worktree_inherits_main_approvals = false
+
+[compat.claude]
+skills = false
+rules = false
+agents = false
+mcps = false
+hooks = false
+sessions = false
+
+[compat.cursor]
+skills = false
+rules = false
+agents = false
+mcps = false
+hooks = false
+sessions = false
