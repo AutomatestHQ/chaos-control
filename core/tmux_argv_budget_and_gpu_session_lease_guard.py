@@ -7,7 +7,7 @@ Implements Wave VSR-AZ Phase-2 decisions for AutomatestHQ/chaos-control (ADR-VSR
   (512 MiB service cgroup) whenever heavy ML/audio/TTS synthesis or corpus curation runs on a
   shared GPU workstation.
 - Enforces per-task ``session_id="sess-<task_id>"`` monotonic sequence isolation across concurrent
-  Drive Queue submissions.
+  Drive Queue submissions with thread-safe closed-session replay tombstones.
 - Validates ``MAX_APPROVALS = 1`` workstation GPU training leases (<= 4,740 MiB peak VRAM),
   resident ``llama-server:18080`` pre-pause snapshot and automatic restore audit fields,
   canonical SHA-256 / HMAC-SHA256 receipt digests, and ``O_NOFOLLOW`` confined receipt reads.
@@ -17,6 +17,7 @@ Pure Python stdlib. Zero interactive ``input()``, zero outbound network calls, z
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -30,6 +31,7 @@ import re
 import shlex
 import stat
 import sys
+import threading
 from typing import Any
 import unicodedata
 from urllib.parse import unquote
@@ -54,6 +56,7 @@ MAX_PID: int = 4_194_304
 MAX_SAFE_INT_BITS: int = 63
 MAX_RECEIPT_BYTES: int = 16_384
 MAX_TRACKED_SESSIONS: int = 1024
+MAX_CLOSED_SESSIONS: int = 4096
 MAX_DECODE_ROUNDS: int = 4
 
 ALLOWED_HEADED_BACKENDS: frozenset[str] = frozenset({"tmux", "pty"})
@@ -85,6 +88,66 @@ FORBIDDEN_HEADED_BINARIES: frozenset[str] = frozenset({
     "parted",
     "dd",
 })
+_WRAPPER_BINARIES: frozenset[str] = frozenset({
+    "env",
+    "nohup",
+    "nice",
+    "stdbuf",
+    "timeout",
+    "time",
+    "command",
+    "exec",
+    "setsid",
+    "ionice",
+    "chrt",
+    "busybox",
+    "xargs",
+    "caffeinate",
+    "taskset",
+})
+_WRAPPER_VALUE_FLAGS: Mapping[str, frozenset[str]] = {
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
+    "stdbuf": frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}),
+    "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "-P", "-u"}),
+    "chrt": frozenset({"-p"}),
+    "xargs": frozenset({"-I", "-L", "-n", "-P", "-s", "-d", "-a", "-E", "-e"}),
+    "taskset": frozenset({"-c", "--cpu-list", "-p", "--pid"}),
+    "caffeinate": frozenset({"-t", "-w"}),
+}
+_POSIX_SHELL_BASENAMES: frozenset[str] = frozenset({
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ash",
+    "ksh",
+    "fish",
+    "csh",
+    "tcsh",
+})
+_CMD_BASENAMES: frozenset[str] = frozenset({"cmd"})
+_POWERSHELL_BASENAMES: frozenset[str] = frozenset({"powershell", "pwsh"})
+_INTERPRETER_BASENAMES: frozenset[str] = frozenset({
+    "python",
+    "python3",
+    "py",
+    "perl",
+    "ruby",
+    "node",
+    "nodejs",
+    "php",
+    "lua",
+    "osascript",
+})
+_EXE_SUFFIXES: tuple[str, ...] = (".exe", ".cmd", ".bat", ".com", ".sh")
+_SHELL_INLINE_EXEC_PREFIXES: tuple[str, ...] = (
+    "--command=",
+    "-command=",
+    "-encodedcommand=",
+    "-enc=",
+)
 
 _RECEIPT_REQUIRED_KEYS: frozenset[str] = frozenset({
     "task_id",
@@ -110,6 +173,21 @@ _INVISIBLE_FILLER_RE = re.compile(
 )
 _PATH_SPLIT_RE = re.compile(r"[/\\]+")
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{8})|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+_ENV_ASSIGN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=", re.ASCII)
+_TIMEOUT_DUR_RE = re.compile(r"\A[0-9]+(?:\.[0-9]+)?[smhd]?\Z", re.ASCII)
+_POSIX_SHORT_FLAG_CLUSTER_RE = re.compile(r"\A-[A-Za-z]{1,16}\Z", re.ASCII)
+_POSIX_ATTACHED_EXEC_RE = re.compile(r"\A-[A-Za-z]{0,8}[ce](.+)\Z", re.ASCII)
+_PS_FLAG_SPLIT_RE = re.compile(r"\A[-/]([A-Za-z]+)(?:[:=](.*))?\Z", re.ASCII)
+_WS_STRIP_RE = re.compile(r"\s+")
+_SHELL_QUOTE_DEOBF_RE = re.compile(r"""['"\\]""")
+_FORBIDDEN_PAYLOAD_BINARY_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])"
+    r"(?:systemctl|service|launchctl|telinit|shutdown|reboot|poweroff|halt|"
+    r"sudo|doas|killall|pkill|mkfs|fdisk|parted)"
+    r"(?:\.(?:exe|cmd|bat|com|sh))?"
+    r"(?![A-Za-z0-9_.-])",
+    re.IGNORECASE | re.ASCII,
+)
 
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -133,15 +211,21 @@ def _has_forbidden_chars(text: str, *, allow_json_ws: bool = False) -> bool:
     return bool(_INVISIBLE_FILLER_RE.search(text))
 
 
-def _encode_strict_utf8(text: object, *, field_name: str) -> bytes:
+def _encode_strict_utf8(text: object, *, field_name: str, max_bytes: int | None = None) -> bytes:
     if not isinstance(text, str):
         raise ValueError(f"{field_name} must be a string, got {type(text).__name__}")
+    # O(1) length pre-check: UTF-8 encoding is always >= len(text) bytes.
+    if max_bytes is not None and len(text) > max_bytes:
+        raise ValueError(f"{field_name} length ({len(text)}) exceeds {max_bytes} B ceiling")
     if _has_forbidden_chars(text):
         raise ValueError(f"{field_name} contains forbidden control, format, or surrogate characters")
     try:
-        return text.encode("utf-8", errors="strict")
+        encoded = text.encode("utf-8", errors="strict")
     except UnicodeEncodeError as exc:
         raise ValueError(f"{field_name} is not valid UTF-8") from exc
+    if max_bytes is not None and len(encoded) > max_bytes:
+        raise ValueError(f"{field_name} size ({len(encoded)} B) exceeds {max_bytes} B ceiling")
+    return encoded
 
 
 def _strict_int(
@@ -182,15 +266,19 @@ def _decode_backslash_escapes_strict(text: str) -> str:
     return _BACKSLASH_ESCAPE_RE.sub(_repl, text)
 
 
+def _has_windows_ads(raw_path: str) -> bool:
+    """Detect Windows Alternate Data Stream colon syntax outside an optional leading drive prefix."""
+    remainder = raw_path[2:] if len(raw_path) >= 2 and raw_path[0].isascii() and raw_path[0].isalpha() and raw_path[1] == ":" else raw_path
+    return ":" in remainder
+
+
 def _has_raw_traversal_segment(raw_path: str, *, max_bytes: int = MAX_CWD_UTF8_BYTES) -> bool:
-    """Return True if path has NUL/control/Cf, exceeds max_bytes, or contains raw/encoded '..'."""
-    if not isinstance(raw_path, str) or not raw_path:
+    """Return True if path has NUL/control/Cf, exceeds max_bytes, fails to converge, or contains '..'."""
+    if not isinstance(raw_path, str) or not raw_path or len(raw_path) > max_bytes:
         return True
     try:
-        encoded = _encode_strict_utf8(raw_path, field_name="path")
+        _encode_strict_utf8(raw_path, field_name="path", max_bytes=max_bytes)
     except ValueError:
-        return True
-    if len(encoded) > max_bytes:
         return True
     if any(seg == ".." for seg in _PATH_SPLIT_RE.split(raw_path)):
         return True
@@ -207,21 +295,210 @@ def _has_raw_traversal_segment(raw_path: str, *, max_bytes: int = MAX_CWD_UTF8_B
             nxt = _decode_backslash_escapes_strict(nxt) if "\\" in nxt else nxt
             if not nxt.isascii():
                 nxt = unicodedata.normalize("NFKC", nxt)
-            if _has_forbidden_chars(nxt) or len(nxt.encode("utf-8", errors="strict")) > max_bytes:
+            if len(nxt) > max_bytes or _has_forbidden_chars(nxt) or len(nxt.encode("utf-8", errors="strict")) > max_bytes:
                 return True
         except (ValueError, UnicodeEncodeError):
             return True
         if any(seg == ".." for seg in _PATH_SPLIT_RE.split(nxt)):
             return True
         if nxt == cur:
-            break
+            return False
         cur = nxt
+    # Non-convergence within MAX_DECODE_ROUNDS fails closed (blocks N-times nested encoding).
+    return True
+
+
+def _normalize_exe_name(token: str) -> str:
+    base = posixpath.basename(token.replace("\\", "/")).lower()
+    for suffix in _EXE_SUFFIXES:
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return base
+
+
+def _is_forbidden_binary_token(token: str) -> bool:
+    base = posixpath.basename(token.replace("\\", "/")).lower()
+    norm = _normalize_exe_name(token)
+    if base in FORBIDDEN_HEADED_BINARIES or norm in FORBIDDEN_HEADED_BINARIES:
+        return True
+    return any(base.startswith(f"{fb}.") for fb in FORBIDDEN_HEADED_BINARIES)
+
+
+def _script_invokes_forbidden_binary(script_arg: str, *, allow_b64_decode: bool = False) -> bool:
+    if not script_arg:
+        return False
+    if _FORBIDDEN_PAYLOAD_BINARY_RE.search(script_arg):
+        return True
+    deobf = _SHELL_QUOTE_DEOBF_RE.sub("", script_arg)
+    if deobf != script_arg and _FORBIDDEN_PAYLOAD_BINARY_RE.search(deobf):
+        return True
+    if allow_b64_decode:
+        cleaned = _WS_STRIP_RE.sub("", script_arg)
+        if cleaned and len(cleaned) <= MAX_PTY_ARGV_UTF8_BYTES:
+            try:
+                raw = base64.b64decode(cleaned, validate=True)
+            except Exception:
+                raw = b""
+            if raw:
+                for enc in ("utf-16-le", "utf-8"):
+                    try:
+                        decoded = raw.decode(enc)
+                    except UnicodeDecodeError:
+                        continue
+                    if _FORBIDDEN_PAYLOAD_BINARY_RE.search(decoded):
+                        return True
+                    deobf_dec = _SHELL_QUOTE_DEOBF_RE.sub("", decoded)
+                    if deobf_dec != decoded and _FORBIDDEN_PAYLOAD_BINARY_RE.search(deobf_dec):
+                        return True
     return False
+
+
+def _classify_powershell_flag(arg: str) -> tuple[bool, bool, str | None]:
+    m = _PS_FLAG_SPLIT_RE.fullmatch(arg)
+    if m is None:
+        return False, False, None
+    name = m.group(1).lower()
+    inline = m.group(2)
+    if len(name) >= 2 and "encodedcommand".startswith(name):
+        return True, True, inline
+    if name == "e" or (len(name) >= 2 and "ec" == name):
+        return True, True, inline
+    if name == "c" or (len(name) >= 2 and "command".startswith(name)):
+        return True, False, inline
+    return False, False, None
+
+
+def _unwrap_wrapper_argv(tokens: list[str]) -> list[str]:
+    """Iteratively unwrap known command wrappers (env, nice, timeout, busybox, xargs, etc.)."""
+    cur = tokens
+    for _ in range(len(tokens)):
+        if not cur:
+            return cur
+        exe = cur[0]
+        if not exe or exe != exe.strip() or exe.startswith("-"):
+            raise ValueError("terminal.launch_headed executable token must be non-option without surrounding whitespace")
+        if _is_forbidden_binary_token(exe):
+            raise PermissionError(f"Forbidden executable in terminal.launch_headed argv: {exe!r}")
+
+        norm = _normalize_exe_name(exe)
+        if norm not in _WRAPPER_BINARIES:
+            return cur
+
+        idx = 1
+        val_flags = _WRAPPER_VALUE_FLAGS.get(norm, frozenset())
+        if norm == "busybox":
+            if idx < len(cur) and cur[idx] == "--":
+                idx += 1
+            cur = cur[idx:]
+            continue
+
+        saw_timeout_duration = False
+        while idx < len(cur):
+            arg = cur[idx]
+            if arg == "--":
+                idx += 1
+                break
+            if norm == "env" and _ENV_ASSIGN_RE.match(arg):
+                idx += 1
+                continue
+            if arg.startswith("-"):
+                if norm == "env" and (arg.startswith("-S") or arg.startswith("--split-string=")):
+                    split_val = arg.split("=", 1)[1] if "=" in arg else (arg[2:] if len(arg) > 2 else (cur[idx + 1] if idx + 1 < len(cur) else ""))
+                    if _script_invokes_forbidden_binary(split_val):
+                        raise PermissionError("Forbidden executable in env -S/--split-string payload")
+                if arg in val_flags and idx + 1 < len(cur):
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if norm == "timeout" and not saw_timeout_duration and _TIMEOUT_DUR_RE.fullmatch(arg):
+                saw_timeout_duration = True
+                idx += 1
+                continue
+            break
+
+        if idx >= len(cur):
+            return cur
+        cur = cur[idx:]
+    return cur
+
+
+def _inspect_inline_script_payloads(tokens: list[str]) -> None:
+    """Inspect shell and interpreter inline execution flags for forbidden unit-control/privilege binaries."""
+    if len(tokens) < 2:
+        return
+    norm = _normalize_exe_name(tokens[0])
+    is_posix_shell = norm in _POSIX_SHELL_BASENAMES
+    is_cmd_shell = norm in _CMD_BASENAMES
+    is_powershell = norm in _POWERSHELL_BASENAMES
+    is_interpreter = norm in _INTERPRETER_BASENAMES or norm.startswith(("python3.", "python2."))
+
+    for idx, arg in enumerate(tokens[1:], start=1):
+        low_arg = arg.lower()
+
+        if is_powershell:
+            ps_exec, ps_enc, ps_inline = _classify_powershell_flag(arg)
+            if ps_exec:
+                if ps_inline is not None:
+                    tail = ps_inline if ps_enc else " ".join([ps_inline, *tokens[idx + 1 :]])
+                    if _script_invokes_forbidden_binary(tail, allow_b64_decode=ps_enc):
+                        raise PermissionError("Forbidden binary in PowerShell command argument")
+                    continue
+                if idx + 1 < len(tokens):
+                    s_idx = idx + 2 if (tokens[idx + 1] == "--" and idx + 2 < len(tokens)) else idx + 1
+                    cand = tokens[s_idx] if ps_enc else " ".join(tokens[s_idx:])
+                    if _script_invokes_forbidden_binary(cand, allow_b64_decode=ps_enc):
+                        raise PermissionError("Forbidden binary in PowerShell command argument")
+                continue
+
+        inline_script: str | None = None
+        inline_encoded = False
+        for pref in _SHELL_INLINE_EXEC_PREFIXES:
+            if low_arg.startswith(pref):
+                inline_script = arg[len(pref) :]
+                inline_encoded = pref in ("-encodedcommand=", "-enc=")
+                break
+        if inline_script is not None:
+            if _script_invokes_forbidden_binary(inline_script, allow_b64_decode=inline_encoded):
+                raise PermissionError("Forbidden binary in inline shell command argument")
+            continue
+
+        if is_cmd_shell and (low_arg.startswith("/c") or low_arg.startswith("/k")):
+            rest = [arg[2:], *tokens[idx + 1 :]] if len(arg) > 2 else list(tokens[idx + 1 :])
+            if rest and _script_invokes_forbidden_binary(" ".join(rest)):
+                raise PermissionError("Forbidden binary in cmd command argument")
+            continue
+
+        if is_posix_shell:
+            if _POSIX_SHORT_FLAG_CLUSTER_RE.fullmatch(arg) and "c" in arg[1:]:
+                if idx + 1 < len(tokens):
+                    s_idx = idx + 2 if (tokens[idx + 1] == "--" and idx + 2 < len(tokens)) else idx + 1
+                    if _script_invokes_forbidden_binary(tokens[s_idx]):
+                        raise PermissionError("Forbidden binary in POSIX shell -c command argument")
+                continue
+            m_att = _POSIX_ATTACHED_EXEC_RE.fullmatch(arg)
+            if m_att is not None and "c" in arg[: arg.find(m_att.group(1))]:
+                if _script_invokes_forbidden_binary(m_att.group(1)):
+                    raise PermissionError("Forbidden binary in POSIX shell attached -c argument")
+                continue
+
+        if is_interpreter:
+            if _POSIX_SHORT_FLAG_CLUSTER_RE.fullmatch(arg) and ("c" in arg[1:] or "e" in arg[1:]):
+                if idx + 1 < len(tokens):
+                    s_idx = idx + 2 if (tokens[idx + 1] == "--" and idx + 2 < len(tokens)) else idx + 1
+                    if _script_invokes_forbidden_binary(tokens[s_idx]):
+                        raise PermissionError("Forbidden binary in interpreter inline code argument")
+                continue
+            m_att = _POSIX_ATTACHED_EXEC_RE.fullmatch(arg)
+            if m_att is not None and _script_invokes_forbidden_binary(m_att.group(1)):
+                raise PermissionError("Forbidden binary in interpreter attached code argument")
 
 
 def validate_task_id(task_id: str) -> str:
     """Validate an isolated task identifier used to bind ``session_id='sess-<task_id>'``."""
-    if not isinstance(task_id, str) or not task_id.isascii() or _has_forbidden_chars(task_id):
+    if not isinstance(task_id, str) or not (4 <= len(task_id) <= 120):
+        raise ValueError(f"Invalid task_id: {task_id!r}")
+    if not task_id.isascii() or _has_forbidden_chars(task_id):
         raise ValueError(f"Invalid task_id: {task_id!r}")
     if not _SAFE_TASK_ID_RE.fullmatch(task_id) or ".." in task_id:
         raise ValueError(f"Invalid task_id format: {task_id!r}")
@@ -238,7 +515,11 @@ def derive_task_session_id(task_id: str) -> str:
 
 def validate_session_id(session_id: str, *, task_id: str | None = None) -> str:
     """Validate strict per-task ``sess-<task_id>`` isolation and optional task binding."""
-    if not isinstance(session_id, str) or not session_id.isascii() or _has_forbidden_chars(session_id):
+    if not isinstance(session_id, str) or not (9 <= len(session_id) <= 125):
+        raise ValueError(
+            f"Envelope session_id {session_id!r} must follow 'sess-<task_id>' to prevent sequence-ordering collisions."
+        )
+    if not session_id.isascii() or _has_forbidden_chars(session_id):
         raise ValueError(
             f"Envelope session_id {session_id!r} must follow 'sess-<task_id>' to prevent sequence-ordering collisions."
         )
@@ -260,45 +541,80 @@ def validate_session_id(session_id: str, *, task_id: str | None = None) -> str:
 
 
 class TaskSessionSequenceIsolator:
-    """Enforce strictly monotonic per-task ``seq_ms`` ordering isolated by ``sess-<task_id>``."""
+    """Thread-safe strictly monotonic per-task ``seq_ms`` isolator with closed-session replay tombstones."""
 
-    def __init__(self, *, max_sessions: int = MAX_TRACKED_SESSIONS) -> None:
+    def __init__(
+        self,
+        *,
+        max_sessions: int = MAX_TRACKED_SESSIONS,
+        max_closed_sessions: int = MAX_CLOSED_SESSIONS,
+    ) -> None:
         self._max_sessions = _strict_int(
             max_sessions,
             name="max_sessions",
             min_value=1,
             max_value=65_536,
         )
+        self._max_closed_sessions = _strict_int(
+            max_closed_sessions,
+            name="max_closed_sessions",
+            min_value=1,
+            max_value=65_536,
+        )
+        self._lock = threading.Lock()
         self._last_seq_by_session: dict[str, int] = {}
+        self._closed_sessions: dict[str, int] = {}
 
     def accept(self, session_id: str, seq_ms: int, *, task_id: str | None = None) -> int:
-        """Record a monotonic ``seq_ms`` for ``session_id``, failing closed on replay/regression."""
+        """Record a monotonic ``seq_ms`` for ``session_id``, failing closed on replay/regression/closed reuse."""
         clean_sid = validate_session_id(session_id, task_id=task_id)
         clean_seq = _strict_int(seq_ms, name="seq_ms", min_value=1)
-        prev = self._last_seq_by_session.get(clean_sid)
-        if prev is None:
-            if len(self._last_seq_by_session) >= self._max_sessions:
-                raise RuntimeError(
-                    f"Session sequence table full ({self._max_sessions}); close completed sessions before opening new tasks."
+        with self._lock:
+            if clean_sid in self._closed_sessions:
+                raise ValueError(
+                    f"Session {clean_sid!r} is closed (final seq_ms={self._closed_sessions[clean_sid]}) and cannot be replayed."
+                )
+            prev = self._last_seq_by_session.get(clean_sid)
+            if prev is None:
+                if len(self._last_seq_by_session) >= self._max_sessions:
+                    raise RuntimeError(
+                        f"Session sequence table full ({self._max_sessions}); close completed sessions before opening new tasks."
+                    )
+                self._last_seq_by_session[clean_sid] = clean_seq
+                return clean_seq
+            if clean_seq <= prev:
+                raise ValueError(
+                    f"Non-monotonic seq_ms ({clean_seq}) for session_id {clean_sid!r}; must exceed last accepted {prev}."
                 )
             self._last_seq_by_session[clean_sid] = clean_seq
             return clean_seq
-        if clean_seq <= prev:
-            raise ValueError(
-                f"Non-monotonic seq_ms ({clean_seq}) for session_id {clean_sid!r}; must exceed last accepted {prev}."
-            )
-        self._last_seq_by_session[clean_sid] = clean_seq
-        return clean_seq
 
     def last_seq(self, session_id: str) -> int | None:
-        """Return last accepted ``seq_ms`` for ``session_id``, or ``None`` if unseen."""
+        """Return last accepted ``seq_ms`` for an active ``session_id``, or ``None`` if unseen/closed."""
         clean_sid = validate_session_id(session_id)
-        return self._last_seq_by_session.get(clean_sid)
+        with self._lock:
+            return self._last_seq_by_session.get(clean_sid)
+
+    def is_closed(self, session_id: str) -> bool:
+        """Return True if ``session_id`` has been closed and tombstoned against replay."""
+        clean_sid = validate_session_id(session_id)
+        with self._lock:
+            return clean_sid in self._closed_sessions
 
     def close_session(self, session_id: str) -> bool:
-        """Release a completed session slot, returning True if it was tracked."""
+        """Release an active session slot while tombstoning its high-water mark against replay."""
         clean_sid = validate_session_id(session_id)
-        return self._last_seq_by_session.pop(clean_sid, None) is not None
+        with self._lock:
+            last_val = self._last_seq_by_session.get(clean_sid)
+            if last_val is None:
+                return False
+            if len(self._closed_sessions) >= self._max_closed_sessions:
+                raise RuntimeError(
+                    f"Closed session tombstone table full ({self._max_closed_sessions}); refusing silent replay-guard eviction."
+                )
+            del self._last_seq_by_session[clean_sid]
+            self._closed_sessions[clean_sid] = last_val
+            return True
 
 
 @dataclass(frozen=True)
@@ -333,7 +649,12 @@ def validate_headed_launch_envelope(
     raw_backend = step.get("backend")
     if raw_backend is None:
         backend = ""
-    elif not isinstance(raw_backend, str) or not raw_backend.isascii() or _has_forbidden_chars(raw_backend):
+    elif (
+        not isinstance(raw_backend, str)
+        or len(raw_backend) > 32
+        or not raw_backend.isascii()
+        or _has_forbidden_chars(raw_backend)
+    ):
         raise ValueError(f"Invalid backend value: {raw_backend!r}")
     else:
         backend = raw_backend.strip().lower()
@@ -363,8 +684,10 @@ def validate_headed_launch_envelope(
 
     raw_cwd = step.get("cwd")
     if raw_cwd is not None:
-        if not isinstance(raw_cwd, str) or not raw_cwd.strip():
-            raise ValueError("terminal.launch_headed cwd must be a non-empty string when provided")
+        if not isinstance(raw_cwd, str) or len(raw_cwd) > MAX_CWD_UTF8_BYTES:
+            raise ValueError("terminal.launch_headed cwd must be a bounded string when provided")
+        if not raw_cwd or raw_cwd != raw_cwd.strip():
+            raise ValueError("terminal.launch_headed cwd must not be empty or have surrounding whitespace")
         if raw_cwd.startswith("-"):
             raise ValueError("terminal.launch_headed cwd must not start with '-'")
         if _has_raw_traversal_segment(raw_cwd, max_bytes=MAX_CWD_UTF8_BYTES):
@@ -380,23 +703,31 @@ def validate_headed_launch_envelope(
     tokens: list[str] = []
     running_raw_bytes = 0
     for idx, tok in enumerate(argv):
-        encoded = _encode_strict_utf8(tok, field_name=f"argv[{idx}]")
-        running_raw_bytes += len(encoded)
-        if running_raw_bytes > byte_limit:
+        if not isinstance(tok, str):
+            raise ValueError(f"argv[{idx}] must be a string, got {type(tok).__name__}")
+        remaining = byte_limit - running_raw_bytes
+        if len(tok) > remaining:
             if backend == "tmux":
                 raise ValueError(
-                    f"tmux inline argv size ({running_raw_bytes} B) exceeds {MAX_TMUX_ARGV_UTF8_BYTES} B ceiling; "
+                    f"tmux inline argv size (> {byte_limit} B) exceeds {MAX_TMUX_ARGV_UTF8_BYTES} B ceiling; "
                     "upload worker script via Drive/rclone and invoke a <1 KB bootstrap."
                 )
-            raise ValueError(f"pty argv size ({running_raw_bytes} B) exceeds {MAX_PTY_ARGV_UTF8_BYTES} B ceiling")
+            raise ValueError(f"pty argv size (> {byte_limit} B) exceeds {MAX_PTY_ARGV_UTF8_BYTES} B ceiling")
+        encoded = _encode_strict_utf8(tok, field_name=f"argv[{idx}]", max_bytes=remaining)
+        running_raw_bytes += len(encoded)
         tokens.append(tok)
 
     exe = tokens[0]
-    if not exe.strip() or exe.startswith("-"):
-        raise ValueError("terminal.launch_headed argv[0] must be a non-option executable token")
-    exe_base = posixpath.basename(exe.replace("\\", "/")).lower()
-    if exe_base in FORBIDDEN_HEADED_BINARIES:
-        raise PermissionError(f"Forbidden executable in terminal.launch_headed argv[0]: {exe_base!r}")
+    if not exe or exe != exe.strip() or exe.startswith("-"):
+        raise ValueError("terminal.launch_headed argv[0] must be a non-option executable without surrounding whitespace")
+    if _is_forbidden_binary_token(exe):
+        raise PermissionError(f"Forbidden executable in terminal.launch_headed argv[0]: {exe!r}")
+
+    unwrapped = _unwrap_wrapper_argv(tokens)
+    if unwrapped:
+        _inspect_inline_script_payloads(unwrapped)
+    if unwrapped is not tokens:
+        _inspect_inline_script_payloads(tokens)
 
     serialized_bytes = len(shlex.join(tokens).encode("utf-8"))
     if backend == "tmux" and serialized_bytes > MAX_TMUX_ARGV_UTF8_BYTES:
@@ -455,7 +786,7 @@ def compute_gpu_receipt_digest(
 
 
 def _validate_sha256_hex(digest: object, *, field_name: str) -> str:
-    if not isinstance(digest, str) or not digest.isascii() or not _SHA256_HEX_RE.fullmatch(digest):
+    if not isinstance(digest, str) or len(digest) != 64 or not digest.isascii() or not _SHA256_HEX_RE.fullmatch(digest):
         raise ValueError(f"{field_name} must be a lowercase 64-character hex SHA-256 digest")
     return digest
 
@@ -508,9 +839,13 @@ def verify_gpu_training_session_receipt(
         )
 
     restored_ok = _strict_bool(receipt.resident_llm_restored_ok, name="resident_llm_restored_ok")
-    if receipt.resident_llm_paused_pid is not None and not restored_ok:
+    if not restored_ok:
+        if receipt.resident_llm_paused_pid is not None:
+            raise RuntimeError(
+                f"Resident LLM (paused PID {receipt.resident_llm_paused_pid}) failed post-training health restoration!"
+            )
         raise RuntimeError(
-            f"Resident LLM (paused PID {receipt.resident_llm_paused_pid}) failed post-training health restoration!"
+            "Resident LLM post-training health restoration check failed (resident_llm_restored_ok=False)."
         )
 
     if receipt.rollback_doc_verified is not None:
@@ -540,6 +875,19 @@ def verify_gpu_training_session_receipt(
             raise PermissionError("GPU training receipt expected_sha256 mismatch.")
 
 
+def _assert_posix_receipt_mode_and_owner(st: os.stat_result, *, enforce_0600: bool) -> None:
+    if os.name != "posix" or not enforce_0600:
+        return
+    mode = stat.S_IMODE(st.st_mode)
+    # Disallow group/other access, owner execute bit, and setuid/setgid/sticky bits.
+    if (mode & 0o7177) != 0:
+        raise PermissionError(
+            f"receipt file permissions {oct(mode)} must be regular owner read/write only (0600 or 0400)"
+        )
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise PermissionError(f"receipt file owner uid {st.st_uid} does not match current euid {os.geteuid()}")
+
+
 def _read_confined_regular_file_bytes(
     root: str | Path,
     target: str | Path,
@@ -554,6 +902,8 @@ def _read_confined_regular_file_bytes(
         raise ValueError("root path traversal, control character, or oversized path rejected")
     if _has_raw_traversal_segment(raw_target, max_bytes=4096):
         raise ValueError("receipt path traversal, control character, or oversized path rejected")
+    if os.name == "nt" and (_has_windows_ads(raw_root) or _has_windows_ads(raw_target)):
+        raise ValueError("Windows Alternate Data Stream syntax rejected in confined receipt path")
 
     real_root = Path(os.path.realpath(os.path.abspath(raw_root)))
     candidate = Path(raw_target)
@@ -566,8 +916,8 @@ def _read_confined_regular_file_bytes(
         cur = cur / seg
         if sys.platform == "darwin" and os.fspath(cur) in _DARWIN_SYSTEM_SYMLINKS:
             continue
-        if cur.is_symlink():
-            raise ValueError(f"symlink rejected in confined receipt path: {cur}")
+        if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+            raise ValueError(f"symlink or junction rejected in confined receipt path: {cur}")
 
     real_target = Path(os.path.realpath(abs_target))
     try:
@@ -592,10 +942,7 @@ def _read_confined_regular_file_bytes(
             st = os.fstat(leaf_fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError("receipt path must be a regular file")
-            if enforce_0600 and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-                raise PermissionError(
-                    f"receipt file permissions {oct(stat.S_IMODE(st.st_mode))} must not grant group/other access (expected 0600)"
-                )
+            _assert_posix_receipt_mode_and_owner(st, enforce_0600=enforce_0600)
             if st.st_size > max_bytes:
                 raise ValueError(f"receipt file size ({st.st_size} B) exceeds {max_bytes} B ceiling")
             chunks: list[bytes] = []
@@ -618,9 +965,18 @@ def _read_confined_regular_file_bytes(
     st = os.lstat(real_target)
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise ValueError("receipt path must be a regular non-symlink file")
+    _assert_posix_receipt_mode_and_owner(st, enforce_0600=enforce_0600)
     if st.st_size > max_bytes:
         raise ValueError(f"receipt file size ({st.st_size} B) exceeds {max_bytes} B ceiling")
     with open(real_target, "rb") as fh:
+        st_fd = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise ValueError("receipt handle must reference a regular file")
+        if (st_fd.st_dev, st_fd.st_ino) != (st.st_dev, st.st_ino):
+            raise ValueError("receipt file changed concurrently during open (TOCTOU rejected)")
+        _assert_posix_receipt_mode_and_owner(st_fd, enforce_0600=enforce_0600)
+        if st_fd.st_size > max_bytes:
+            raise ValueError(f"receipt file size ({st_fd.st_size} B) exceeds {max_bytes} B ceiling")
         data = fh.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"receipt file exceeds {max_bytes} B ceiling")

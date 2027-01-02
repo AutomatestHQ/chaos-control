@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -109,38 +111,62 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
                         is_heavy_ml_or_audio=True,
                     )
 
-    def test_headed_launch_rejects_injection_control_surrogates_and_traversal(self) -> None:
+    def test_headed_launch_rejects_injection_wrappers_shells_and_multi_encoded_traversal(self) -> None:
         base = {
             "cmd": "terminal.launch_headed",
             "backend": "tmux",
             "argv": ["/usr/bin/python3", "worker.py"],
         }
-        # Flag injection via argv[0] or cwd
-        with self.assertRaises(ValueError):
-            guard.validate_headed_launch_envelope(
-                dict(base, argv=["-t", "hijack"]),
-                session_id="sess-flag01",
-            )
-        with self.assertRaises(ValueError):
-            guard.validate_headed_launch_envelope(
-                dict(base, cwd="-t"),
-                session_id="sess-cflag1",
-            )
-        # Path traversal (raw and percent-encoded) in cwd
-        for bad_cwd in ("/home/example/../outside", "/home/example/%2e%2e/outside", "/home/example/a\x00b"):
+        # Flag injection via argv[0] or cwd (including leading/trailing whitespace bypasses).
+        for bad_step in (
+            dict(base, argv=["-t", "hijack"]),
+            dict(base, argv=[" -t", "hijack"]),
+            dict(base, argv=["systemctl ", "stop", "llama-server"]),
+            dict(base, cwd="-t"),
+            dict(base, cwd=" -t"),
+            dict(base, cwd=" /home/example/workspace"),
+        ):
+            with self.subTest(bad_step=bad_step):
+                with self.assertRaises(ValueError):
+                    guard.validate_headed_launch_envelope(bad_step, session_id="sess-flag01")
+
+        # Path traversal (raw, single-encoded, and 5x nested non-converging percent-encoded) in cwd.
+        for bad_cwd in (
+            "/home/example/../outside",
+            "/home/example/%2e%2e/outside",
+            "/home/example/%252525252e%252525252e/outside",
+            "/home/example/a\x00b",
+        ):
             with self.subTest(bad_cwd=bad_cwd):
                 with self.assertRaises(ValueError):
                     guard.validate_headed_launch_envelope(
                         dict(base, cwd=bad_cwd),
                         session_id="sess-ctrav1",
                     )
-        # Forbidden unit-control / privilege binary
-        with self.assertRaises(PermissionError):
-            guard.validate_headed_launch_envelope(
-                dict(base, argv=["/usr/bin/systemctl", "stop", "llama-server"]),
-                session_id="sess-sysd01",
-            )
-        # NUL, newline, ESC, Cf bidi, unpaired surrogate, non-str token in argv
+
+        # Direct, .exe, wrapper, shell -c/-lc, interpreter -c, quote-split, and PowerShell -enc bypasses.
+        ps_enc = base64.b64encode("systemctl stop llama-server".encode("utf-16-le")).decode("ascii")
+        for forbidden_argv in (
+            ["/usr/bin/systemctl", "stop", "llama-server"],
+            ["shutdown.exe", "/s", "/t", "0"],
+            ["/usr/bin/env", "FOO=1", "systemctl", "stop", "llama-server"],
+            ["/usr/bin/env", "-S", "systemctl stop llama-server"],
+            ["/usr/bin/timeout", "30", "nohup", "sudo", "reboot"],
+            ["/bin/busybox", "sh", "-c", "systemctl stop llama-server"],
+            ["/bin/sh", "-c", "systemctl stop llama-server"],
+            ["/bin/bash", "-lc", "s'y'stemctl stop llama-server"],
+            ["/usr/bin/python3", "-c", "import subprocess; subprocess.run(['systemctl', 'stop', 'llama-server'])"],
+            ["cmd.exe", "/c", "shutdown /s"],
+            ["pwsh", "-EncodedCommand", ps_enc],
+        ):
+            with self.subTest(forbidden_argv=forbidden_argv):
+                with self.assertRaises(PermissionError):
+                    guard.validate_headed_launch_envelope(
+                        dict(base, argv=forbidden_argv),
+                        session_id="sess-sysd01",
+                    )
+
+        # NUL, newline, ESC, Cf bidi, unpaired surrogate, non-str token in argv.
         for bad_tok in ("ok\x00rest", "ok\nnew-window", "ok\x1b[31m", "ok\u202ehi", "bad\ud800surr", 123):
             with self.subTest(bad_tok=bad_tok):
                 with self.assertRaises(ValueError):
@@ -148,7 +174,8 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
                         dict(base, argv=["/usr/bin/python3", bad_tok]),
                         session_id="sess-ctrl01",
                     )
-        # Bool/type guards and session/task smuggling
+
+        # Bool/type guards and session/task smuggling.
         with self.assertRaises(ValueError):
             guard.validate_headed_launch_envelope(
                 base,
@@ -167,8 +194,8 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
                 task_id="task0b",
             )
 
-    def test_per_task_session_sequence_isolator_prevents_cross_task_collision_and_replay(self) -> None:
-        iso = guard.TaskSessionSequenceIsolator(max_sessions=2)
+    def test_per_task_session_sequence_isolator_thread_safety_and_closed_tombstone(self) -> None:
+        iso = guard.TaskSessionSequenceIsolator(max_sessions=2, max_closed_sessions=4)
         sid_a = guard.derive_task_session_id("20270102-task-alpha")
         sid_b = guard.derive_task_session_id("20270102-task-beta")
         self.assertEqual(sid_a, "sess-20270102-task-alpha")
@@ -185,19 +212,52 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
             iso.accept(sid_a, 2500)
         with self.assertRaises(ValueError):
             iso.accept(sid_a, 2499)
-        # Bool masquerading as seq_ms rejected.
         with self.assertRaises(ValueError):
             iso.accept(sid_a, True)  # type: ignore[arg-type]
 
-        # Bounded table fails closed rather than silently evicting active sessions.
+        # Bounded table fails closed; closing frees active slot but tombstones against replay.
         with self.assertRaises(RuntimeError):
             iso.accept(guard.derive_task_session_id("20270102-task-gamma"), 10)
         self.assertTrue(iso.close_session(sid_b))
+        self.assertTrue(iso.is_closed(sid_b))
+        self.assertIsNone(iso.last_seq(sid_b))
+        with self.assertRaises(ValueError):
+            iso.accept(sid_b, 1)
+        with self.assertRaises(ValueError):
+            iso.accept(sid_b, 9999)
         self.assertEqual(iso.accept(guard.derive_task_session_id("20270102-task-gamma"), 10), 10)
+
+        # Multi-threaded concurrent accept stress test preserves strict monotonicity & cap.
+        mt_iso = guard.TaskSessionSequenceIsolator(max_sessions=8)
+        accepted_counts = [0]
+        errors: list[Exception] = []
+        lock = threading.Lock()
+
+        def worker(tid_idx: int) -> None:
+            sid = guard.derive_task_session_id(f"20270102-mt-{tid_idx:02d}")
+            for seq in range(1, 51):
+                try:
+                    mt_iso.accept(sid, seq)
+                    with lock:
+                        accepted_counts[0] += 1
+                except Exception as exc:  # pragma: no cover
+                    with lock:
+                        errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertFalse(errors)
+        self.assertEqual(accepted_counts[0], 400)
 
     def test_gpu_training_session_receipt_enforces_max_approvals_vram_and_llm_restore(self) -> None:
         ok = self._make_ok_receipt()
         guard.verify_gpu_training_session_receipt(ok)
+        guard.verify_gpu_training_session_receipt(
+            self._make_ok_receipt(resident_llm_paused_pid=None, resident_llm_restored_ok=True)
+        )
 
         # Exact VRAM ceiling passes; +1 MiB or <= 0 fails.
         guard.verify_gpu_training_session_receipt(self._make_ok_receipt(peak_vram_mib=guard.MAX_WORKSTATION_VRAM_MIB))
@@ -206,9 +266,13 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             guard.verify_gpu_training_session_receipt(self._make_ok_receipt(peak_vram_mib=0))
 
-        # LLM restore failure fails closed with RuntimeError.
+        # LLM restore failure fails closed with RuntimeError whether or not paused PID was set.
         with self.assertRaises(RuntimeError):
             guard.verify_gpu_training_session_receipt(self._make_ok_receipt(resident_llm_restored_ok=False))
+        with self.assertRaises(RuntimeError):
+            guard.verify_gpu_training_session_receipt(
+                self._make_ok_receipt(resident_llm_paused_pid=None, resident_llm_restored_ok=False)
+            )
 
         # Approval budget violations & bool masquerading guards.
         for bad_kwargs in (
@@ -262,6 +326,10 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             guard.verify_gpu_training_session_receipt(hmac_signed, hmac_key=bad_k, require_digest=True)
 
+        # Windows Alternate Data Stream detector check.
+        self.assertTrue(guard._has_windows_ads(r"C:\work\receipt.json:evil"))
+        self.assertFalse(guard._has_windows_ads(r"C:\work\receipt.json"))
+
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             receipt_file = root / "gpu_lease_receipt.json"
@@ -294,11 +362,18 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 guard.load_and_verify_gpu_training_receipt_file(root, link_path)
 
-            # World-readable 0644 rejected on POSIX when enforce_0600=True.
+            # World-readable 0644 and owner-executable 0700 rejected on POSIX; 0400 read-only allowed.
             if os.name == "posix":
-                os.chmod(receipt_file, 0o644)
-                with self.assertRaises(PermissionError):
-                    guard.load_and_verify_gpu_training_receipt_file(root, receipt_file)
+                for bad_mode in (0o644, 0o640, 0o700):
+                    os.chmod(receipt_file, bad_mode)
+                    with self.subTest(bad_mode=oct(bad_mode)):
+                        with self.assertRaises(PermissionError):
+                            guard.load_and_verify_gpu_training_receipt_file(root, receipt_file)
+                os.chmod(receipt_file, 0o400)
+                self.assertEqual(
+                    guard.load_and_verify_gpu_training_receipt_file(root, receipt_file),
+                    signed,
+                )
                 os.chmod(receipt_file, 0o600)
 
             # Duplicate JSON key rejected.
@@ -325,7 +400,7 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 guard.load_and_verify_gpu_training_receipt_file(root, "../gpu_lease_receipt.json")
 
-    def test_linear_time_performance_budget_under_200ms(self) -> None:
+    def test_linear_time_performance_and_dos_precheck_under_200ms(self) -> None:
         step = {
             "cmd": "terminal.launch_headed",
             "backend": "tmux",
@@ -346,6 +421,22 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
             guard.verify_gpu_training_session_receipt(signed, expected_sha256=digest, require_digest=True)
         elapsed = time.perf_counter() - t0
         self.assertLess(elapsed, 0.2, f"Linear-time validation exceeded 0.2s budget: {elapsed:.4f}s")
+
+        # 2M non-ASCII DoS payloads in argv and cwd must fail closed in O(1) time (< 0.05s).
+        huge_non_ascii = "\u00e9" * 2_000_000
+        t1 = time.perf_counter()
+        with self.assertRaises(ValueError):
+            guard.validate_headed_launch_envelope(
+                dict(step, argv=["/usr/bin/python3", huge_non_ascii]),
+                session_id="sess-dos001",
+            )
+        with self.assertRaises(ValueError):
+            guard.validate_headed_launch_envelope(
+                dict(step, cwd=huge_non_ascii),
+                session_id="sess-dos002",
+            )
+        dos_elapsed = time.perf_counter() - t1
+        self.assertLess(dos_elapsed, 0.05, f"Oversized non-ASCII DoS rejection too slow: {dos_elapsed:.4f}s")
 
 
 if __name__ == "__main__":
