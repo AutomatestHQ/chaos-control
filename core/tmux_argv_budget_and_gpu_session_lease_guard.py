@@ -12,12 +12,15 @@ Implements Wave VSR-AZ Phase-2 decisions for AutomatestHQ/chaos-control (ADR-VSR
   resident ``llama-server:18080`` pre-pause snapshot and automatic restore audit fields,
   canonical SHA-256 / HMAC-SHA256 receipt digests, and ``O_NOFOLLOW`` confined receipt reads.
 
+Note: ``validate_headed_launch_envelope`` enforces structural, UTF-8 byte-budget, backend, and
+session-isolation invariants; command authorization is enforced upstream by ChaosControl's
+canonical policy and Single Approval Law rather than ad-hoc regex denylists.
+
 Pure Python stdlib. Zero interactive ``input()``, zero outbound network calls, zero PII.
 """
 
 from __future__ import annotations
 
-import base64
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
@@ -26,7 +29,6 @@ import html
 import json
 import os
 from pathlib import Path
-import posixpath
 import re
 import shlex
 import stat
@@ -58,9 +60,6 @@ MAX_RECEIPT_BYTES: int = 16_384
 MAX_TRACKED_SESSIONS: int = 1024
 MAX_CLOSED_SESSIONS: int = 4096
 MAX_DECODE_ROUNDS: int = 4
-MAX_ENV_SPLIT_DEPTH: int = 4
-MAX_FLATTENED_TOKENS: int = 256
-MAX_FLATTENED_CHARS: int = MAX_PTY_ARGV_UTF8_BYTES
 
 ALLOWED_HEADED_BACKENDS: frozenset[str] = frozenset({"tmux", "pty"})
 RESERVED_SHARED_SESSION_IDS: frozenset[str] = frozenset({
@@ -71,47 +70,6 @@ RESERVED_SHARED_SESSION_IDS: frozenset[str] = frozenset({
     "sess-common",
     "sess-main",
 })
-FORBIDDEN_HEADED_BINARIES: frozenset[str] = frozenset({
-    "systemctl",
-    "service",
-    "launchctl",
-    "init",
-    "telinit",
-    "shutdown",
-    "reboot",
-    "poweroff",
-    "halt",
-    "killall",
-    "pkill",
-    "sudo",
-    "su",
-    "doas",
-    "mkfs",
-    "fdisk",
-    "parted",
-    "dd",
-})
-_UNCONDITIONAL_FORBIDDEN_BINARIES: frozenset[str] = FORBIDDEN_HEADED_BINARIES - frozenset({"dd"})
-_WRAPPER_BINARIES: frozenset[str] = frozenset({
-    "env",
-    "nohup",
-    "nice",
-    "stdbuf",
-    "timeout",
-    "time",
-    "command",
-    "exec",
-    "setsid",
-    "ionice",
-    "chrt",
-    "busybox",
-    "xargs",
-    "caffeinate",
-    "taskset",
-})
-_POWERSHELL_BASENAMES: frozenset[str] = frozenset({"powershell", "pwsh"})
-_SHORT_EXEC_FLAG_LETTERS: frozenset[str] = frozenset({"c", "C", "e", "E", "r", "R", "p", "S"})
-_EXE_SUFFIXES: tuple[str, ...] = (".exe", ".cmd", ".bat", ".com", ".sh")
 
 _RECEIPT_REQUIRED_KEYS: frozenset[str] = frozenset({
     "task_id",
@@ -137,26 +95,6 @@ _INVISIBLE_FILLER_RE = re.compile(
 )
 _PATH_SPLIT_RE = re.compile(r"[/\\]+")
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{8})|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
-_PS_FLAG_SPLIT_RE = re.compile(r"\A(?:--?|/)([A-Za-z]+)(?:[:=](.*))?\Z", re.ASCII)
-_POWERSHELL_HINT_RE = re.compile(r"(?<![A-Za-z0-9_.-])(?:pwsh|powershell)(?:\.exe)?(?![A-Za-z0-9_.-])", re.IGNORECASE | re.ASCII)
-_B64_CANDIDATE_RE = re.compile(r"[A-Za-z0-9+/]{8,}={0,2}", re.ASCII)
-_WS_STRIP_RE = re.compile(r"\s+")
-_SHELL_QUOTE_DEOBF_RE = re.compile(r"""['"\\]""")
-_DD_WORD_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])dd(?:\.(?:exe|cmd|bat|com|sh|bin|real|elf))?(?![A-Za-z0-9_.-])",
-    re.IGNORECASE | re.ASCII,
-)
-_DD_OPERAND_RE = re.compile(r"(?<![A-Za-z0-9_])(?:if|of)=", re.IGNORECASE | re.ASCII)
-_FORBIDDEN_PAYLOAD_BINARY_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])"
-    r"(?:"
-    r"mkfs(?:\.[A-Za-z0-9_+-]{1,16})?"
-    r"|(?:systemctl|service|launchctl|telinit|shutdown|reboot|poweroff|halt|"
-    r"sudo|doas|killall|pkill|fdisk|parted)(?:\.(?:exe|cmd|bat|com|sh|bin|real|elf))?"
-    r")"
-    r"(?![A-Za-z0-9_.-])",
-    re.IGNORECASE | re.ASCII,
-)
 
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -275,216 +213,6 @@ def _has_raw_traversal_segment(raw_path: str, *, max_bytes: int = MAX_CWD_UTF8_B
         cur = nxt
     # Non-convergence within MAX_DECODE_ROUNDS fails closed (blocks N-times nested encoding).
     return True
-
-
-def _normalize_exe_name(token: str) -> str:
-    base = posixpath.basename(token.replace("\\", "/")).lower()
-    for suffix in _EXE_SUFFIXES:
-        if base.endswith(suffix):
-            return base[: -len(suffix)]
-    return base
-
-
-def _is_forbidden_binary_token(token: str) -> bool:
-    base = posixpath.basename(token.replace("\\", "/")).lower()
-    norm = _normalize_exe_name(token)
-    if base in _UNCONDITIONAL_FORBIDDEN_BINARIES or norm in _UNCONDITIONAL_FORBIDDEN_BINARIES:
-        return True
-    if base.startswith("mkfs.") and len(base) > 5:
-        return True
-    return any(
-        base.startswith(f"{fb}.") and base.endswith((".bin", ".real", ".elf"))
-        for fb in _UNCONDITIONAL_FORBIDDEN_BINARIES
-    )
-
-
-def _matches_forbidden_payload_text(text: str) -> bool:
-    if not text:
-        return False
-    if _FORBIDDEN_PAYLOAD_BINARY_RE.search(text):
-        return True
-    if _DD_OPERAND_RE.search(text) and _DD_WORD_RE.search(text):
-        return True
-    return False
-
-
-def _script_invokes_forbidden_binary(script_arg: str) -> bool:
-    if not script_arg:
-        return False
-    if _matches_forbidden_payload_text(script_arg):
-        return True
-    deobf = _SHELL_QUOTE_DEOBF_RE.sub("", script_arg)
-    if deobf != script_arg and _matches_forbidden_payload_text(deobf):
-        return True
-    return False
-
-
-def _classify_powershell_encoded_flag(arg: str) -> tuple[bool, str | None]:
-    m = _PS_FLAG_SPLIT_RE.fullmatch(arg)
-    if m is None:
-        return False, None
-    name = m.group(1).lower()
-    inline = m.group(2)
-    if name in ("e", "ec") or (len(name) >= 2 and "encodedcommand".startswith(name)):
-        return True, inline
-    return False, None
-
-
-def _decode_and_check_b64_payload(payload: str, *, strict_fail_closed: bool) -> None:
-    cleaned = _WS_STRIP_RE.sub("", payload)
-    if not cleaned or len(cleaned) > MAX_FLATTENED_CHARS:
-        if strict_fail_closed:
-            raise ValueError("Invalid or oversized PowerShell encoded command payload")
-        return
-    try:
-        raw = base64.b64decode(cleaned, validate=True)
-    except Exception as exc:
-        if strict_fail_closed:
-            raise ValueError("Malformed base64 PowerShell encoded command payload") from exc
-        return
-    if not raw:
-        if strict_fail_closed:
-            raise ValueError("Empty base64 PowerShell encoded command payload")
-        return
-    for enc in ("utf-16-le", "utf-8"):
-        try:
-            decoded = raw.decode(enc)
-        except UnicodeDecodeError:
-            continue
-        if _script_invokes_forbidden_binary(decoded):
-            raise PermissionError("Forbidden binary in base64-encoded PowerShell command payload")
-
-
-def _flatten_env_split_tokens(
-    tokens: list[str],
-    *,
-    depth: int = 0,
-    in_env_context: bool = False,
-    budget: list[int] | None = None,
-) -> list[str]:
-    """Recursively flatten ``env -S`` / ``--split-string`` anywhere in argv (depth <= 4, fail-closed)."""
-    if budget is None:
-        budget = [0, 0]  # [token_count, char_count]
-    flat: list[str] = []
-    saw_env = in_env_context
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        budget[0] += 1
-        budget[1] += len(tok)
-        if budget[0] > MAX_FLATTENED_TOKENS or budget[1] > MAX_FLATTENED_CHARS:
-            raise ValueError("Flattened argv exceeds linear token/character safety ceiling")
-        flat.append(tok)
-
-        if _normalize_exe_name(tok) == "env":
-            saw_env = True
-            idx += 1
-            continue
-
-        split_val: str | None = None
-        next_idx = idx + 1
-        if saw_env:
-            if tok == "--split-string":
-                if idx + 1 >= len(tokens):
-                    raise ValueError("env --split-string requires a payload argument")
-                split_val = tokens[idx + 1]
-                next_idx = idx + 2
-            elif tok.startswith("--split-string="):
-                split_val = tok.split("=", 1)[1]
-            elif tok.startswith("-") and not tok.startswith("--") and "S" in tok[1:]:
-                s_pos = tok.find("S", 1)
-                if tok[1:s_pos].isalnum() or s_pos == 1:
-                    if s_pos + 1 < len(tok):
-                        split_val = tok[s_pos + 1 :]
-                    else:
-                        if idx + 1 >= len(tokens):
-                            raise ValueError("env -S requires a payload argument")
-                        split_val = tokens[idx + 1]
-                        next_idx = idx + 2
-
-        if split_val is not None:
-            if depth >= MAX_ENV_SPLIT_DEPTH:
-                raise ValueError(f"env -S/--split-string nesting depth exceeds {MAX_ENV_SPLIT_DEPTH}")
-            if _has_forbidden_chars(split_val):
-                raise ValueError("env -S/--split-string payload contains forbidden control or format characters")
-            if _script_invokes_forbidden_binary(split_val):
-                raise PermissionError("Forbidden executable in env -S/--split-string payload")
-            try:
-                split_tokens = shlex.split(split_val, comments=True)
-            except ValueError as exc:
-                raise ValueError("Malformed env -S/--split-string payload rejected (fail-closed)") from exc
-            if split_tokens:
-                flat.extend(
-                    _flatten_env_split_tokens(
-                        split_tokens,
-                        depth=depth + 1,
-                        in_env_context=True,
-                        budget=budget,
-                    )
-                )
-        idx = next_idx
-    return flat
-
-
-def _inspect_flattened_argv(tokens: list[str]) -> None:
-    """Uniformly inspect flattened argv tokens, joined command text, attached flags, and PowerShell b64."""
-    flattened = _flatten_env_split_tokens(tokens)
-    has_wrapper = any(_normalize_exe_name(tok) in _WRAPPER_BINARIES for tok in flattened)
-    has_powershell = False
-
-    for idx, tok in enumerate(flattened):
-        norm = _normalize_exe_name(tok)
-        if norm in _POWERSHELL_BASENAMES:
-            has_powershell = True
-        if (idx == 0 or has_wrapper) and _is_forbidden_binary_token(tok):
-            raise PermissionError(f"Forbidden executable in terminal.launch_headed argv: {tok!r}")
-        if _script_invokes_forbidden_binary(tok):
-            raise PermissionError("Forbidden binary in terminal.launch_headed argv payload")
-        # Inspect attached short-flag payloads (e.g. -creboot, -ecreboot, -0ereboot, -eee...creboot, -rsystem(...))
-        if tok.startswith("-") and not tok.startswith("--") and len(tok) >= 3:
-            checks = 0
-            last_exec_pos = -1
-            for pos in range(1, len(tok) - 1):
-                ch = tok[pos]
-                if ch in _SHORT_EXEC_FLAG_LETTERS:
-                    last_exec_pos = pos
-                    if tok[pos + 1] != ch and checks < 8:
-                        checks += 1
-                        if _script_invokes_forbidden_binary(tok[pos + 1 :]):
-                            raise PermissionError("Forbidden binary in attached inline execution flag")
-                elif not ch.isalnum():
-                    break
-            if last_exec_pos > 0 and checks >= 8 and _script_invokes_forbidden_binary(tok[last_exec_pos + 1 :]):
-                raise PermissionError("Forbidden binary in attached inline execution flag")
-        # Inspect --flag=VALUE / -flag:VALUE payloads
-        if tok.startswith("-") and ("=" in tok or ":" in tok):
-            sep = "=" if "=" in tok else ":"
-            rhs = tok.split(sep, 1)[1]
-            if rhs and _script_invokes_forbidden_binary(rhs):
-                raise PermissionError("Forbidden binary in inline flag value payload")
-
-    joined = " ".join(flattened)
-    if _script_invokes_forbidden_binary(joined):
-        raise PermissionError("Forbidden binary in terminal.launch_headed command payload")
-
-    if has_powershell or _POWERSHELL_HINT_RE.search(joined):
-        for idx, tok in enumerate(flattened):
-            is_enc, inline_b64 = _classify_powershell_encoded_flag(tok)
-            if is_enc:
-                if inline_b64 is not None:
-                    _decode_and_check_b64_payload(inline_b64, strict_fail_closed=True)
-                elif idx + 1 < len(flattened):
-                    s_idx = idx + 2 if (flattened[idx + 1] == "--" and idx + 2 < len(flattened)) else idx + 1
-                    _decode_and_check_b64_payload(flattened[s_idx], strict_fail_closed=True)
-                else:
-                    raise ValueError("PowerShell encoded command flag missing base64 payload")
-                continue
-            if len(tok) >= 8 and len(tok) % 4 == 0 and _B64_CANDIDATE_RE.fullmatch(tok):
-                _decode_and_check_b64_payload(tok, strict_fail_closed=False)
-        for cand_match in _B64_CANDIDATE_RE.finditer(joined):
-            cand = cand_match.group(0)
-            if len(cand) >= 12 and len(cand) % 4 == 0:
-                _decode_and_check_b64_payload(cand, strict_fail_closed=False)
 
 
 def validate_task_id(task_id: str) -> str:
@@ -713,7 +441,6 @@ def validate_headed_launch_envelope(
     exe = tokens[0]
     if not exe or exe != exe.strip() or exe.startswith("-"):
         raise ValueError("terminal.launch_headed argv[0] must be a non-option executable without surrounding whitespace")
-    _inspect_flattened_argv(tokens)
 
     serialized_bytes = len(shlex.join(tokens).encode("utf-8"))
     if backend == "tmux" and serialized_bytes > MAX_TMUX_ARGV_UTF8_BYTES:
