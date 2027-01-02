@@ -218,6 +218,7 @@ RUNTIME_PYTHON_FILES = (
     "core/progressive_playbook_and_tool_rag.py",
     "core/cmg_tier0_envelope_and_locator_synthesizer.py",
     "core/fgs_shared_gpu_and_cu132_governor.py",
+    "core/lastkv_vllm_overlay_and_vram_admission_guard.py",
     "security/mcp_ui_and_deploy_fence.py",
     "core/skh_private_4repo_sync_scheduler_and_hook_posture.py",
     "desktop-agent/gpu_arch_quant_admission_gate.py",

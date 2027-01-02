@@ -1,0 +1,653 @@
+# SPDX-License-Identifier: MIT
+"""ChaosControl v4.1 workstation VRAM/RAM/SM86 and vLLM overlay supply-chain guard (LKV-CTL-E1).
+
+Protects paired ChaosControl v4.1 desktop workstations (<= 4,740 MiB VRAM, <= 24,576 MiB host RAM,
+90 C / 95 C thermal caps, MAX_APPROVALS = 1, loopback-only binds) against in-place site-packages
+overlay patching, remote-code execution flags, sm_86-unsupported KV quantization dtypes, oversized
+GPU + CPU PLE-embedding checkpoints, and quarantined non-commercial model/license artifacts.
+
+Blocked CLI commands, flags, models, and licenses are loaded exclusively from the pure-data JSON
+policy denylist ``core/lastkv_vllm_denylist.json`` via stdlib ``json`` with strict fail-closed
+confinement, SHA-256 integrity pinning, and duplicate-key rejection.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import stat
+import sys
+import unicodedata
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from core._ctl3_hardening import (
+    MAX_DECODE_CHARS,
+    assert_confined_regular_file,
+    decode_fixed_point,
+    has_cf_or_control_char,
+    has_raw_traversal_segment,
+    strict_float,
+    strict_int,
+    strip_cf_and_bidi,
+)
+from core.version import APP_VERSION, APP_VERSION_CODE
+
+MAX_APPROVALS: int = 1
+VRAM_BUDGET_MIB: int = 4740
+CPU_RAM_BUDGET_MIB: int = 24576
+THERMAL_PAUSE_C: int = 90
+THERMAL_ABORT_C: int = 95
+DEFAULT_GPU_SM: str = "sm_86"
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+DEFAULT_DENYLIST_FILENAME: str = "lastkv_vllm_denylist.json"
+DEFAULT_DENYLIST_PATH: Path = Path(__file__).resolve().with_name(DEFAULT_DENYLIST_FILENAME)
+DEFAULT_DENYLIST_SHA256: str = "34be70cf1c05204d60ac032c9621dc96bad20c297be050d513dfc3610b4ba281"
+
+MAX_POLICY_BYTES: int = 65_536
+MAX_POLICY_ENTRIES_PER_LIST: int = 256
+MAX_ARGV_ITEMS: int = 256
+MAX_MARKER_ITEMS: int = 1024
+MAX_TOKEN_LEN: int = 4096
+MAX_METADATA_LEN: int = 256
+MAX_REASON_TOKEN_LEN: int = 128
+
+TAMPERED_SITE_PACKAGES_SUFFIXES: tuple[str, ...] = (".orig_before_lastkv",)
+TAMPERED_SITE_PACKAGES_FILES: tuple[str, ...] = (".lastkv_patch_manifest.json",)
+
+UNSUPPORTED_SM86_KV_DTYPES: frozenset[str] = frozenset({
+    "fp8",
+    "fp8_e4m3",
+    "fp8_e4m3fn",
+    "fp8_e5m2",
+    "nvfp4",
+    "mxfp4",
+    "fp4",
+})
+FP4_KV_DTYPES: frozenset[str] = frozenset({"nvfp4", "mxfp4", "fp4"})
+ALLOWED_KV_DTYPES: frozenset[str] = frozenset({
+    "bf16",
+    "fp16",
+    "fp32",
+    "int8",
+    "int4",
+    "nf4",
+    "q4_k_m",
+    "q4_k_s",
+    "q5_k_m",
+    "q6_k",
+    "q8_0",
+    "auto",
+})
+
+_REQUIRED_POLICY_KEYS: frozenset[str] = frozenset({
+    "blocked_flags",
+    "denylist",
+    "blocked_models",
+    "blocked_licenses",
+})
+_POLICY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_:-][A-Za-z0-9._/:=@+-]{0,127}$", re.ASCII)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_GPU_SM_RE = re.compile(r"^sm_([1-9][0-9]{1,2})[af]?$", re.ASCII)
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+", re.ASCII)
+_INVISIBLE_FILLER_RE = re.compile(
+    r"[\u034f\u115f\u1160\u17b4\u17b5\u180e\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
+_EXECUTABLE_SUFFIXES: tuple[str, ...] = (".exe", ".cmd", ".bat", ".sh")
+
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_DARWIN_SYSTEM_SYMLINKS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
+
+
+class DenylistPolicyError(ValueError):
+    """Raised when the pure-data policy denylist JSON is missing, unconfined, or tampered."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        self.code = code
+        super().__init__(f"{code}: {detail}" if detail else code)
+
+
+@dataclass(frozen=True)
+class LastKvDenylistPolicy:
+    """Immutable validated policy loaded from pure-data JSON."""
+
+    blocked_flags: frozenset[str]
+    blocked_cli_commands: frozenset[str]
+    blocked_models: frozenset[str]
+    blocked_licenses: frozenset[str]
+    sha256: str
+
+
+def _has_obfuscation_or_control(text: str) -> bool:
+    if has_cf_or_control_char(text):
+        return True
+    if _INVISIBLE_FILLER_RE.search(text):
+        return True
+    return "%00" in text.lower()
+
+
+def _decode_strict_fixed_point(text: str) -> str:
+    if len(text) > MAX_DECODE_CHARS:
+        raise ValueError("input exceeds MAX_DECODE_CHARS")
+    if "%00" in text.lower():
+        raise ValueError("NUL percent-encoding rejected")
+    decoded = decode_fixed_point(text)
+    if decode_fixed_point(decoded, max_rounds=1) != decoded:
+        raise ValueError("excessive nested encoding rejected")
+    if _has_obfuscation_or_control(decoded):
+        raise ValueError("obfuscation or control character after decode")
+    cleaned, _, _ = strip_cf_and_bidi(decoded)
+    return _INVISIBLE_FILLER_RE.sub("", unicodedata.normalize("NFKC", cleaned))
+
+
+def _sanitize_reason_token(raw: object) -> str:
+    text = str(raw)
+    cleaned = "".join(ch if (0x20 <= ord(ch) < 0x7F) else "?" for ch in text)
+    if len(cleaned) > MAX_REASON_TOKEN_LEN:
+        return cleaned[:MAX_REASON_TOKEN_LEN] + "..."
+    return cleaned
+
+
+def _read_confined_policy_bytes(policy_path: Path, allowed_root: Path) -> bytes:
+    """Read a regular non-symlinked policy file confined under ``allowed_root`` without TOCTOU."""
+    raw_target = os.fspath(policy_path)
+    raw_root = os.fspath(allowed_root)
+    if has_raw_traversal_segment(raw_target) or has_raw_traversal_segment(raw_root):
+        raise DenylistPolicyError("POLICY_PATH_TRAVERSAL")
+
+    try:
+        confined = assert_confined_regular_file(allowed_root, policy_path)
+    except FileNotFoundError as exc:
+        raise DenylistPolicyError("POLICY_FILE_MISSING") from exc
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise DenylistPolicyError("POLICY_FILE_MISSING") from exc
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise DenylistPolicyError("POLICY_SYMLINK_REJECTED") from exc
+        raise DenylistPolicyError("POLICY_IO_ERROR") from exc
+    except ValueError as exc:
+        raise DenylistPolicyError("POLICY_CONFINEMENT_VIOLATION") from exc
+
+    real_root = Path(os.path.realpath(os.path.abspath(raw_root)))
+    try:
+        rel_parts = confined.relative_to(real_root).parts
+    except ValueError as exc:
+        raise DenylistPolicyError("POLICY_CONFINEMENT_VIOLATION") from exc
+    if not rel_parts:
+        raise DenylistPolicyError("POLICY_CONFINEMENT_VIOLATION")
+
+    use_posix_dirfd = os.name == "posix" and bool(_O_NOFOLLOW) and (os.open in os.supports_dir_fd)
+    if use_posix_dirfd:
+        dir_fd: int | None = None
+        leaf_fd: int | None = None
+        try:
+            dir_fd = os.open(os.fspath(real_root), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+            cur = real_root
+            for seg in rel_parts[:-1]:
+                cur = cur / seg
+                seg_flags = os.O_RDONLY | _O_DIRECTORY
+                if not (sys.platform == "darwin" and os.fspath(cur) in _DARWIN_SYSTEM_SYMLINKS):
+                    seg_flags |= _O_NOFOLLOW
+                next_fd = os.open(seg, seg_flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            leaf_fd = os.open(rel_parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
+            st = os.fstat(leaf_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise DenylistPolicyError("POLICY_NOT_REGULAR_FILE")
+            if st.st_size <= 0 or st.st_size > MAX_POLICY_BYTES:
+                raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(leaf_fd, 8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_POLICY_BYTES:
+                    raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        except DenylistPolicyError:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise DenylistPolicyError("POLICY_FILE_MISSING") from exc
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise DenylistPolicyError("POLICY_SYMLINK_REJECTED") from exc
+            raise DenylistPolicyError("POLICY_IO_ERROR") from exc
+        finally:
+            if leaf_fd is not None:
+                os.close(leaf_fd)
+            if dir_fd is not None:
+                os.close(dir_fd)
+
+    # Non-POSIX fallback (e.g. Windows): already verified confined regular non-symlink above.
+    fd = os.open(os.fspath(confined), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DenylistPolicyError("POLICY_NOT_REGULAR_FILE")
+        if st.st_size <= 0 or st.st_size > MAX_POLICY_BYTES:
+            raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
+        data = os.read(fd, MAX_POLICY_BYTES + 1)
+        if not data or len(data) > MAX_POLICY_BYTES:
+            raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
+        return data
+    finally:
+        os.close(fd)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    seen: set[str] = set()
+    for key, val in pairs:
+        folded = key.casefold()
+        if folded in seen:
+            raise DenylistPolicyError("POLICY_DUPLICATE_KEY")
+        seen.add(folded)
+        out[key] = val
+    return out
+
+
+def _validate_policy_token_list(raw: Any, key_name: str) -> frozenset[str]:
+    if not isinstance(raw, list) or not raw or len(raw) > MAX_POLICY_ENTRIES_PER_LIST:
+        raise DenylistPolicyError("POLICY_INVALID_LIST", key_name)
+    tokens: set[str] = set()
+    for entry in raw:
+        if (
+            not isinstance(entry, str)
+            or not entry.isascii()
+            or _has_obfuscation_or_control(entry)
+            or not _POLICY_TOKEN_RE.fullmatch(entry)
+        ):
+            raise DenylistPolicyError("POLICY_INVALID_TOKEN", key_name)
+        tokens.add(entry.lower())
+    return frozenset(tokens)
+
+
+def load_denylist_policy(
+    *,
+    denylist_path: str | Path | None = None,
+    allowed_root: str | Path | None = None,
+    expected_sha256: str | None = None,
+) -> LastKvDenylistPolicy:
+    """Load and verify the pure-data LastKV vLLM denylist JSON fail-closed."""
+    using_default = denylist_path is None
+    target_path = DEFAULT_DENYLIST_PATH if using_default else Path(denylist_path)
+    root_path = DEFAULT_DENYLIST_PATH.parent if allowed_root is None else Path(allowed_root)
+
+    raw_bytes = _read_confined_policy_bytes(target_path, root_path)
+    normalized_bytes = raw_bytes.replace(b"\r\n", b"\n")
+    actual_sha256 = hashlib.sha256(normalized_bytes).hexdigest()
+
+    if using_default and not hmac.compare_digest(actual_sha256, DEFAULT_DENYLIST_SHA256):
+        raise DenylistPolicyError("POLICY_DIGEST_MISMATCH")
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str) or not _SHA256_HEX_RE.fullmatch(expected_sha256):
+            raise DenylistPolicyError("POLICY_INVALID_EXPECTED_DIGEST")
+        if not hmac.compare_digest(actual_sha256, expected_sha256):
+            raise DenylistPolicyError("POLICY_DIGEST_MISMATCH")
+
+    try:
+        text = normalized_bytes.decode("utf-8")
+        parsed = json.loads(text, object_pairs_hook=_reject_duplicate_json_keys)
+    except DenylistPolicyError:
+        raise
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
+        raise DenylistPolicyError("POLICY_JSON_CORRUPT") from exc
+
+    if not isinstance(parsed, dict) or set(parsed.keys()) != _REQUIRED_POLICY_KEYS:
+        raise DenylistPolicyError("POLICY_SCHEMA_MISMATCH")
+
+    return LastKvDenylistPolicy(
+        blocked_flags=_validate_policy_token_list(parsed["blocked_flags"], "blocked_flags"),
+        blocked_cli_commands=_validate_policy_token_list(parsed["denylist"], "denylist"),
+        blocked_models=_validate_policy_token_list(parsed["blocked_models"], "blocked_models"),
+        blocked_licenses=_validate_policy_token_list(parsed["blocked_licenses"], "blocked_licenses"),
+        sha256=actual_sha256,
+    )
+
+
+def _normalize_slug(text: str) -> str:
+    return _NON_ALNUM_RE.sub("-", text.lower()).strip("-")
+
+
+def _slug_has_boundary_token(slug: str, blocked_slug: str) -> bool:
+    if not slug or not blocked_slug:
+        return False
+    pattern = rf"(?:^|-){re.escape(blocked_slug)}(?:$|-)"
+    if re.search(pattern, slug):
+        return True
+    if blocked_slug in ("gpl", "agpl"):
+        return bool(re.search(rf"(?:^|-){blocked_slug}v[0-9]+(?:$|-)", slug))
+    return False
+
+
+def _strip_exec_suffix(name: str) -> str:
+    for suf in _EXECUTABLE_SUFFIXES:
+        if name.endswith(suf):
+            return name[: -len(suf)]
+    return name
+
+
+def _match_blocked_models(norm_text: str, policy: LastKvDenylistPolicy) -> list[str]:
+    low = norm_text.lower()
+    hyphen = low.replace("_", "-")
+    slug = _normalize_slug(low)
+    matched: list[str] = []
+    for model in sorted(policy.blocked_models):
+        m_hyphen = model.replace("_", "-")
+        m_slug = _normalize_slug(model)
+        if model in low or m_hyphen in hyphen or _slug_has_boundary_token(slug, m_slug):
+            matched.append(model)
+    return matched
+
+
+def _evaluate_spdx_license(spdx_license: str, policy: LastKvDenylistPolicy, reasons: list[str]) -> None:
+    if not isinstance(spdx_license, str) or len(spdx_license) > MAX_METADATA_LEN:
+        reasons.append("BLOCKED_LICENSE_MALFORMED")
+        return
+    if _has_obfuscation_or_control(spdx_license):
+        reasons.append("BLOCKED_LICENSE_MALFORMED")
+        return
+    try:
+        decoded = _decode_strict_fixed_point(spdx_license)
+    except ValueError:
+        reasons.append("BLOCKED_LICENSE_MALFORMED")
+        return
+    stripped = decoded.strip()
+    if not stripped:
+        reasons.append("BLOCKED_LICENSE_EMPTY")
+        return
+    slug = _normalize_slug(stripped)
+    if not slug:
+        reasons.append("BLOCKED_LICENSE_MALFORMED")
+        return
+    for blocked_lic in sorted(policy.blocked_licenses):
+        b_slug = _normalize_slug(blocked_lic)
+        if _slug_has_boundary_token(slug, b_slug):
+            reasons.append(f"BLOCKED_LICENSE_QUARANTINED:{blocked_lic}")
+
+
+def _fail_closed_result(reasons: list[str]) -> dict[str, Any]:
+    return {
+        "admitted": False,
+        "app_version": APP_VERSION,
+        "app_version_code": APP_VERSION_CODE,
+        "max_approvals": MAX_APPROVALS,
+        "total_vram_mib": None,
+        "cpu_ngram_ple_mib": None,
+        "thermal_state": "unknown",
+        "reasons": reasons,
+    }
+
+
+def evaluate_lastkv_workstation_admission(
+    *,
+    bind_host: str,
+    argv: Sequence[str],
+    site_packages_markers: Sequence[str],
+    gpu_weights_mib: float,
+    cpu_ngram_ple_mib: float,
+    donor_kv_mib: float,
+    tile_scratch_mib: float = 64.0,
+    cuda_context_mib: float = 380.0,
+    gpu_sm: str = DEFAULT_GPU_SM,
+    kv_dtype: str = "bf16",
+    gpu_temp_c: float = 70.0,
+    approvals_requested: int = 1,
+    model_id: str | None = None,
+    spdx_license: str | None = None,
+    denylist_path: str | Path | None = None,
+    denylist_allowed_root: str | Path | None = None,
+    expected_denylist_sha256: str | None = None,
+) -> Mapping[str, Any]:
+    """Fail-closed admission check for local LastKV / vLLM serving on ChaosControl desktop nodes."""
+    try:
+        policy = load_denylist_policy(
+            denylist_path=denylist_path,
+            allowed_root=denylist_allowed_root,
+            expected_sha256=expected_denylist_sha256,
+        )
+    except DenylistPolicyError as exc:
+        return _fail_closed_result([f"DENYLIST_POLICY_FAILED_CLOSED:{exc.code}"])
+
+    reasons: list[str] = []
+
+    # 1. Single-upfront-approval law (MAX_APPROVALS = 1)
+    try:
+        approvals = strict_int(approvals_requested, name="approvals_requested", min_value=0)
+    except ValueError:
+        reasons.append("INVALID_APPROVALS_REQUESTED")
+    else:
+        if approvals > MAX_APPROVALS:
+            reasons.append("APPROVAL_BUDGET_EXCEEDED")
+
+    # 2. Loopback-only bind host enforcement
+    if (
+        not isinstance(bind_host, str)
+        or not bind_host
+        or len(bind_host) > 253
+        or any(ch.isspace() for ch in bind_host)
+        or _has_obfuscation_or_control(bind_host)
+        or bind_host.lower() not in LOOPBACK_HOSTS
+    ):
+        reasons.append(f"NON_LOOPBACK_BIND_FORBIDDEN:{_sanitize_reason_token(bind_host)}")
+
+    # 3. argv scan against pure-data JSON policy denylist (CLI patcher, unsafe flags, blocked models)
+    cli_blocked = False
+    flag_blocked = False
+    quarantined_models: set[str] = set()
+    normalized_argv: list[str] = []
+
+    if isinstance(argv, (str, bytes, bytearray)) or not isinstance(argv, Sequence):
+        reasons.append("INVALID_ARGV")
+    elif len(argv) > MAX_ARGV_ITEMS:
+        reasons.append("ARGV_TOO_LARGE")
+    else:
+        for entry in argv:
+            if not isinstance(entry, str) or len(entry) > MAX_TOKEN_LEN:
+                reasons.append("INVALID_ARGV_ENTRY")
+                continue
+            if _has_obfuscation_or_control(entry):
+                reasons.append("OBFUSCATED_ARGV_ENTRY_BLOCKED")
+                continue
+            try:
+                decoded = _decode_strict_fixed_point(entry)
+            except ValueError as exc:
+                if "excessive nested encoding" in str(exc):
+                    reasons.append("EXCESSIVE_ENCODING_DEPTH_BLOCKED")
+                else:
+                    reasons.append("OBFUSCATED_ARGV_ENTRY_BLOCKED")
+                continue
+            norm_tok = decoded.replace("\\", "/").lower()
+            hyphen_tok = norm_tok.replace("_", "-")
+            basename = _strip_exec_suffix(norm_tok.rsplit("/", 1)[-1])
+            basename_hyphen = basename.replace("_", "-")
+            normalized_argv.append(norm_tok)
+
+            for cmd in policy.blocked_cli_commands:
+                cmd_hyphen = cmd.replace("_", "-")
+                if (
+                    cmd in norm_tok
+                    or cmd_hyphen in hyphen_tok
+                    or basename == cmd
+                    or basename_hyphen == cmd_hyphen
+                ):
+                    cli_blocked = True
+                    break
+
+            for flag in policy.blocked_flags:
+                flag_hyphen = flag.replace("_", "-")
+                if flag in norm_tok or flag_hyphen in hyphen_tok:
+                    flag_blocked = True
+                    break
+
+            for bm in _match_blocked_models(norm_tok, policy):
+                quarantined_models.add(bm)
+
+        if normalized_argv:
+            joined_space = " ".join(normalized_argv)
+            joined_hyphen = joined_space.replace("_", "-")
+            if not cli_blocked:
+                for cmd in policy.blocked_cli_commands:
+                    if cmd in joined_space or cmd.replace("_", "-") in joined_hyphen:
+                        cli_blocked = True
+                        break
+            if not flag_blocked:
+                for flag in policy.blocked_flags:
+                    if flag in joined_space or flag.replace("_", "-") in joined_hyphen:
+                        flag_blocked = True
+                        break
+
+    if cli_blocked:
+        reasons.append("LASTKV_PATCH_VLLM_CLI_BLOCKED")
+    if flag_blocked:
+        reasons.append("TRUST_REMOTE_CODE_BLOCKED")
+
+    # 4. Explicit model_id provenance quarantine
+    if model_id is not None:
+        if (
+            not isinstance(model_id, str)
+            or not model_id.strip()
+            or len(model_id) > MAX_METADATA_LEN
+            or _has_obfuscation_or_control(model_id)
+        ):
+            reasons.append("INVALID_MODEL_ID")
+        else:
+            try:
+                decoded_model = _decode_strict_fixed_point(model_id)
+            except ValueError:
+                reasons.append("INVALID_MODEL_ID")
+            else:
+                for bm in _match_blocked_models(decoded_model, policy):
+                    quarantined_models.add(bm)
+
+    for bm in sorted(quarantined_models):
+        reasons.append(f"BLOCKED_MODEL_QUARANTINED:{bm}")
+
+    # 5. 4-axis SPDX license provenance firewall
+    if spdx_license is not None:
+        _evaluate_spdx_license(spdx_license, policy, reasons)
+
+    # 6. site-packages tampering markers
+    if isinstance(site_packages_markers, (str, bytes, bytearray)) or not isinstance(
+        site_packages_markers, Sequence
+    ):
+        reasons.append("INVALID_SITE_PACKAGES_MARKERS")
+    elif len(site_packages_markers) > MAX_MARKER_ITEMS:
+        reasons.append("SITE_PACKAGES_MARKERS_TOO_LARGE")
+    else:
+        for marker in site_packages_markers:
+            if not isinstance(marker, str) or len(marker) > MAX_TOKEN_LEN:
+                reasons.append("INVALID_SITE_PACKAGES_MARKER")
+                continue
+            if _has_obfuscation_or_control(marker):
+                reasons.append("OBFUSCATED_SITE_PACKAGES_MARKER")
+                continue
+            try:
+                decoded_m = _decode_strict_fixed_point(marker)
+            except ValueError as exc:
+                if "excessive nested encoding" in str(exc):
+                    reasons.append("EXCESSIVE_ENCODING_DEPTH_BLOCKED")
+                else:
+                    reasons.append("OBFUSCATED_SITE_PACKAGES_MARKER")
+                continue
+            low_m = decoded_m.replace("\\", "/").lower()
+            if any(low_m.endswith(suf) or suf in low_m for suf in TAMPERED_SITE_PACKAGES_SUFFIXES) or any(
+                fname in low_m for fname in TAMPERED_SITE_PACKAGES_FILES
+            ):
+                reasons.append(f"TAMPERED_SITE_PACKAGES_DETECTED:{_sanitize_reason_token(marker)}")
+
+    # 7. GPU SM architecture and KV cache dtype gate
+    sm_num: int | None = None
+    norm_sm = ""
+    if not isinstance(gpu_sm, str) or _has_obfuscation_or_control(gpu_sm):
+        reasons.append("INVALID_GPU_SM")
+    else:
+        norm_sm = gpu_sm.strip().lower()
+        sm_match = _GPU_SM_RE.fullmatch(norm_sm)
+        if not sm_match:
+            reasons.append(f"INVALID_GPU_SM:{_sanitize_reason_token(gpu_sm)}")
+        else:
+            sm_num = int(sm_match.group(1))
+
+    if not isinstance(kv_dtype, str) or _has_obfuscation_or_control(kv_dtype):
+        reasons.append("UNSUPPORTED_KV_DTYPE:invalid")
+    else:
+        norm_dtype = kv_dtype.strip().lower()
+        if norm_dtype in UNSUPPORTED_SM86_KV_DTYPES:
+            if sm_num is None or sm_num <= 89:
+                reasons.append(f"UNSUPPORTED_KV_DTYPE_ON_SM86:{norm_dtype}")
+            elif sm_num < 100 and norm_dtype in FP4_KV_DTYPES:
+                reasons.append(f"UNSUPPORTED_KV_DTYPE_ON_SM:{norm_dtype}:{norm_sm}")
+        elif norm_dtype not in ALLOWED_KV_DTYPES:
+            reasons.append(f"UNSUPPORTED_KV_DTYPE:{_sanitize_reason_token(norm_dtype)}")
+
+    # 8. Dual GPU VRAM + Host CPU PLE-embedding RAM accounting
+    numeric_fields = (
+        ("gpu_weights_mib", gpu_weights_mib),
+        ("donor_kv_mib", donor_kv_mib),
+        ("tile_scratch_mib", tile_scratch_mib),
+        ("cuda_context_mib", cuda_context_mib),
+    )
+    parsed_vram: dict[str, float] = {}
+    for fname, fval in numeric_fields:
+        try:
+            parsed_vram[fname] = strict_float(fval, name=fname, min_value=0.0, max_value=1e9)
+        except ValueError:
+            reasons.append(f"INVALID_NUMERIC_INPUT:{fname}")
+
+    total_vram_mib: float | None = None
+    if len(parsed_vram) == len(numeric_fields):
+        raw_vram = (
+            parsed_vram["gpu_weights_mib"]
+            + parsed_vram["donor_kv_mib"]
+            + parsed_vram["tile_scratch_mib"]
+            + parsed_vram["cuda_context_mib"]
+        )
+        total_vram_mib = round(raw_vram, 2)
+        if not math.isfinite(raw_vram) or raw_vram > VRAM_BUDGET_MIB:
+            reasons.append(f"VRAM_BUDGET_EXCEEDED:{total_vram_mib}>{VRAM_BUDGET_MIB}")
+
+    cpu_ple_val: float | None = None
+    try:
+        cpu_ple_val = strict_float(cpu_ngram_ple_mib, name="cpu_ngram_ple_mib", min_value=0.0, max_value=1e9)
+    except ValueError:
+        reasons.append("INVALID_NUMERIC_INPUT:cpu_ngram_ple_mib")
+    else:
+        if cpu_ple_val > CPU_RAM_BUDGET_MIB:
+            reasons.append(f"CPU_PLE_NGRAM_RAM_EXCEEDED:{cpu_ple_val}>{CPU_RAM_BUDGET_MIB}")
+
+    # 9. Thermal safety envelope
+    thermal_state = "unknown"
+    try:
+        temp_val = strict_float(gpu_temp_c, name="gpu_temp_c", min_value=-50.0, max_value=200.0)
+    except ValueError:
+        reasons.append("INVALID_NUMERIC_INPUT:gpu_temp_c")
+    else:
+        if temp_val >= THERMAL_ABORT_C:
+            reasons.append(f"THERMAL_ABORT:{temp_val}C")
+        thermal_state = "pause" if temp_val >= THERMAL_PAUSE_C else "run"
+
+    return {
+        "admitted": len(reasons) == 0,
+        "app_version": APP_VERSION,
+        "app_version_code": APP_VERSION_CODE,
+        "max_approvals": MAX_APPROVALS,
+        "total_vram_mib": total_vram_mib,
+        "cpu_ngram_ple_mib": cpu_ple_val,
+        "thermal_state": thermal_state,
+        "reasons": reasons,
+    }
