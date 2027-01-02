@@ -71,7 +71,9 @@ _BLOCKED_EXACT_IPS: frozenset[str] = frozenset({
 })
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_IPV4_6TO4_ANYCAST_NET = ipaddress.ip_network("192.88.99.0/24")
 _IPV6_LINK_LOCAL_NET = ipaddress.ip_network("fe80::/10")
+_IPV6_SITE_LOCAL_NET = ipaddress.ip_network("fec0::/10")
 _IPV6_TRANSLATION_NETS: tuple[ipaddress.IPv6Network, ...] = (
     ipaddress.ip_network("64:ff9b::/96"),       # RFC 6052 Well-Known NAT64
     ipaddress.ip_network("64:ff9b:1::/48"),     # RFC 8215 Local-Use NAT64
@@ -99,15 +101,21 @@ _DARWIN_SYSTEM_SYMLINKS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
 _GH_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|AIza[0-9A-Za-z_-]{35})\b"
 )
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,2048}")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+(?!\[REDACTED_)[A-Za-z0-9._~+/=-]{4,2048}")
+_AUTH_MULTI_PARAM_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(authorization)(\s*[:=]\s*)(?:Digest|AWS4-HMAC-SHA256)\s+[^\r\n}]+"
+)
+_AUTH_SCHEME_CRED_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(authorization)(\s*[:=]\s*)(?!Bearer\s+\[REDACTED_|\[REDACTED_)[A-Za-z][A-Za-z0-9._-]{0,31}\s+(?!\[REDACTED_)[A-Za-z0-9._~+/=-]+"
+)
 _SHORT_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{5,12}\.[A-Za-z0-9_-]{8,12}\.[A-Za-z0-9_-]{8,12}\b")
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])")
 _COOKIE_HEADER_RE = re.compile(r"(?i)\b(?:cookie|set-cookie)\s*:\s*[^\r\n]+")
 _OAUTH_PARAM_RE = re.compile(
-    r"(?i)([?&#](?:code|state|access_token|id_token|refresh_token|client_secret)=)[^&#\s]+"
+    r"(?i)([?&#](?:code|state|access_token|id_token|refresh_token|client_secret)=)(?!\[REDACTED_)[^&#\s]+"
 )
 _INLINE_KV_SECRET_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_])(["']?)(password|passwd|pwd|token|secret|api[_-]?key|apikey|client_secret|authorization|access_token|refresh_token|id_token)\1(\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;\"'<>}\]]+)"""
+    r"""(?i)(?<![A-Za-z0-9_])(["']?)(password|passwd|pwd|token|secret|api[_-]?key|apikey|client_secret|authorization|access_token|refresh_token|id_token)\1(\s*[:=]\s*)(?!Bearer\s+\[REDACTED_|\[REDACTED_)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;\"'<>}\]]+)"""
 )
 _PHONE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{2,4}[\s.-])\d{3,4}[\s.-]\d{3,4}(?![A-Za-z0-9])"
@@ -266,7 +274,7 @@ def is_blocked_ssrf_ip(
         else:
             if str(ip).lower() in _BLOCKED_EXACT_IPS:
                 return True
-            if ip in _IPV6_LINK_LOCAL_NET:
+            if ip in _IPV6_LINK_LOCAL_NET or ip in _IPV6_SITE_LOCAL_NET or ip.is_site_local:
                 return True
             if any(ip in net for net in _IPV6_TRANSLATION_NETS):
                 return True
@@ -274,6 +282,7 @@ def is_blocked_ssrf_ip(
                 ip.is_loopback
                 or ip.is_private
                 or ip.is_link_local
+                or ip.is_site_local
                 or ip.is_multicast
                 or ip.is_reserved
                 or ip.is_unspecified
@@ -281,7 +290,7 @@ def is_blocked_ssrf_ip(
             )
     if allow_loopback and ip.is_loopback:
         return False
-    if str(ip) in _BLOCKED_EXACT_IPS or ip in _CGNAT_NET:
+    if str(ip) in _BLOCKED_EXACT_IPS or ip in _CGNAT_NET or ip in _IPV4_6TO4_ANYCAST_NET:
         return True
     return (
         ip.is_loopback
@@ -513,6 +522,8 @@ def scrub_common_secrets_and_pii(
     if redact_cookies:
         cleaned = _COOKIE_HEADER_RE.sub("[REDACTED_COOKIE]", cleaned)
     cleaned = _BEARER_RE.sub(f"Bearer {secret_placeholder}", cleaned)
+    cleaned = _AUTH_MULTI_PARAM_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{secret_placeholder}", cleaned)
+    cleaned = _AUTH_SCHEME_CRED_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{secret_placeholder}", cleaned)
     cleaned = scrub_jwts_with_placeholder(cleaned, secret_placeholder)
     cleaned = _GH_TOKEN_RE.sub(secret_placeholder, cleaned)
     if redact_kv_secrets:

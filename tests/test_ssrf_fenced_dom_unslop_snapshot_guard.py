@@ -54,6 +54,8 @@ class TestSsrfFencedDomUnslopSnapshotGuard(unittest.TestCase):
             "http://[::ffff:0:169.254.169.254]/",
             "http://[::127.0.0.1]/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[fec0::1]/",
+            "http://192.88.99.1/",
         ):
             with self.assertRaises(SnapshotGuardError, msg=f"Expected blocked: {bad!r}"):
                 validate_snapshot_url(bad)
@@ -101,15 +103,28 @@ class TestSsrfFencedDomUnslopSnapshotGuard(unittest.TestCase):
 
     def test_scrub_dom_pii_and_readonly_request_envelope(self) -> None:
         raw = (
-            'Contact user@example.org Authorization: Bearer abc.def_123 '
-            'Cookie: a=1; session=secret999; csrf=tok888 {"password": "pw_secret"}'
+            'Contact user@example.org Authorization: Basic dXNlcjpwYXNzMTIz '
+            'Authorization: Bearer abc.def_123 '
+            'Cookie: a=1; session=secret999; csrf=tok888 '
+            'https://auth.example.org/cb?code=oauth_c1&state=st2&access_token=at3#id_token=id4 '
+            '{"password": "pw_secret", "refresh_token": "rt5"}'
         )
         cleaned = scrub_dom_pii(raw)
-        self.assertNotIn("user@example.org", cleaned)
-        self.assertNotIn("abc.def_123", cleaned)
-        self.assertNotIn("secret999", cleaned)
-        self.assertNotIn("tok888", cleaned)
-        self.assertNotIn("pw_secret", cleaned)
+        for leaked in (
+            "user@example.org",
+            "dXNlcjpwYXNzMTIz",
+            "abc.def_123",
+            "secret999",
+            "tok888",
+            "oauth_c1",
+            "st2",
+            "at3",
+            "id4",
+            "pw_secret",
+            "rt5",
+        ):
+            self.assertNotIn(leaked, cleaned, f"Leaked {leaked!r} in {cleaned!r}")
+        self.assertNotIn("]]", cleaned)
         req = build_readonly_snapshot_request(
             "https://example.org/",
             raw,

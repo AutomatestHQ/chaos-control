@@ -48,7 +48,9 @@ class TestCtl3Hardening(unittest.TestCase):
             "2001:0000::1",
             "100.64.0.1",
             "168.63.129.16",
+            "192.88.99.1",
             "fe80::1",
+            "fec0::1",
             "::",
         ):
             self.assertTrue(
@@ -179,6 +181,25 @@ class TestCtl3Hardening(unittest.TestCase):
         scrubbed_jwts = h.scrub_common_secrets_and_pii(f"{long_jwt} {alg_none}")
         self.assertNotIn("a" * 50, scrubbed_jwts)
         self.assertNotIn("eyJhbGciOiJub25lIn0", scrubbed_jwts)
+
+        # R2 P1-2: Authorization Basic/Token/ApiKey/Digest headers redact full credential
+        for hdr, secret in (
+            ("Authorization: Basic dXNlcjpwYXNzMTIz", "dXNlcjpwYXNzMTIz"),
+            ("Authorization: Token tok_secret_999", "tok_secret_999"),
+            ("Authorization: ApiKey key_secret_888", "key_secret_888"),
+            ('Authorization: Digest username="u", realm="r", response="deadbeef1234"', "deadbeef1234"),
+            ('{"authorization": "Basic dXNlcjpwYXNzMTIz"}', "dXNlcjpwYXNzMTIz"),
+        ):
+            out = h.scrub_common_secrets_and_pii(hdr, redact_kv_secrets=True)
+            self.assertNotIn(secret, out, f"Leaked secret in {hdr!r} -> {out!r}")
+
+        # R2 P3-6: OAuth + KV pass must not produce double closing bracket ']]'
+        oauth_url = "https://auth.example.com/cb?code=abc123&access_token=tok1&refresh_token=ref2"
+        out_oauth = h.scrub_common_secrets_and_pii(oauth_url, redact_kv_secrets=True)
+        self.assertNotIn("]]", out_oauth)
+        self.assertNotIn("abc123", out_oauth)
+        self.assertNotIn("tok1", out_oauth)
+        self.assertNotIn("ref2", out_oauth)
 
 
 if __name__ == "__main__":

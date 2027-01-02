@@ -92,7 +92,6 @@ _SAFE_GIT_SUBCOMMANDS: dict[str, frozenset[str]] = {
     "ls-files": frozenset({"-z", "--cached", "--others", "--exclude-standard"}),
     "diff": frozenset({"--stat", "--name-only", "--name-status", "--cached", "--staged", "--no-ext-diff"}),
     "log": frozenset({"--oneline", "-n", "--max-count"}),
-    "apply": frozenset({"--check", "-R", "--reverse", "--stat"}),
 }
 
 

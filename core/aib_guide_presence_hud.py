@@ -41,7 +41,7 @@ BLOCKED_SPDX = frozenset({
 _BLOCKED_SPDX_LOWER = frozenset(item.lower() for item in BLOCKED_SPDX)
 _BLOCKED_SPDX_PREFIXES = ("gpl-", "agpl-", "cc-by-", "commons-clause")
 _SPDX_OPERATORS = frozenset({"and", "or", "with"})
-_SPDX_SPLIT_RE = re.compile(r"[\s()]+")
+_SPDX_SPLIT_RE = re.compile(r"[\s()/]+")
 
 MAX_APPROVALS = 1
 MAX_INLINE_PNG_BYTES = 49_152

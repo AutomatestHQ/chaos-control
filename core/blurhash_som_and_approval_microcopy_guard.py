@@ -22,11 +22,10 @@ _MAX_BLURHASH_LEN = 4 + 2 * 9 * 9  # 166 chars for max 9x9 DCT grid
 BANNED_APPROVAL_PREFIXES = ("are you sure", "please confirm that", "welcome to", "would you like to")
 VAGUE_BUTTONS = frozenset({"ok", "yes", "submit", "continue", "confirm", "click here"})
 PII_TOKEN_RE = re.compile(
-    r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"((?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])"
     r"|\bgh[pousr]_[A-Za-z0-9]{20,255}\b"
     r"|\bgithub_pat_[A-Za-z0-9_]{20,255}\b"
     r"|\bAIza[0-9A-Za-z_-]{35}\b"
-    r"|\beyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\b"
     r"|\bBearer\s+\S+)",
     re.IGNORECASE,
 )

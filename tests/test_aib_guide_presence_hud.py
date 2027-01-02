@@ -30,7 +30,12 @@ class TestAibGuidePresenceHud(unittest.TestCase):
         with self.assertRaises(ValueError):
             hud.build_hud_state("INVESTIGATE", "idle", spdx_id="cc-by-4.0")
         # R1 P2-8: compound SPDX expressions containing blocked licenses fail closed
-        for bad_spdx in ("MIT OR GPL-3.0-or-later", "Apache-2.0 WITH Commons-Clause", "(MIT AND CC-BY-4.0)"):
+        for bad_spdx in (
+            "MIT OR GPL-3.0-or-later",
+            "MIT/GPL-3.0-or-later",
+            "Apache-2.0 WITH Commons-Clause",
+            "(MIT AND CC-BY-4.0)",
+        ):
             self.assertFalse(hud.check_spdx(bad_spdx), f"Expected blocked: {bad_spdx}")
             with self.assertRaises(ValueError):
                 hud.build_hud_state("INVESTIGATE", "idle", spdx_id=bad_spdx)

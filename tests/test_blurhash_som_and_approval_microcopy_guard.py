@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import time
 import unittest
 
 from core import blurhash_som_and_approval_microcopy_guard as g
@@ -58,6 +59,16 @@ class TestChaosControlUiUx101Guard(unittest.TestCase):
         self.assertFalse(dirty["ok"])
         self.assertIn("BIDI_OR_CONTROL_IN_CARD_COPY", dirty["issues"])
         self.assertIn("PII_OR_SECRET_IN_CARD_COPY", dirty["issues"])
+
+        # R2 P1-3: linear-time ReDoS check on 50k chars without '@' domain (< 0.1s)
+        t0 = time.monotonic()
+        g.audit_single_approval_card_microcopy(
+            title="Approve batch",
+            primary_cta="Approve batch",
+            cancel_cta="Cancel batch",
+            error_remedy="Retry later " + ("a" * 50_000) + "@",
+        )
+        self.assertLess(time.monotonic() - t0, 0.1)
 
 
 if __name__ == "__main__":

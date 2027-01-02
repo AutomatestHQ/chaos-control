@@ -81,6 +81,8 @@ class TestAuthTransitionObservationAndOverlayGuard(unittest.TestCase):
             ["node", "--import", "data:text/javascript,console.log(1)"],
             ["git", "-ccore.sshCommand=id", "status"],
             ["git", "--config-env=core.sshCommand=EV", "status"],
+            ["git", "apply", "evil.patch"],
+            ["git", "apply", "-R", "evil.patch"],
         ):
             self.assertFalse(guard.validate_eval_argv(bad_argv)["ok"], f"Expected blocked: {bad_argv!r}")
 
