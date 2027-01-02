@@ -144,7 +144,7 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
                         session_id="sess-ctrav1",
                     )
 
-        # Direct, .exe, wrapper, shell -c/-lc/--command, interpreter -c/-r/-p/-E/--eval, attached flags, and mkfs.* bypasses.
+        # Direct, .exe, wrapper, shell, interpreter, attached flags, env -S nesting, PowerShell b64, mkfs.*, and dd if=/of= bypasses.
         ps_enc = base64.b64encode("systemctl stop llama-server".encode("utf-16-le")).decode("ascii")
         for forbidden_argv in (
             ["/usr/bin/systemctl", "stop", "llama-server"],
@@ -154,18 +154,37 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
             ["/usr/bin/env", "--split-string", "systemctl stop llama-server"],
             ["/usr/bin/env", "-iS", "systemctl stop llama-server"],
             ["/usr/bin/env", "-uX", "-iS", "systemctl stop llama-server"],
+            ["/usr/bin/time", "-f", "%e", "/usr/bin/env", "-S", "systemctl stop llama-server"],
+            ["/usr/bin/ionice", "--uid", "0", "/usr/bin/env", "-S", "systemctl stop llama-server"],
+            ["/usr/bin/env", "-S", f"pwsh -EncodedCommand {ps_enc} #'"],
+            ["/usr/bin/env", "-S", f"FOO=1 pwsh -ec {ps_enc}"],
+            ["/usr/bin/env", "-S", f"-i pwsh -ec {ps_enc}"],
+            ["/usr/bin/env", "--split-string", f"env -S 'pwsh -ec {ps_enc}'"],
             ["/usr/bin/timeout", "30", "nohup", "sudo", "reboot"],
             ["/usr/bin/timeout", "--", "10", "systemctl", "stop", "llama-server"],
+            ["/usr/bin/timeout", "10", "/bin/bash", "-c", "-l", "systemctl stop llama-server"],
             ["/usr/bin/chrt", "1", "systemctl", "stop", "llama-server"],
             ["/usr/bin/taskset", "0x1", "systemctl", "stop", "llama-server"],
             ["/usr/bin/xargs", "--max-args", "1", "systemctl", "stop", "llama-server"],
             ["/bin/busybox", "sh", "-c", "systemctl stop llama-server"],
             ["/bin/sh", "-c", "systemctl stop llama-server"],
+            ["/bin/sh", "-c", "-e", "systemctl stop llama-server"],
+            ["/bin/bash", "-c", "-l", "systemctl stop llama-server"],
+            ["/bin/bash", "-c", "-o", "pipefail", "systemctl stop llama-server"],
+            ["/bin/bash", "-c", "--noprofile", "systemctl stop llama-server"],
+            ["/bin/sh", "-eeeeeeeeeeeeeeeeec", "systemctl stop llama-server"],
+            ["/bin/sh", "-eeeeeeeeeeeeeeeeecreboot"],
+            ["/bin/sh", "-ecreboot"],
             ["/bin/sh", "-creboot"],
             ["/bin/sh", "-c", "mkfs.ext4 /dev/sda1"],
             ["/bin/sh", "-c", "dd if=/dev/zero of=/dev/sda"],
+            ["/bin/sh", "-c", "dd bs=4M if=/dev/zero of=/dev/sda"],
+            ["/bin/dd", "if=/dev/zero", "of=/dev/sda"],
+            ["/usr/bin/python3", "-c", "import subprocess; subprocess.run(['dd', 'if=/dev/zero', 'of=/dev/sda'])"],
             ["/bin/bash", "-lc", "s'y'stemctl stop llama-server"],
             ["/usr/bin/fish", "--command", "systemctl stop llama-server"],
+            ["/usr/bin/fish", "-C", "systemctl stop llama-server"],
+            ["/usr/bin/fish", "--init-command", "systemctl stop llama-server"],
             ["/usr/bin/php", "-r", "system(\"systemctl stop llama-server\");"],
             ["/usr/bin/php", "-rsystem(\"reboot\");"],
             ["/usr/bin/node", "--eval", "require(\"child_process\").execSync(\"systemctl stop llama-server\")"],
@@ -173,10 +192,13 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
             ["/usr/bin/node", "-p", "require(\"child_process\").execSync(\"systemctl stop llama-server\")"],
             ["/usr/bin/node", "--print=require(\"child_process\").execSync(\"reboot\")"],
             ["/usr/bin/perl", "-E", "system(\"systemctl stop llama-server\")"],
+            ["/usr/bin/perl", "-0e", "system('systemctl stop llama-server')"],
+            ["/usr/bin/ruby", "-0e", "system('systemctl stop llama-server')"],
             ["/usr/bin/perl", "-ereboot"],
             ["/usr/bin/python3", "-c", "import subprocess; subprocess.run(['systemctl', 'stop', 'llama-server'])"],
             ["cmd.exe", "/c", "shutdown /s"],
             ["pwsh", "-EncodedCommand", ps_enc],
+            ["/bin/sh", "-c", f"pwsh -ec {ps_enc}"],
         ):
             with self.subTest(forbidden_argv=forbidden_argv):
                 with self.assertRaises(PermissionError):
@@ -185,8 +207,28 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
                         session_id="sess-sysd01",
                     )
 
-        # Benign wrapped and interpreter commands remain allowed (including script filenames like service.py).
+        # Malformed env -S unbalanced quote, excessive nesting depth, and malformed PowerShell -ec fail closed.
+        for bad_structured_argv in (
+            ["/usr/bin/env", "-S", "echo 'unterminated"],
+            ["/usr/bin/env", "-S", "env -S \"env -S 'env -S \\\"env -S echo\\\"'\""],
+            ["pwsh", "-EncodedCommand", "!!!not-valid-base64!!!"],
+        ):
+            with self.subTest(bad_structured_argv=bad_structured_argv):
+                with self.assertRaises(ValueError):
+                    guard.validate_headed_launch_envelope(
+                        dict(base, argv=bad_structured_argv),
+                        session_id="sess-malf01",
+                    )
+
+        # Benign wrapped, interpreter, and operator commands remain allowed.
         for benign_argv in (
+            ["pytest"],
+            ["/usr/bin/python3", "worker.py"],
+            ["echo", "service.py"],
+            ["git", "status"],
+            ["git", "init"],
+            ["ls", "-la"],
+            ["dd", "--version"],
             ["/usr/bin/env", "CUDA_VISIBLE_DEVICES=0", "/usr/bin/python3", "worker.py"],
             ["/usr/bin/env", "FOO=1", "/usr/bin/python3", "service.py"],
             ["/usr/bin/timeout", "300", "/usr/bin/python3", "worker.py"],
@@ -457,7 +499,7 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
             )
             guard.verify_gpu_training_session_receipt(signed, expected_sha256=digest, require_digest=True)
         elapsed = time.perf_counter() - t0
-        self.assertLess(elapsed, 0.2, f"Linear-time validation exceeded 0.2s budget: {elapsed:.4f}s")
+        self.assertLess(elapsed, 0.1, f"Linear-time validation exceeded 0.1s budget: {elapsed:.4f}s")
 
         # 2M non-ASCII DoS payloads in argv and cwd must fail closed in O(1) time (< 0.05s).
         huge_non_ascii = "\u00e9" * 2_000_000
