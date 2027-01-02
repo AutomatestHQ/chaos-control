@@ -201,7 +201,7 @@ def _sanitize_device_dict(raw: dict[str, Any]) -> dict[str, Any]:
         display_count = max(1, min(16, displays_raw))
     else:
         display_count = 1
-    return {
+    out: dict[str, Any] = {
         "device_id": dev_id,
         "nickname": nickname,
         "platform": platform,
@@ -214,6 +214,11 @@ def _sanitize_device_dict(raw: dict[str, Any]) -> dict[str, Any]:
             if isinstance(c, str) and not _has_control_or_bidi(c)
         ],
     }
+    for ts_key in ("last_seen_ms", "offline_since_ms"):
+        raw_ts = raw.get(ts_key)
+        if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and 0 < raw_ts < 1e15:
+            out[ts_key] = int(raw_ts)
+    return out
 
 
 def _detect_rss_mib() -> float:
@@ -268,24 +273,37 @@ def _validate_image_magic(mime: str, raw: bytes) -> bool:
     return False
 
 
+def _parse_flag_secure(value: Any) -> bool:
+    """Strictly parse FLAG_SECURE / redaction booleans (avoid Python bool('false') == True DoS)."""
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        raise ValueError("FRAME_FLAG_SECURE_INVALID")
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("", "false", "0", "no"):
+            return False
+        if norm in ("true", "1", "yes"):
+            return True
+        return True
+    raise ValueError("FRAME_FLAG_SECURE_INVALID")
+
+
 def validate_stream_frame(frame: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(frame, dict):
         raise ValueError("FRAME_INVALID")
     mime = str(frame.get("mime") or "image/png").strip().lower()
     if mime not in _ALLOWED_IMAGE_MIMES:
         raise ValueError("FRAME_MIME_INVALID")
-    b64_data = frame.get("data_b64")
-    if not isinstance(b64_data, str) or not b64_data.strip():
-        raise ValueError("FRAME_DATA_MISSING")
-    clean_b64 = "".join(b64_data.split())
-    try:
-        raw_bytes = base64.b64decode(clean_b64, validate=True)
-    except (ValueError, base64.binascii.Error) as exc:
-        raise ValueError("FRAME_BASE64_INVALID") from exc
-    if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
-        raise ValueError("FRAME_SIZE_INVALID")
-    if not _validate_image_magic(mime, raw_bytes):
-        raise ValueError("FRAME_MAGIC_INVALID")
+
+    is_flag_secure = any(
+        _parse_flag_secure(frame.get(key))
+        for key in ("flag_secure", "secure_redacted", "redacted")
+    )
 
     width = frame.get("width", 0)
     height = frame.get("height", 0)
@@ -303,12 +321,43 @@ def validate_stream_frame(frame: dict[str, Any]) -> dict[str, Any]:
     latency_ms = frame.get("latency_ms", 0)
     if isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)) or latency_ms < 0:
         latency_ms = 0
-    fps = frame.get("fps", 0.0)
-    if isinstance(fps, bool) or not isinstance(fps, (int, float)) or fps < 0:
-        fps = 0.0
     device_id = ""
     if frame.get("device_id"):
         device_id = _validate_device_id(frame.get("device_id"))
+
+    if is_flag_secure:
+        return {
+            "type": "stream.frame",
+            "device_id": device_id,
+            "mime": mime,
+            "data_b64": "",
+            "width": width,
+            "height": height,
+            "seq": seq,
+            "ts_ms": int(ts_ms),
+            "latency_ms": round(float(latency_ms), 2),
+            "fps": 0.0,
+            "hud_excluded": True,
+            "flag_secure": True,
+            "redacted": True,
+        }
+
+    b64_data = frame.get("data_b64")
+    if not isinstance(b64_data, str) or not b64_data.strip():
+        raise ValueError("FRAME_DATA_MISSING")
+    clean_b64 = "".join(b64_data.split())
+    try:
+        raw_bytes = base64.b64decode(clean_b64, validate=True)
+    except (ValueError, base64.binascii.Error) as exc:
+        raise ValueError("FRAME_BASE64_INVALID") from exc
+    if not raw_bytes or len(raw_bytes) > MAX_IMAGE_BYTES:
+        raise ValueError("FRAME_SIZE_INVALID")
+    if not _validate_image_magic(mime, raw_bytes):
+        raise ValueError("FRAME_MAGIC_INVALID")
+
+    fps = frame.get("fps", 0.0)
+    if isinstance(fps, bool) or not isinstance(fps, (int, float)) or fps < 0:
+        fps = 0.0
 
     return {
         "type": "stream.frame",
@@ -322,6 +371,8 @@ def validate_stream_frame(frame: dict[str, Any]) -> dict[str, Any]:
         "latency_ms": round(float(latency_ms), 2),
         "fps": round(float(fps), 2),
         "hud_excluded": bool(frame.get("hud_excluded", True)),
+        "flag_secure": False,
+        "redacted": False,
     }
 
 
@@ -881,6 +932,7 @@ class _WsClient:
     sock: socket.socket
     lock: threading.Lock = field(default_factory=threading.Lock)
     closed: bool = False
+    last_frame_gen: int = 0
 
     def _send_frame_locked(self, frame: bytes) -> bool:
         if self.closed:
@@ -905,10 +957,14 @@ class _WsClient:
                 except OSError:
                     pass
 
-    def send_json(self, doc: dict[str, Any]) -> bool:
+    def send_json(self, doc: dict[str, Any], *, frame_gen: int | None = None) -> bool:
         encoded = json.dumps(doc, separators=(",", ":")).encode("utf-8")
         frame = _ws_encode_frame(encoded, opcode=0x1)
         with self.lock:
+            if frame_gen is not None:
+                if frame_gen <= self.last_frame_gen:
+                    return True
+                self.last_frame_gen = frame_gen
             return self._send_frame_locked(frame)
 
     def send_pong(self, payload: bytes) -> bool:
@@ -1181,9 +1237,10 @@ body {{
   display: flex;
   flex-direction: column;
   padding: 12px;
+  padding-inline: 12px;
   gap: 12px;
   max-width: 1440px;
-  margin: 0 auto;
+  margin-inline: auto;
   overflow-x: clip;
 }}
 
@@ -1194,6 +1251,7 @@ body {{
   justify-content: space-between;
   gap: 12px;
   padding: 12px 16px;
+  padding-inline: 16px;
   background-color: var(--bg-l1);
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -1224,6 +1282,7 @@ body {{
   color: var(--text-primary);
   font-weight: 700;
   font-size: 13px;
+  line-height: 0;
   transition: transform var(--motion-swap) ease;
 }}
 
@@ -1391,6 +1450,7 @@ body {{
   justify-content: center;
   min-height: {btn_spec.min_hit_target_px}px;
   padding: 0 14px;
+  padding-inline: 14px;
   border-radius: 10px;
   font-size: 13px;
   font-weight: 600;
@@ -1403,6 +1463,7 @@ body {{
 
 .btn-sm {{
   padding: 0 10px;
+  padding-inline: 10px;
   font-size: 12px;
 }}
 
@@ -1418,13 +1479,29 @@ body {{
   border-color: var(--border);
 }}
 
-.btn:active {{
-  transform: scale(0.98);
-}}
-
 .btn:disabled {{
   opacity: 0.52;
   cursor: not-allowed;
+}}
+
+.btn:active,
+.btn[data-caliber-phase="pressing"] {{
+  transform: scale(0.98);
+}}
+
+.btn[data-caliber-phase="pending"] {{
+  opacity: 0.72;
+  cursor: progress;
+}}
+
+.btn[data-caliber-phase="settled"] {{
+  opacity: 1;
+  border-color: var(--pill-ok-fg);
+}}
+
+.btn[data-caliber-phase="error"] {{
+  opacity: 1;
+  border-color: var(--pill-err-fg);
 }}
 
 .btn:focus-visible,
@@ -1488,10 +1565,12 @@ canvas:focus-visible {{
 .canvas-empty {{
   position: absolute;
   inset: 0;
+  inset-inline: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
+  padding-inline: 16px;
   text-align: center;
   font-size: 13px;
   color: var(--text-secondary);
@@ -1773,6 +1852,7 @@ def render_js() -> str:
     activeDeviceId: null,
     displayIndex: 0,
     frameCount: 0,
+    frameGen: 0,
     lastFps: 0,
     pointerDown: false,
     lastDoctor: null,
@@ -1915,6 +1995,117 @@ def render_js() -> str:
     });
   }
 
+  function prefersReducedMotion() {
+    return Boolean(
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    );
+  }
+
+  function formatOfflineAgo(dev) {
+    if (!dev) return "Offline";
+    if (dev.online) return "Online";
+    var offMs = Number(dev.offline_since_ms);
+    var lastMs = Number(dev.last_seen_ms);
+    var ts = (Number.isFinite(offMs) && offMs > 0)
+      ? offMs
+      : ((Number.isFinite(lastMs) && lastMs > 0) ? lastMs : 0);
+    if (ts <= 0) return "Offline";
+    var diffMs = Math.max(0, Date.now() - ts);
+    var mins = Math.floor(diffMs / 60000);
+    if (mins < 1) return "Offline · <1m ago";
+    if (mins < 60) return "Offline · " + String(mins) + "m ago";
+    var hrs = Math.floor(mins / 60);
+    if (hrs < 24) return "Offline · " + String(hrs) + "h ago";
+    return "Offline · " + String(Math.floor(hrs / 24)) + "d ago";
+  }
+
+  function isActionResultFailed(result) {
+    if (!result || typeof result !== "object") return false;
+    if (result.ok === false) return true;
+    if (result.data && typeof result.data === "object" && result.data.ok === false) return true;
+    return false;
+  }
+
+  function caliberAsyncAction(btn, pendingLabel, settledLabel, taskFn) {
+    if (!btn) {
+      return Promise.resolve().then(taskFn).catch(function () {
+        showBanner("Action failed. Please try again.");
+      });
+    }
+    if (btn.hasAttribute("data-caliber-phase")) {
+      return Promise.resolve();
+    }
+    var reduced = prefersReducedMotion();
+    var rect = btn.getBoundingClientRect ? btn.getBoundingClientRect() : null;
+    var origWidth = btn.style.minWidth;
+    var origLabel = btn.textContent;
+    var origDisabled = btn.disabled;
+    if (rect && rect.width > 0) {
+      btn.style.minWidth = Math.ceil(rect.width) + "px";
+    }
+    btn.setAttribute("data-caliber-phase", "pressing");
+    btn.disabled = true;
+
+    function finish(phaseName, phaseLabel) {
+      if (!btn.isConnected) {
+        return Promise.resolve();
+      }
+      btn.setAttribute("data-caliber-phase", phaseName);
+      if (phaseLabel) btn.textContent = phaseLabel;
+      var holdMs = reduced ? 0 : 180;
+      return new Promise(function (resolve) {
+        window.setTimeout(function () {
+          if (btn.isConnected) {
+            btn.removeAttribute("data-caliber-phase");
+            btn.textContent = origLabel;
+            btn.disabled = origDisabled;
+            btn.style.minWidth = origWidth;
+          }
+          resolve();
+        }, holdMs);
+      });
+    }
+
+    var pressMs = reduced ? 0 : 40;
+    return new Promise(function (resolve) {
+      window.setTimeout(resolve, pressMs);
+    }).then(function () {
+      if (btn.isConnected) {
+        btn.setAttribute("data-caliber-phase", "pending");
+        if (pendingLabel) btn.textContent = pendingLabel;
+      }
+      return Promise.resolve().then(taskFn);
+    }).then(function (result) {
+      if (isActionResultFailed(result)) {
+        var errCode = (result && result.data && result.data.error_code)
+          ? String(result.data.error_code)
+          : "error";
+        showBanner("Action failed: " + errCode);
+        return finish("error", "Failed").then(function () { return result; });
+      }
+      return finish("settled", settledLabel).then(function () { return result; });
+    }, function () {
+      showBanner("Action failed. Please try again.");
+      return finish("error", "Failed");
+    });
+  }
+
+  function clearCanvas(message) {
+    state.frameGen += 1;
+    var canvas = el("remote-canvas");
+    if (canvas) {
+      var ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+    }
+    var empty = el("canvas-empty");
+    if (empty) {
+      empty.textContent = message || "Select a fleet device and choose View & Remote Control.";
+      empty.classList.remove("hidden");
+    }
+  }
+
   function renderDevices(devices) {
     var list = el("device-list");
     if (!list) return;
@@ -1937,8 +2128,8 @@ def render_js() -> str:
       name.className = "device-name";
       name.textContent = dev.nickname || dev.device_id;
       var pill = document.createElement("span");
-      pill.className = dev.online ? "calm-pill" : "calm-pill warn";
-      pill.textContent = dev.online ? "Online" : "Offline";
+      pill.className = dev.online ? "calm-pill tabular" : "calm-pill warn tabular";
+      pill.textContent = formatOfflineAgo(dev);
       head.appendChild(name);
       head.appendChild(pill);
       card.appendChild(head);
@@ -1961,7 +2152,9 @@ def render_js() -> str:
       viewBtn.className = "btn btn-primary btn-sm";
       viewBtn.textContent = "View & Remote Control";
       viewBtn.addEventListener("click", function () {
-        startControl(dev.device_id, dev.nickname || dev.device_id);
+        caliberAsyncAction(viewBtn, "Connecting...", "Live", function () {
+          return startControl(dev.device_id, dev.nickname || dev.device_id);
+        });
       });
       actions.appendChild(viewBtn);
 
@@ -2003,8 +2196,16 @@ def render_js() -> str:
       toggleBtn.textContent = dev.online ? "Disconnect" : "Reconnect";
       toggleBtn.addEventListener("click", function () {
         var ep = dev.online ? "/api/devices/disconnect" : "/api/devices/reconnect";
-        apiFetch(ep, "POST", { device_id: dev.device_id })
-          .then(function () { loadDevices(); });
+        var pend = dev.online ? "Disconnecting..." : "Reconnecting...";
+        var done = dev.online ? "Offline" : "Online";
+        caliberAsyncAction(toggleBtn, pend, done, function () {
+          return apiFetch(ep, "POST", { device_id: dev.device_id }).then(function (res) {
+            if (!res.ok || !res.data || !res.data.ok) {
+              return res;
+            }
+            return loadDevices().then(function () { return res; });
+          });
+        });
       });
       actions.appendChild(toggleBtn);
 
@@ -2019,12 +2220,13 @@ def render_js() -> str:
       if (res.ok && res.data && res.data.ok) {
         renderDevices(res.data.devices || []);
       }
+      return res;
     });
   }
 
   function loadDoctor() {
     return apiFetch("/api/doctor", "GET").then(function (res) {
-      if (!res.ok || !res.data || !res.data.ok) return;
+      if (!res.ok || !res.data || !res.data.ok) return res;
       var d = res.data;
       state.lastDoctor = d;
       if (el("doc-rss")) el("doc-rss").textContent = String(d.daemon_rss_mib || 0) + " MiB";
@@ -2039,6 +2241,7 @@ def render_js() -> str:
       }
       if (el("doc-epoch")) el("doc-epoch").textContent = String(d.active_session_epoch || 0);
       if (el("doc-fps")) el("doc-fps").textContent = String(d.fps || state.lastFps || 0);
+      return res;
     });
   }
 
@@ -2046,9 +2249,12 @@ def render_js() -> str:
     state.activeDeviceId = deviceId;
     var title = el("viewer-title");
     if (title) title.textContent = "Remote Viewer: " + label;
-    apiFetch("/api/stream/start", "POST", { device_id: deviceId, display_index: state.displayIndex })
-      .then(function () {
-        loadDoctor();
+    return apiFetch("/api/stream/start", "POST", { device_id: deviceId, display_index: state.displayIndex })
+      .then(function (res) {
+        if (!res.ok || !res.data || !res.data.ok) {
+          return res;
+        }
+        return loadDoctor().then(function () { return res; });
       });
   }
 
@@ -2056,13 +2262,15 @@ def render_js() -> str:
     state.activeDeviceId = null;
     var title = el("viewer-title");
     if (title) title.textContent = "Remote Viewer";
-    var empty = el("canvas-empty");
-    if (empty) empty.classList.remove("hidden");
-    apiFetch("/api/stream/stop", "POST", {}).then(function () {
+    clearCanvas("Select a fleet device and choose View & Remote Control.");
+    return apiFetch("/api/stream/stop", "POST", {}).then(function (res) {
       if (state.ws && state.ws.readyState === WebSocket.OPEN) {
         state.ws.send(JSON.stringify({ type: "stream.stop" }));
       }
-      loadDoctor();
+      if (!res.ok || !res.data || !res.data.ok) {
+        return res;
+      }
+      return loadDoctor().then(function () { return res; });
     });
   }
 
@@ -2075,12 +2283,23 @@ def render_js() -> str:
   function drawFrame(msg) {
     var canvas = el("remote-canvas");
     if (!canvas) return;
+    if (msg && (msg.flag_secure || msg.redacted)) {
+      clearCanvas("Protected screen (FLAG_SECURE) - display redacted");
+      state.lastFps = 0;
+      if (el("metric-fps")) el("metric-fps").textContent = "FLAG_SECURE · 0 FPS";
+      if (el("metric-latency")) el("metric-latency").textContent = "0 ms";
+      if (el("hud-badge")) el("hud-badge").textContent = "FLAG_SECURE · 0 FPS";
+      return;
+    }
     var ctx = canvas.getContext("2d");
     if (!ctx || !msg.data_b64) return;
     var mime = String(msg.mime || "image/png").trim().toLowerCase();
     if (!ALLOWED_IMAGE_MIMES[mime]) return;
+    state.frameGen += 1;
+    var gen = state.frameGen;
     var img = new Image();
     img.onload = function () {
+      if (gen !== state.frameGen) return;
       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
         canvas.width = img.naturalWidth;
         canvas.height = img.naturalHeight;
@@ -2124,6 +2343,7 @@ def render_js() -> str:
       }
     };
     ws.onclose = function () {
+      clearCanvas("Disconnected. Reconnect to resume live view.");
       setConnPill("Disconnected", "warn");
     };
     ws.onerror = function () {
@@ -2252,11 +2472,17 @@ def render_js() -> str:
         applyTheme(state.theme === "dark" ? "light" : "dark");
       });
     }
-    if (el("refresh-devices-btn")) {
-      el("refresh-devices-btn").addEventListener("click", loadDevices);
+    var refreshDevicesBtn = el("refresh-devices-btn");
+    if (refreshDevicesBtn) {
+      refreshDevicesBtn.addEventListener("click", function () {
+        caliberAsyncAction(refreshDevicesBtn, "Refreshing...", "Updated", loadDevices);
+      });
     }
-    if (el("refresh-doctor-btn")) {
-      el("refresh-doctor-btn").addEventListener("click", loadDoctor);
+    var refreshDoctorBtn = el("refresh-doctor-btn");
+    if (refreshDoctorBtn) {
+      refreshDoctorBtn.addEventListener("click", function () {
+        caliberAsyncAction(refreshDoctorBtn, "Checking...", "Checked", loadDoctor);
+      });
     }
     if (el("auth-banner-close")) {
       el("auth-banner-close").addEventListener("click", function () {
@@ -2334,8 +2560,11 @@ def render_js() -> str:
         sendInputEvent({ kind: "monitor_switch", display_index: state.displayIndex });
       });
     }
-    if (el("stop-control-btn")) {
-      el("stop-control-btn").addEventListener("click", stopControl);
+    var stopCtrlBtn = el("stop-control-btn");
+    if (stopCtrlBtn) {
+      stopCtrlBtn.addEventListener("click", function () {
+        caliberAsyncAction(stopCtrlBtn, "Stopping...", "Released", stopControl);
+      });
     }
     var pairForm = el("pair-form");
     if (pairForm) {
@@ -2882,6 +3111,8 @@ class DesktopCompanionServer:
         self._frame_lock = threading.Lock()
         self._frames: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_FRAME_BUFFER)
         self._frame_count = 0
+        self._frame_gen = 0
+        self._last_cached_frame_gen = 0
         self._last_fps = 0.0
         self._last_frame_ts = 0.0
         self._active_device_id: str | None = None
@@ -2984,8 +3215,16 @@ class DesktopCompanionServer:
     def start_stream(self, device_id: str, *, display_index: int = 0) -> dict[str, Any]:
         res = self.backend.start_stream(device_id, display_index=display_index)
         if res.get("ok"):
-            self._active_device_id = _validate_device_id(device_id)
+            clean_id = _validate_device_id(device_id)
+            prev_id = self._active_device_id
+            self._active_device_id = clean_id
             self._streaming = True
+            if prev_id != clean_id:
+                with self._frame_lock:
+                    self._frames.clear()
+                    self._frame_gen += 1
+                    self._last_cached_frame_gen = 0
+                    self._last_fps = 0.0
             self.broadcast_event({"type": "stream.status", **res})
         return res
 
@@ -2994,6 +3233,11 @@ class DesktopCompanionServer:
         if res.get("ok"):
             self._active_device_id = None
             self._streaming = False
+            with self._frame_lock:
+                self._frames.clear()
+                self._frame_gen += 1
+                self._last_cached_frame_gen = 0
+                self._last_fps = 0.0
             self.broadcast_event({"type": "stream.status", **res})
         return res
 
@@ -3002,15 +3246,21 @@ class DesktopCompanionServer:
         now = time.monotonic()
         with self._frame_lock:
             self._frame_count += 1
+            self._frame_gen += 1
+            gen = self._frame_gen
             if clean["seq"] == 0:
                 clean["seq"] = self._frame_count
-            if clean["fps"] <= 0.0 and self._last_frame_ts > 0.0:
+            if clean["flag_secure"]:
+                clean["fps"] = 0.0
+                self._frames.clear()
+            elif clean["fps"] <= 0.0 and self._last_frame_ts > 0.0:
                 dt = max(1e-3, now - self._last_frame_ts)
                 clean["fps"] = round(min(120.0, 1.0 / dt), 2)
             self._last_frame_ts = now
             self._last_fps = float(clean["fps"])
             self._frames.append(clean)
-        return self.broadcast_event(clean)
+            self._last_cached_frame_gen = gen
+        return self.broadcast_event(clean, frame_gen=gen)
 
     def broadcast_fleet(self) -> int:
         try:
@@ -3019,13 +3269,13 @@ class DesktopCompanionServer:
             return 0
         return self.broadcast_event({"type": "fleet.update", "devices": devices})
 
-    def broadcast_event(self, doc: dict[str, Any]) -> int:
+    def broadcast_event(self, doc: dict[str, Any], *, frame_gen: int | None = None) -> int:
         with self._ws_lock:
             clients = list(self._ws_clients)
         sent = 0
         dead: list[_WsClient] = []
         for client in clients:
-            if client.send_json(doc):
+            if client.send_json(doc, frame_gen=frame_gen):
                 sent += 1
             else:
                 dead.append(client)
@@ -3078,8 +3328,9 @@ class DesktopCompanionServer:
         try:
             with self._frame_lock:
                 recent = list(self._frames)[-1:] if self._frames else []
+                recent_gen = self._last_cached_frame_gen if recent else 0
             for frame in recent:
-                if not client.send_json(frame):
+                if not client.send_json(frame, frame_gen=recent_gen):
                     return
             while True:
                 try:

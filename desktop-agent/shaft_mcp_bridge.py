@@ -4887,7 +4887,10 @@ class ScopedCliRunner:
             try:
                 import ctypes
 
-                ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(job_handle)
+                close_handle = ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle
+                close_handle.argtypes = [ctypes.c_void_p]
+                close_handle.restype = ctypes.c_int
+                close_handle(job_handle)
                 proc._chaos_job = None
             except Exception:
                 pass
@@ -5152,10 +5155,10 @@ class ScopedCliRunner:
         total_bytes = scrubbed_bytes + discarded_prefix_bytes + extra_bytes
         is_truncated = cap_exceeded or truncated_before_scrub or (len(scrubbed_window) > max_chars)
 
-        # If input was cut at window_chars and earlier redactions shrank scrubbed_window heavily,
-        # keep a tail guard so a partial secret split across window_chars cannot shift into [:max_chars].
+        # If input was cut at window_chars or pipe cap and earlier redactions shrank scrubbed_window,
+        # keep a tail guard so a partial secret split across the cut boundary cannot shift into [:max_chars].
         eff_limit = max_chars
-        if truncated_before_scrub and not pem_tail_redacted:
+        if (truncated_before_scrub or cap_exceeded) and not pem_tail_redacted:
             secret_max = max((len(v) for v in secret_values.values()), default=0)
             tail_guard = min(tail_overlap, max(512, secret_max))
             eff_limit = min(max_chars, max(0, len(scrubbed_window) - tail_guard))
