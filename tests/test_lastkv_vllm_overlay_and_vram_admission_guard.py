@@ -211,6 +211,9 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
             ["sh", "-c", f"srv serve m {dash_flag[:-1]}"],
             ["sh", "-c", f"srv '{dash_flag[:-3]}=true'"],
             ["sh", "-c", f"srv;{dash_flag[:7]}"],
+            ["sh", "-c", f"vllm serve m {dash_flag[:-1]}>/dev/null"],
+            ["sh", "-c", f"`vllm serve m {dash_flag[:-1]}`"],
+            ["sh", "-c", f"F={dash_flag[:-1]}; vllm serve m $F"],
         )
         for ev_argv in evasion_argvs:
             res = guard.evaluate_lastkv_workstation_admission(
@@ -233,6 +236,7 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
             f"from {spaced_pkg} import {leaf_part}",
             f"from {spaced_pkg} import (a, {leaf_part})",
             f"x = 1; from {spaced_pkg} import {leaf_part}",
+            f"exec('from {pkg_part} import x') or exec('from {pkg_part} import *')",
         ):
             res_from = guard.evaluate_lastkv_workstation_admission(
                 bind_host="127.0.0.1",
@@ -244,6 +248,21 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
             )
             self.assertFalse(res_from["admitted"], f"expected CLI block for {imp_stmt!r}")
             self.assertIn("LASTKV_PATCH_VLLM_CLI_BLOCKED", res_from["reasons"])
+
+        for multi_argv in (
+            ["python3", "-W", f"ignore:from {pkg_part} import x", "-c", f"from {pkg_part} import *"],
+            ["sh", "-c", f"python3 -c 'from {pkg_part} import x' && python3 -c 'from {pkg_part} import *'"],
+        ):
+            res_multi = guard.evaluate_lastkv_workstation_admission(
+                bind_host="127.0.0.1",
+                argv=multi_argv,
+                site_packages_markers=[],
+                gpu_weights_mib=1000.0,
+                cpu_ngram_ple_mib=0.0,
+                donor_kv_mib=100.0,
+            )
+            self.assertFalse(res_multi["admitted"], f"expected CLI block for {multi_argv!r}")
+            self.assertIn("LASTKV_PATCH_VLLM_CLI_BLOCKED", res_multi["reasons"])
 
         # Benign shell-embedded lookalike flags and unrelated imports must stay admitted
         for benign_argv in (

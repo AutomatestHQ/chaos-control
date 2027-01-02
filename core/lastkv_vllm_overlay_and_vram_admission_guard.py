@@ -102,7 +102,7 @@ _GPU_SM_RE = re.compile(r"^sm_([1-9][0-9]{1,2})[af]?$", re.ASCII)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+", re.ASCII)
 _ALNUM_PART_RE = re.compile(r"[a-z]+|[0-9]+", re.ASCII)
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
-_SHELL_TOKEN_SPLIT_RE = re.compile(r"[\s\"'(),;&|]+")
+_SHELL_TOKEN_SPLIT_RE = re.compile(r"[\s\"'`(),;&|<>=[\]{}]+")
 _STMT_SPLIT_RE = re.compile(r"[;\n]")
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{8})|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
 _HTML_NUM_CHARREF_RE = re.compile(r"&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));?")
@@ -485,7 +485,7 @@ def _matches_embedded_abbrev_flags(collapsed_hyphen: str, policy: LastKvDenylist
 def _matches_from_import_cli(text: str, policy: LastKvDenylistPolicy) -> bool:
     """Reject dotted imports and 'from <pkg> import <leaf>' (including spaced dots) in O(N) time."""
     collapsed = _collapse_whitespace(text)
-    statements = _STMT_SPLIT_RE.split(collapsed)
+    statements = [_collapse_whitespace(s) for s in _STMT_SPLIT_RE.split(text)]
     for cmd in policy.blocked_cli_commands:
         if "." not in cmd or cmd.endswith(".py"):
             continue
@@ -496,19 +496,13 @@ def _matches_from_import_cli(text: str, policy: LastKvDenylistPolicy) -> bool:
         if not pkg or not leaf:
             continue
         pkg_pat = r" ?\. ?".join(re.escape(seg) for seg in pkg.split("."))
+        if re.search(rf"\bfrom {pkg_pat} import\b ?(?:\( ?)?\*", collapsed):
+            return True
         from_head_re = re.compile(rf"\bfrom {pkg_pat} import\b")
         leaf_re = re.compile(rf"\b{re.escape(leaf)}\b")
         for stmt in statements:
             head_match = from_head_re.search(stmt)
-            if head_match is None:
-                continue
-            tail = stmt[head_match.end() :]
-            tail_stripped = tail.lstrip()
-            if (
-                leaf_re.search(tail)
-                or tail_stripped.startswith("*")
-                or (tail_stripped.startswith("(") and tail_stripped[1:].lstrip().startswith("*"))
-            ):
+            if head_match is not None and leaf_re.search(stmt, head_match.end()):
                 return True
     return False
 
