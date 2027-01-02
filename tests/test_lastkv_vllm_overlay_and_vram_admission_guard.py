@@ -139,8 +139,22 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
         self.assertFalse(res_depth["admitted"])
         self.assertIn("EXCESSIVE_ENCODING_DEPTH_BLOCKED", res_depth["reasons"])
 
-        # Unicode Cf / U+034F / Cc injection in argv & markers
-        for bad_tok in ("srv\u034f", "srv\u200b", "srv\x07", "srv%00"):
+        # Raw & encoded NUL / Cf / bidi / surrogate / U+034F / Cc injection (R1 P1-1 regressions)
+        for bad_tok in (
+            "srv\u034f",
+            "srv\u200b",
+            "srv\x07",
+            "srv%00",
+            "srv%2500",
+            "srv\\x00",
+            "srv\\u0000",
+            "srv%e2%80%8b",
+            "srv\\u202e",
+            "srv&#0;",
+            "srv&#000000000;",
+            "srv&#x200b;",
+            "srv%c0%80",
+        ):
             res_cf = guard.evaluate_lastkv_workstation_admission(
                 bind_host="127.0.0.1",
                 argv=[bad_tok],
@@ -149,9 +163,74 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
                 cpu_ngram_ple_mib=0.0,
                 donor_kv_mib=100.0,
             )
-            self.assertFalse(res_cf["admitted"])
+            self.assertFalse(res_cf["admitted"], f"expected block for {bad_tok!r}")
             self.assertIn("OBFUSCATED_ARGV_ENTRY_BLOCKED", res_cf["reasons"])
             self.assertIn("OBFUSCATED_SITE_PACKAGES_MARKER", res_cf["reasons"])
+
+        res_mid_nul = guard.evaluate_lastkv_workstation_admission(
+            bind_host="127.0.0.1",
+            argv=["server"],
+            site_packages_markers=[],
+            gpu_weights_mib=1000.0,
+            cpu_ngram_ple_mib=0.0,
+            donor_kv_mib=100.0,
+            model_id="Org/Model&#0;",
+        )
+        self.assertFalse(res_mid_nul["admitted"])
+        self.assertIn("INVALID_MODEL_ID", res_mid_nul["reasons"])
+
+        res_lic_cf = guard.evaluate_lastkv_workstation_admission(
+            bind_host="127.0.0.1",
+            argv=["server"],
+            site_packages_markers=[],
+            gpu_weights_mib=1000.0,
+            cpu_ngram_ple_mib=0.0,
+            donor_kv_mib=100.0,
+            spdx_license="MIT&#x200b;",
+        )
+        self.assertFalse(res_lic_cf["admitted"])
+        self.assertIn("BLOCKED_LICENSE_MALFORMED", res_lic_cf["reasons"])
+
+    def test_blocks_argv_kv_json_yaml_abbrev_and_from_import_evasion(self) -> None:
+        kv_flag = next(f for f in sorted(self.policy.blocked_flags) if f.endswith("=true"))
+        key_part = kv_flag.split("=", 1)[0]
+        dash_flag = next(f for f in sorted(self.policy.blocked_flags) if f.startswith("--") and "-" in f[2:])
+        dotted_cli = next(c for c in sorted(self.policy.blocked_cli_commands) if "." in c and not c.endswith(".py"))
+        pkg_part, leaf_part = dotted_cli.rsplit(".", 1)
+
+        evasion_argvs = (
+            ["python3", "-c", f"fn({key_part} = True)"],
+            ["srv", "--cfg", json.dumps({key_part: True})],
+            ["srv", f"{key_part}: true"],
+            ["srv", key_part, "=", "true"],
+            ["srv", key_part, "true"],
+            ["srv", dash_flag[:-1]],
+            ["srv", dash_flag[:7]],
+            ["srv", f"{dash_flag[:-3]}=true"],
+        )
+        for ev_argv in evasion_argvs:
+            res = guard.evaluate_lastkv_workstation_admission(
+                bind_host="127.0.0.1",
+                argv=ev_argv,
+                site_packages_markers=[],
+                gpu_weights_mib=1000.0,
+                cpu_ngram_ple_mib=0.0,
+                donor_kv_mib=100.0,
+            )
+            self.assertFalse(res["admitted"], f"expected flag block for {ev_argv!r}")
+            self.assertIn("TRUST_REMOTE_CODE_BLOCKED", res["reasons"])
+
+        for imp_stmt in (f"from {pkg_part} import {leaf_part}", f"from {pkg_part} import *"):
+            res_from = guard.evaluate_lastkv_workstation_admission(
+                bind_host="127.0.0.1",
+                argv=["python3", "-c", imp_stmt],
+                site_packages_markers=[],
+                gpu_weights_mib=1000.0,
+                cpu_ngram_ple_mib=0.0,
+                donor_kv_mib=100.0,
+            )
+            self.assertFalse(res_from["admitted"], f"expected CLI block for {imp_stmt!r}")
+            self.assertIn("LASTKV_PATCH_VLLM_CLI_BLOCKED", res_from["reasons"])
 
     def test_blocks_fp8_on_sm86_and_non_loopback(self) -> None:
         res = guard.evaluate_lastkv_workstation_admission(
@@ -194,6 +273,21 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
         self.assertFalse(res_bad_sm["admitted"])
         self.assertTrue(any("INVALID_GPU_SM" in r for r in res_bad_sm["reasons"]))
         self.assertTrue(any("UNSUPPORTED_KV_DTYPE" in r for r in res_bad_sm["reasons"]))
+
+        # Oversized gpu_sm / kv_dtype rejected before regex scan (R1 P2-2)
+        res_oversized = guard.evaluate_lastkv_workstation_admission(
+            bind_host="127.0.0.1",
+            argv=["server"],
+            site_packages_markers=[],
+            gpu_weights_mib=1000.0,
+            cpu_ngram_ple_mib=0.0,
+            donor_kv_mib=100.0,
+            gpu_sm="sm_" + "8" * 500,
+            kv_dtype="bf" + "1" * 500,
+        )
+        self.assertFalse(res_oversized["admitted"])
+        self.assertIn("INVALID_GPU_SM", res_oversized["reasons"])
+        self.assertIn("UNSUPPORTED_KV_DTYPE:invalid", res_oversized["reasons"])
 
         # sm_90 allows fp8, still blocks nvfp4
         res_sm90_fp8 = guard.evaluate_lastkv_workstation_admission(
@@ -283,13 +377,46 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
         self.assertFalse(res_m["admitted"])
         self.assertTrue(any("BLOCKED_MODEL_QUARANTINED" in r for r in res_m["reasons"]))
 
-        # Non-alnum SPDX delimiters, space-separated license names, and empty/obfuscated licenses
+        # Separator-collapsed model variant also quarantined
+        collapsed_model = blocked_model.replace("-", "")
+        res_m_col = guard.evaluate_lastkv_workstation_admission(
+            bind_host="127.0.0.1",
+            argv=["server"],
+            site_packages_markers=[],
+            gpu_weights_mib=1000.0,
+            cpu_ngram_ple_mib=0.0,
+            donor_kv_mib=100.0,
+            model_id=collapsed_model,
+        )
+        self.assertFalse(res_m_col["admitted"])
+        self.assertTrue(any("BLOCKED_MODEL_QUARANTINED" in r for r in res_m_col["reasons"]))
+
+        # Post-decode empty model_id fails closed (R1 P2-2)
+        res_empty_mid = guard.evaluate_lastkv_workstation_admission(
+            bind_host="127.0.0.1",
+            argv=["server"],
+            site_packages_markers=[],
+            gpu_weights_mib=1000.0,
+            cpu_ngram_ple_mib=0.0,
+            donor_kv_mib=100.0,
+            model_id="%20",
+        )
+        self.assertFalse(res_empty_mid["admitted"])
+        self.assertIn("INVALID_MODEL_ID", res_empty_mid["reasons"])
+
+        # Non-alnum SPDX delimiters, version-concatenation variants (R1 P2-1), and empty/obfuscated licenses
         blocked_lic = sorted(self.policy.blocked_licenses)[0]
         for lic_expr in (
             f"MIT/{blocked_lic}",
             f"MIT; {blocked_lic.upper()}",
             f"MIT OR ({blocked_lic.replace('-', '_')})",
             "MiniMax H3 Community License Agreement",
+            "MiniMaxH3",
+            "DL3DV10K",
+            "VGG-19",
+            "CC-BY-NC4.0",
+            "CC-BY-SA4.0",
+            "GPL3",
             "MIT+GPLv3",
             "",
             "MIT\u034f",
@@ -335,6 +462,21 @@ class TestLastKvWorkstationGuard(unittest.TestCase):
             )
             self.assertFalse(res_missing["admitted"])
             self.assertTrue(any("DENYLIST_POLICY_FAILED_CLOSED" in r for r in res_missing["reasons"]))
+
+            # 1b. Invalid non-str/Path types fail closed instead of raising TypeError (R1 P2-2)
+            for bad_path in (b"foo.json", 123):
+                res_bad_p = guard.evaluate_lastkv_workstation_admission(
+                    bind_host="127.0.0.1",
+                    argv=["server"],
+                    site_packages_markers=[],
+                    gpu_weights_mib=1000.0,
+                    cpu_ngram_ple_mib=0.0,
+                    donor_kv_mib=100.0,
+                    denylist_path=bad_path,  # type: ignore[arg-type]
+                    denylist_allowed_root=root,
+                )
+                self.assertFalse(res_bad_p["admitted"])
+                self.assertIn("DENYLIST_POLICY_FAILED_CLOSED:POLICY_INVALID_PATH", res_bad_p["reasons"])
 
             # 2. Tampered digest
             valid_payload = json.loads(guard.DEFAULT_DENYLIST_PATH.read_text(encoding="utf-8"))

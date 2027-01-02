@@ -16,6 +16,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import hmac
+import html
 import json
 import math
 import os
@@ -27,16 +28,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from core._ctl3_hardening import (
     MAX_DECODE_CHARS,
+    MAX_DECODE_ROUNDS,
     assert_confined_regular_file,
-    decode_fixed_point,
     has_cf_or_control_char,
     has_raw_traversal_segment,
     strict_float,
     strict_int,
-    strip_cf_and_bidi,
 )
 from core.version import APP_VERSION, APP_VERSION_CODE
 
@@ -59,6 +60,7 @@ MAX_MARKER_ITEMS: int = 1024
 MAX_TOKEN_LEN: int = 4096
 MAX_METADATA_LEN: int = 256
 MAX_REASON_TOKEN_LEN: int = 128
+MIN_ABBREV_FLAG_LEN: int = 7
 
 TAMPERED_SITE_PACKAGES_SUFFIXES: tuple[str, ...] = (".orig_before_lastkv",)
 TAMPERED_SITE_PACKAGES_FILES: tuple[str, ...] = (".lastkv_patch_manifest.json",)
@@ -98,6 +100,9 @@ _POLICY_TOKEN_RE = re.compile(r"^[A-Za-z0-9_:-][A-Za-z0-9._/:=@+-]{0,127}$", re.
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _GPU_SM_RE = re.compile(r"^sm_([1-9][0-9]{1,2})[af]?$", re.ASCII)
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+", re.ASCII)
+_ALNUM_PART_RE = re.compile(r"[a-z]+|[0-9]+", re.ASCII)
+_BACKSLASH_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{8})|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+_HTML_NUM_CHARREF_RE = re.compile(r"&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));?")
 _INVISIBLE_FILLER_RE = re.compile(
     r"[\u034f\u115f\u1160\u17b4\u17b5\u180e\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]"
 )
@@ -136,26 +141,114 @@ def _has_obfuscation_or_control(text: str) -> bool:
     return "%00" in text.lower()
 
 
+def _check_html_charrefs_strict(text: str) -> None:
+    for m in _HTML_NUM_CHARREF_RE.finditer(text):
+        hex_part, dec_part = m.group(1), m.group(2)
+        raw_digits = hex_part if hex_part is not None else dec_part
+        stripped = raw_digits.lstrip("0")
+        if not stripped or len(stripped) > 8:
+            raise ValueError("forbidden numeric HTML character reference")
+        cp = int(stripped, 16) if hex_part is not None else int(stripped, 10)
+        if cp < 0x20 or cp == 0x7F or 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
+            raise ValueError("forbidden numeric HTML character reference")
+
+
+def _decode_backslash_escapes_strict(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        hex_val = match.group(1) or match.group(2) or match.group(3)
+        if not hex_val:
+            return match.group(0)
+        cp = int(hex_val, 16)
+        if cp == 0 or cp < 0x20 or cp == 0x7F or 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
+            raise ValueError("forbidden backslash escape codepoint")
+        return chr(cp)
+
+    return _BACKSLASH_ESCAPE_RE.sub(_repl, text)
+
+
+def _decode_one_round_strict(cur: str) -> str:
+    if _has_obfuscation_or_control(cur):
+        raise ValueError("obfuscation or control character rejected")
+    _check_html_charrefs_strict(cur)
+    nxt = html.unescape(cur)
+    if _has_obfuscation_or_control(nxt):
+        raise ValueError("obfuscation or control character after html unescape")
+    try:
+        nxt = unquote(nxt, errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid percent-encoded utf-8 sequence") from exc
+    if _has_obfuscation_or_control(nxt):
+        raise ValueError("obfuscation or control character after percent decode")
+    nxt = _decode_backslash_escapes_strict(nxt)
+    if _has_obfuscation_or_control(nxt):
+        raise ValueError("obfuscation or control character after escape decode")
+    nxt = unicodedata.normalize("NFKC", nxt)
+    if len(nxt) > MAX_DECODE_CHARS:
+        raise ValueError("decoded input exceeds MAX_DECODE_CHARS")
+    if _has_obfuscation_or_control(nxt):
+        raise ValueError("obfuscation or control character after NFKC")
+    return nxt
+
+
 def _decode_strict_fixed_point(text: str) -> str:
+    """Iteratively decode HTML/percent/backslash escapes + NFKC without silently stripping controls."""
     if len(text) > MAX_DECODE_CHARS:
         raise ValueError("input exceeds MAX_DECODE_CHARS")
-    if "%00" in text.lower():
-        raise ValueError("NUL percent-encoding rejected")
-    decoded = decode_fixed_point(text)
-    if decode_fixed_point(decoded, max_rounds=1) != decoded:
+    cur = text
+    for _ in range(MAX_DECODE_ROUNDS):
+        nxt = _decode_one_round_strict(cur)
+        if nxt == cur:
+            return cur
+        cur = nxt
+    if _decode_one_round_strict(cur) != cur:
         raise ValueError("excessive nested encoding rejected")
-    if _has_obfuscation_or_control(decoded):
-        raise ValueError("obfuscation or control character after decode")
-    cleaned, _, _ = strip_cf_and_bidi(decoded)
-    return _INVISIBLE_FILLER_RE.sub("", unicodedata.normalize("NFKC", cleaned))
+    return cur
 
 
 def _sanitize_reason_token(raw: object) -> str:
-    text = str(raw)
-    cleaned = "".join(ch if (0x20 <= ord(ch) < 0x7F) else "?" for ch in text)
-    if len(cleaned) > MAX_REASON_TOKEN_LEN:
-        return cleaned[:MAX_REASON_TOKEN_LEN] + "..."
-    return cleaned
+    if isinstance(raw, str):
+        text = raw
+    elif isinstance(raw, (int, float, bool)) or raw is None:
+        text = str(raw)
+    else:
+        text = f"<{type(raw).__name__}>"
+    truncated = len(text) > MAX_REASON_TOKEN_LEN
+    head = text[:MAX_REASON_TOKEN_LEN]
+    cleaned = "".join(ch if (0x20 <= ord(ch) < 0x7F) else "?" for ch in head)
+    return f"{cleaned}..." if truncated else cleaned
+
+
+def _coerce_policy_path(raw: str | Path) -> Path:
+    if isinstance(raw, (bytes, bytearray)) or not isinstance(raw, (str, os.PathLike)):
+        raise DenylistPolicyError("POLICY_INVALID_PATH")
+    try:
+        fs_val = os.fspath(raw)
+    except TypeError as exc:
+        raise DenylistPolicyError("POLICY_INVALID_PATH") from exc
+    if not isinstance(fs_val, str) or not fs_val:
+        raise DenylistPolicyError("POLICY_INVALID_PATH")
+    return Path(fs_val)
+
+
+def _read_fd_bounded(fd: int) -> bytes:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise DenylistPolicyError("POLICY_NOT_REGULAR_FILE")
+    if st.st_size <= 0 or st.st_size > MAX_POLICY_BYTES:
+        raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_POLICY_BYTES:
+            raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
+        chunks.append(chunk)
+    if total <= 0:
+        raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
+    return b"".join(chunks)
 
 
 def _read_confined_policy_bytes(policy_path: Path, allowed_root: Path) -> bytes:
@@ -202,22 +295,7 @@ def _read_confined_policy_bytes(policy_path: Path, allowed_root: Path) -> bytes:
                 os.close(dir_fd)
                 dir_fd = next_fd
             leaf_fd = os.open(rel_parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
-            st = os.fstat(leaf_fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise DenylistPolicyError("POLICY_NOT_REGULAR_FILE")
-            if st.st_size <= 0 or st.st_size > MAX_POLICY_BYTES:
-                raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
-            chunks: list[bytes] = []
-            total = 0
-            while True:
-                chunk = os.read(leaf_fd, 8192)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > MAX_POLICY_BYTES:
-                    raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
-                chunks.append(chunk)
-            return b"".join(chunks)
+            return _read_fd_bounded(leaf_fd)
         except DenylistPolicyError:
             raise
         except OSError as exc:
@@ -233,19 +311,21 @@ def _read_confined_policy_bytes(policy_path: Path, allowed_root: Path) -> bytes:
                 os.close(dir_fd)
 
     # Non-POSIX fallback (e.g. Windows): already verified confined regular non-symlink above.
-    fd = os.open(os.fspath(confined), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    fd: int | None = None
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise DenylistPolicyError("POLICY_NOT_REGULAR_FILE")
-        if st.st_size <= 0 or st.st_size > MAX_POLICY_BYTES:
-            raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
-        data = os.read(fd, MAX_POLICY_BYTES + 1)
-        if not data or len(data) > MAX_POLICY_BYTES:
-            raise DenylistPolicyError("POLICY_SIZE_OUT_OF_BOUNDS")
-        return data
+        fd = os.open(os.fspath(confined), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        return _read_fd_bounded(fd)
+    except DenylistPolicyError:
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise DenylistPolicyError("POLICY_FILE_MISSING") from exc
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise DenylistPolicyError("POLICY_SYMLINK_REJECTED") from exc
+        raise DenylistPolicyError("POLICY_IO_ERROR") from exc
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -284,8 +364,8 @@ def load_denylist_policy(
 ) -> LastKvDenylistPolicy:
     """Load and verify the pure-data LastKV vLLM denylist JSON fail-closed."""
     using_default = denylist_path is None
-    target_path = DEFAULT_DENYLIST_PATH if using_default else Path(denylist_path)
-    root_path = DEFAULT_DENYLIST_PATH.parent if allowed_root is None else Path(allowed_root)
+    target_path = DEFAULT_DENYLIST_PATH if using_default else _coerce_policy_path(denylist_path)
+    root_path = DEFAULT_DENYLIST_PATH.parent if allowed_root is None else _coerce_policy_path(allowed_root)
 
     raw_bytes = _read_confined_policy_bytes(target_path, root_path)
     normalized_bytes = raw_bytes.replace(b"\r\n", b"\n")
@@ -323,15 +403,24 @@ def _normalize_slug(text: str) -> str:
     return _NON_ALNUM_RE.sub("-", text.lower()).strip("-")
 
 
+def _slug_matches_blocked_license(slug: str, blocked_slug: str) -> bool:
+    if not slug or not blocked_slug:
+        return False
+    parts = _ALNUM_PART_RE.findall(blocked_slug)
+    if not parts:
+        return False
+    core_pat = "-?".join(re.escape(p) for p in parts)
+    if blocked_slug in ("gpl", "agpl"):
+        pattern = rf"(?:^|-){core_pat}(?:$|-|v?[0-9]+(?:$|-))"
+    else:
+        pattern = rf"(?:^|-){core_pat}(?:$|-|[0-9])"
+    return bool(re.search(pattern, slug))
+
+
 def _slug_has_boundary_token(slug: str, blocked_slug: str) -> bool:
     if not slug or not blocked_slug:
         return False
-    pattern = rf"(?:^|-){re.escape(blocked_slug)}(?:$|-)"
-    if re.search(pattern, slug):
-        return True
-    if blocked_slug in ("gpl", "agpl"):
-        return bool(re.search(rf"(?:^|-){blocked_slug}v[0-9]+(?:$|-)", slug))
-    return False
+    return bool(re.search(rf"(?:^|-){re.escape(blocked_slug)}(?:$|-)", slug))
 
 
 def _strip_exec_suffix(name: str) -> str:
@@ -339,6 +428,56 @@ def _strip_exec_suffix(name: str) -> str:
         if name.endswith(suf):
             return name[: -len(suf)]
     return name
+
+
+def _matches_kv_flag_expression(text: str, policy: LastKvDenylistPolicy) -> bool:
+    """Detect flexible k=v, JSON, YAML, and whitespace-separated flag assignments from denylist."""
+    for flag in policy.blocked_flags:
+        if "=" not in flag:
+            continue
+        key_part, val_part = flag.split("=", 1)
+        if not key_part or not val_part:
+            continue
+        key_parts = [p for p in re.split(r"[-_]+", key_part) if p]
+        if not key_parts:
+            continue
+        key_pat = "[-_]".join(re.escape(p) for p in key_parts)
+        val_pat = re.escape(val_part)
+        pattern = (
+            rf"(?<![a-z0-9_-])[\"']?(?:--)?{key_pat}[\"']?"
+            rf"\s*(?:[:=]\s*|\s+)[\"']?{val_pat}[\"']?(?![a-z0-9_-])"
+        )
+        if re.search(pattern, text):
+            return True
+    return False
+
+
+def _matches_abbrev_double_dash_flag(hyphen_tok: str, policy: LastKvDenylistPolicy) -> bool:
+    """Reject Python argparse prefix abbreviations (allow_abbrev=True) for blocked '--' flags."""
+    if not hyphen_tok.startswith("--"):
+        return False
+    opt = hyphen_tok.split("=", 1)[0]
+    if len(opt) < MIN_ABBREV_FLAG_LEN:
+        return False
+    for flag in policy.blocked_flags:
+        flag_hyphen = flag.replace("_", "-")
+        if flag_hyphen.startswith("--") and flag_hyphen.startswith(opt):
+            return True
+    return False
+
+
+def _matches_from_import_cli(text: str, policy: LastKvDenylistPolicy) -> bool:
+    """Reject 'from <pkg> import <leaf>' imports of dotted blocked CLI modules."""
+    for cmd in policy.blocked_cli_commands:
+        if "." not in cmd or cmd.endswith(".py"):
+            continue
+        pkg, leaf = cmd.rsplit(".", 1)
+        if not pkg or not leaf:
+            continue
+        pattern = rf"\bfrom\s+{re.escape(pkg)}\s+import\b(?:[^;\n]*\b{re.escape(leaf)}\b|\s*\*)"
+        if re.search(pattern, text):
+            return True
+    return False
 
 
 def _match_blocked_models(norm_text: str, policy: LastKvDenylistPolicy) -> list[str]:
@@ -350,6 +489,10 @@ def _match_blocked_models(norm_text: str, policy: LastKvDenylistPolicy) -> list[
         m_hyphen = model.replace("_", "-")
         m_slug = _normalize_slug(model)
         if model in low or m_hyphen in hyphen or _slug_has_boundary_token(slug, m_slug):
+            matched.append(model)
+            continue
+        parts = _ALNUM_PART_RE.findall(m_slug)
+        if parts and re.search(rf"(?:^|-){'-?'.join(re.escape(p) for p in parts)}(?:$|-)", slug):
             matched.append(model)
     return matched
 
@@ -376,7 +519,7 @@ def _evaluate_spdx_license(spdx_license: str, policy: LastKvDenylistPolicy, reas
         return
     for blocked_lic in sorted(policy.blocked_licenses):
         b_slug = _normalize_slug(blocked_lic)
-        if _slug_has_boundary_token(slug, b_slug):
+        if _slug_matches_blocked_license(slug, b_slug):
             reasons.append(f"BLOCKED_LICENSE_QUARANTINED:{blocked_lic}")
 
 
@@ -494,6 +637,9 @@ def evaluate_lastkv_workstation_admission(
                     flag_blocked = True
                     break
 
+            if not flag_blocked and _matches_abbrev_double_dash_flag(hyphen_tok, policy):
+                flag_blocked = True
+
             for bm in _match_blocked_models(norm_tok, policy):
                 quarantined_models.add(bm)
 
@@ -505,11 +651,15 @@ def evaluate_lastkv_workstation_admission(
                     if cmd in joined_space or cmd.replace("_", "-") in joined_hyphen:
                         cli_blocked = True
                         break
+            if not cli_blocked and _matches_from_import_cli(joined_space, policy):
+                cli_blocked = True
             if not flag_blocked:
                 for flag in policy.blocked_flags:
                     if flag in joined_space or flag.replace("_", "-") in joined_hyphen:
                         flag_blocked = True
                         break
+            if not flag_blocked and _matches_kv_flag_expression(joined_space, policy):
+                flag_blocked = True
 
     if cli_blocked:
         reasons.append("LASTKV_PATCH_VLLM_CLI_BLOCKED")
@@ -531,8 +681,11 @@ def evaluate_lastkv_workstation_admission(
             except ValueError:
                 reasons.append("INVALID_MODEL_ID")
             else:
-                for bm in _match_blocked_models(decoded_model, policy):
-                    quarantined_models.add(bm)
+                if not decoded_model.strip():
+                    reasons.append("INVALID_MODEL_ID")
+                else:
+                    for bm in _match_blocked_models(decoded_model, policy):
+                        quarantined_models.add(bm)
 
     for bm in sorted(quarantined_models):
         reasons.append(f"BLOCKED_MODEL_QUARANTINED:{bm}")
@@ -573,7 +726,7 @@ def evaluate_lastkv_workstation_admission(
     # 7. GPU SM architecture and KV cache dtype gate
     sm_num: int | None = None
     norm_sm = ""
-    if not isinstance(gpu_sm, str) or _has_obfuscation_or_control(gpu_sm):
+    if not isinstance(gpu_sm, str) or len(gpu_sm) > MAX_METADATA_LEN or _has_obfuscation_or_control(gpu_sm):
         reasons.append("INVALID_GPU_SM")
     else:
         norm_sm = gpu_sm.strip().lower()
@@ -583,7 +736,7 @@ def evaluate_lastkv_workstation_admission(
         else:
             sm_num = int(sm_match.group(1))
 
-    if not isinstance(kv_dtype, str) or _has_obfuscation_or_control(kv_dtype):
+    if not isinstance(kv_dtype, str) or len(kv_dtype) > MAX_METADATA_LEN or _has_obfuscation_or_control(kv_dtype):
         reasons.append("UNSUPPORTED_KV_DTYPE:invalid")
     else:
         norm_dtype = kv_dtype.strip().lower()
