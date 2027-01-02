@@ -741,6 +741,122 @@ class TestCrossRepoDagAndIpv4Egress(unittest.TestCase):
         self.assertEqual(len(closed_flag), 1)
         self.assertEqual(fake_srv.allowed, [])
 
+    def test_per_batch_graphql_node_memoization_cuts_multi_edge_dag_calls_over_60_percent(self) -> None:
+        node_repos: dict[str, dict[str, Any]] = {
+            "I_DOC_1595": {"nameWithOwner": "AutomatestHQ/docs", "isArchived": False, "isFork": False},
+        }
+        for idx in range(1, 12):
+            peer_repo = "MohabMohie/chaos-hub" if idx == 9 else f"AutomatestHQ/repo-{idx}"
+            node_repos[f"I_PEER_{idx}"] = {"nameWithOwner": peer_repo, "isArchived": False, "isFork": False}
+
+        gql_calls: list[str] = []
+        inject_mismatch = False
+
+        def batched_transport(method: str, path: str, body: Any, headers: dict[str, str]) -> tuple[int, Any]:
+            if method == "GET" and path == "/repos/AutomatestHQ/docs":
+                return 200, {"archived": False, "fork": False}
+            if method == "POST" and path == "/graphql":
+                q = str((body or {}).get("query") or "")
+                vars_d = (body or {}).get("variables") or {}
+                gql_calls.append(q)
+                if "nodes(ids:$ids)" in q:
+                    req_ids = list(vars_d.get("ids") or ())
+                    if inject_mismatch:
+                        return 200, {"data": {"nodes": [{"id": "I_SWAPPED", "repository": node_repos["I_DOC_1595"]}] * len(req_ids)}}
+                    out_nodes: list[Any] = []
+                    for nid in req_ids:
+                        meta = node_repos.get(str(nid))
+                        out_nodes.append({"id": str(nid), "repository": dict(meta)} if meta else {})
+                    return 200, {"data": {"nodes": out_nodes}}
+                if "node(id:$id)" in q:
+                    meta = node_repos.get(str(vars_d.get("id")))
+                    return 200, {"data": {"node": {"repository": dict(meta)} if meta else {}}}
+                return 200, {"data": {"ok": True}}
+            return 404, {}
+
+        ops: list[dict[str, Any]] = [
+            {"op": "graphql_issue_op", "mutation": "updateIssue", "variables": {"id": "I_DOC_1595", "issueTypeId": "IT_TASK"}},
+        ]
+        for idx in range(1, 12):
+            ops.append(
+                {
+                    "op": "graphql_issue_op",
+                    "mutation": "addBlockedBy",
+                    "variables": {"issueId": "I_DOC_1595", "blockingIssueId": f" I_PEER_{idx} "},
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            broker = gb.GitHubHostBroker(
+                state_dir=td,
+                token_resolver=lambda: "tok_test_value_12345",
+                transport=batched_transport,
+                lease_verifier=lambda _l: True,
+            )
+            res = broker.issue_batch(
+                owner="AutomatestHQ",
+                repo="docs",
+                operations=ops,
+                lease=dict(_lease(allowed_repos=["AutomatestHQ/docs"], allowed_peer_repos=list(gb.DEFAULT_ALLOWED_GITHUB_TARGETS)), max_operations=25),
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(gql_calls), 13)
+            self.assertEqual(sum(1 for q in gql_calls if "nodes(ids:$ids)" in q), 1)
+            self.assertEqual(sum(1 for q in gql_calls if "node(id:$id)" in q), 0)
+
+            inject_mismatch = True
+            gql_calls.clear()
+            fallback_res = broker.issue_batch(
+                owner="AutomatestHQ",
+                repo="docs",
+                operations=[
+                    {"op": "graphql_issue_op", "mutation": "updateIssue", "variables": {"id": "I_DOC_1595", "issueTypeId": "IT_TASK"}},
+                    {"op": "graphql_issue_op", "mutation": "addBlockedBy", "variables": {"issueId": "I_DOC_1595", "blockingIssueId": "I_PEER_1"}},
+                    {"op": "graphql_issue_op", "mutation": "addBlockedBy", "variables": {"issueId": "I_DOC_1595", "blockingIssueId": " I_PEER_2 "}},
+                ],
+                lease=_lease(allowed_repos=["AutomatestHQ/docs"], allowed_peer_repos=list(gb.DEFAULT_ALLOWED_GITHUB_TARGETS)),
+            )
+            inject_mismatch = False
+            self.assertTrue(fallback_res["ok"])
+            self.assertEqual(sum(1 for q in gql_calls if "node(id:$id)" in q), 3)
+
+            with self.assertRaises(gb.GitHubBrokerError) as role_err:
+                broker.issue_batch(
+                    owner="AutomatestHQ",
+                    repo="docs",
+                    operations=[
+                        {"op": "graphql_issue_op", "mutation": "addBlockedBy", "variables": {"issueId": "I_DOC_1595", "blockingIssueId": "I_PEER_1"}},
+                        {"op": "graphql_issue_op", "mutation": "updateIssue", "variables": {"id": "I_PEER_1", "issueTypeId": "IT_TASK"}},
+                    ],
+                    lease=_lease(allowed_repos=["AutomatestHQ/docs"], allowed_peer_repos=list(gb.DEFAULT_ALLOWED_GITHUB_TARGETS)),
+                )
+            self.assertEqual(role_err.exception.code, gb.GITHUB_REPO_NOT_ALLOWLISTED)
+
+            with self.assertRaises(gb.GitHubBrokerError) as non_issue_err:
+                broker.issue_batch(
+                    owner="AutomatestHQ",
+                    repo="docs",
+                    operations=[
+                        {"op": "graphql_issue_op", "mutation": "addBlockedBy", "variables": {"issueId": "I_DOC_1595", "blockingIssueId": "I_PEER_2"}},
+                        {"op": "graphql_issue_op", "mutation": "addBlockedBy", "variables": {"issueId": "I_DOC_1595", "blockingIssueId": "I_PR_NOT_ISSUE"}},
+                    ],
+                    lease=_lease(allowed_repos=["AutomatestHQ/docs"], allowed_peer_repos=list(gb.DEFAULT_ALLOWED_GITHUB_TARGETS)),
+                )
+            self.assertEqual(non_issue_err.exception.code, gb.GITHUB_OPERATION_FORBIDDEN)
+
+            node_repos["I_PEER_1"]["isArchived"] = True
+            with self.assertRaises(gb.GitHubBrokerError) as stale_err:
+                broker.issue_batch(
+                    owner="AutomatestHQ",
+                    repo="docs",
+                    operations=[
+                        {"op": "graphql_issue_op", "mutation": "addBlockedBy", "variables": {"issueId": "I_DOC_1595", "blockingIssueId": "I_PEER_1"}},
+                        {"op": "graphql_issue_op", "mutation": "addBlockedBy", "variables": {"issueId": "I_DOC_1595", "blockingIssueId": "I_PEER_2"}},
+                    ],
+                    lease=_lease(allowed_repos=["AutomatestHQ/docs"], allowed_peer_repos=list(gb.DEFAULT_ALLOWED_GITHUB_TARGETS)),
+                )
+            self.assertEqual(stale_err.exception.code, gb.GITHUB_REPO_NOT_WRITABLE)
+
 
 if __name__ == "__main__":
     unittest.main()

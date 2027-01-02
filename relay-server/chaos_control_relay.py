@@ -7265,6 +7265,7 @@ async def process_drive_queue_once(
         # Single-claim guarantee: rename to DONE_<name> BEFORE downloading or executing.
         await asyncio.to_thread(client.claim_file, access_token, file_id, file_name)
 
+        task_id = _derive_task_id(file_name, {})
         try:
             task_doc = await asyncio.to_thread(client.download_json, access_token, file_id)
             if not isinstance(task_doc, dict):
@@ -7343,6 +7344,43 @@ async def process_drive_queue_once(
                             pass
                         if outer_cancelled:
                             raise
+        except asyncio.CancelledError:
+            cancel_payload = {
+                "task_id": task_id,
+                "status": "error",
+                "error_code": "RELAY_SHUTDOWN_INTERRUPTED",
+                "summary": (
+                    f"Relay worker cancelled (shutdown/SIGTERM) after claiming '{file_name}'; "
+                    "outcome unknown (UNKNOWN_NO_RETRY)."
+                ),
+                "steps_executed": 0,
+                "output": {
+                    "ok": False,
+                    "error_code": "RELAY_SHUTDOWN_INTERRUPTED",
+                    "unknown_outcome_no_retry": True,
+                },
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(
+                        asyncio.to_thread(
+                            client.upload_result,
+                            access_token,
+                            results_folder_id,
+                            task_id,
+                            cancel_payload,
+                        )
+                    ),
+                    timeout=4.0,
+                )
+            except BaseException as upload_exc:
+                print(
+                    f"[drive_task_worker] cancellation receipt upload error for '{file_name}': {upload_exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            raise
         except Exception as exc:
             task_id = _derive_task_id(file_name, {})
             result_payload = {
