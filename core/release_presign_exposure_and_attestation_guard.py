@@ -19,7 +19,11 @@ _EXPOSED_SUFFIXES: tuple[str, ...] = (".map", ".keystore", ".env", ".jks", ".p12
 
 
 def _is_exposed_artifact(raw_path: object) -> bool:
-    norm = str(raw_path or "").strip().replace("\\", "/").lower()
+    if isinstance(raw_path, (bytes, bytearray)):
+        raw_text = raw_path.decode("utf-8", errors="surrogateescape")
+    else:
+        raw_text = str(raw_path or "")
+    norm = raw_text.strip().replace("\\", "/").lower()
     if not norm:
         return False
     if norm.endswith(_EXPOSED_SUFFIXES):

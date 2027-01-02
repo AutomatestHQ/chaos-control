@@ -3368,7 +3368,11 @@ class DesktopCompanionServer:
                     if current_gen > client.last_frame_gen:
                         client.last_frame_gen = current_gen
             for frame in recent:
-                if not client.send_json(frame, frame_gen=recent_gen):
+                if not client.send_json(
+                    frame,
+                    frame_gen=recent_gen,
+                    min_gen_supplier=self._get_min_accepted_frame_gen,
+                ):
                     return
             while True:
                 try:

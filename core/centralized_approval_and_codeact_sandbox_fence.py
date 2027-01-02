@@ -156,7 +156,13 @@ def audit_codeact_and_slm_preflight(
 
     if dict(subprocess_env):
         violations.append("non_empty_subprocess_env")
-    if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0.0 or timeout_s > 60.0:
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0.0
+        or timeout_s > 60.0
+    ):
         violations.append(f"unbounded_timeout:{timeout_s}")
 
     url_ok, url_reason = _parse_loopback_ephemeral_url(slm_url)

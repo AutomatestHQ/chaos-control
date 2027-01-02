@@ -147,6 +147,18 @@ def select_safe_trace_environment(
         or approvals_requested > MAX_APPROVALS
     ):
         raise PermissionError("APPROVAL_BUDGET_EXCEEDED")
+    if (
+        isinstance(projected_vram_mib, bool)
+        or not isinstance(projected_vram_mib, int)
+        or projected_vram_mib < 0
+    ):
+        raise ValueError("VRAM_ESTIMATE_INVALID")
+    if (
+        isinstance(video_frame_count, bool)
+        or not isinstance(video_frame_count, int)
+        or video_frame_count < 0
+    ):
+        raise ValueError("VIDEO_FRAME_COUNT_INVALID")
     if projected_vram_mib > MAX_LOCAL_DGPU_VRAM_MIB:
         raise MemoryError("VRAM_CAP_EXCEEDED")
     if denoise_mode.lower() == "oidn" and video_frame_count > 1:

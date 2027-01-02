@@ -53,4 +53,6 @@ class ActiveClaimKeepaliveGovernor:
     max_hold_idle_s: float = 90.0
 
     def should_hold_container_awake(self, active_claims: int, elapsed_idle_s: float) -> bool:
+        if isinstance(active_claims, bool) or not isinstance(active_claims, int):
+            return False
         return active_claims > 0 and 0.0 <= elapsed_idle_s < self.max_hold_idle_s

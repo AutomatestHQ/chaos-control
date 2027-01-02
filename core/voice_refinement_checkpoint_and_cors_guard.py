@@ -61,7 +61,7 @@ def evaluate_persistent_pin_attempt(
     now_epoch_s: float,
 ) -> tuple[AuthGateDecision, dict[str, float | int]]:
     """Evaluate a 6-digit LAN PIN attempt with persistent lockout across restarts."""
-    failed = int(state.get("failed_attempts", 0))
+    failed = max(0, int(state.get("failed_attempts", 0)))
     locked_until = float(state.get("locked_until_s", 0.0))
     if isinstance(now_epoch_s, bool) or not math.isfinite(now_epoch_s) or not math.isfinite(locked_until):
         return (

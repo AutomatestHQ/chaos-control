@@ -161,6 +161,24 @@ class BloodshotSpkiAndVulkanGuardTests(unittest.TestCase):
                 projected_vram_mib=2000,
                 approvals_requested=1.0,  # type: ignore[arg-type]
             )
+        with self.assertRaises(ValueError):
+            MOD.select_safe_trace_environment(
+                has_nvidia_dgpu=True,
+                has_integrated_igpu=False,
+                moving_instances=False,
+                video_frame_count=1,
+                denoise_mode="off",
+                projected_vram_mib=float("nan"),  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValueError):
+            MOD.select_safe_trace_environment(
+                has_nvidia_dgpu=True,
+                has_integrated_igpu=False,
+                moving_instances=False,
+                video_frame_count=float("nan"),  # type: ignore[arg-type]
+                denoise_mode="oidn",
+                projected_vram_mib=2000,
+            )
 
 
 if __name__ == "__main__":

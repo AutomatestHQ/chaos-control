@@ -42,6 +42,13 @@ class TestReleasePresignExposureAndAttestationGuard(unittest.TestCase):
         self.assertFalse(float_and_str["allow"])
         self.assertEqual(set(float_and_str["reasons"]), {"APPROVALS", "EXPOSED"})
 
+        bytes_exposed = evaluate_presign_mutation_gate("VERIFY", False, b".env", [], 1)  # type: ignore[arg-type]
+        self.assertFalse(bytes_exposed["allow"])
+        self.assertEqual(bytes_exposed["reasons"], ["EXPOSED"])
+        bytes_list_exposed = evaluate_presign_mutation_gate("VERIFY", False, [b"bundle.js.map"], [], 1)
+        self.assertFalse(bytes_list_exposed["allow"])
+        self.assertEqual(bytes_list_exposed["reasons"], ["EXPOSED"])
+
     def test_separates_digest_integrity_from_pinned_spki_auth(self) -> None:
         self.assertEqual(
             verify_pinned_attestation("aa", "AA", "bb", ["cc"]),
