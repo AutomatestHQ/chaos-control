@@ -214,6 +214,12 @@ RUNTIME_PYTHON_FILES = (
     "core/high_friction_gesture_and_undo_lease_guard.py",
     "core/review_artifact_and_optimistic_lease_guard.py",
     "core/blurhash_som_and_approval_microcopy_guard.py",
+    "core/duplex_voice_barge_in_and_egress_guard.py",
+    "core/progressive_playbook_and_tool_rag.py",
+    "core/cmg_tier0_envelope_and_locator_synthesizer.py",
+    "core/fgs_shared_gpu_and_cu132_governor.py",
+    "security/mcp_ui_and_deploy_fence.py",
+    "core/skh_private_4repo_sync_scheduler_and_hook_posture.py",
     "desktop-agent/gpu_arch_quant_admission_gate.py",
     "scripts/release/release_contract.py",
 )
