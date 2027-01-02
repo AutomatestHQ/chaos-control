@@ -105,7 +105,7 @@ def _is_loopback_url(url: str) -> bool:
     if not isinstance(url, str):
         return False
     raw = url.strip()
-    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00", "\t", "\\")):
+    if not raw or any(ch.isspace() or ch in ("\x00", "\\") for ch in raw):
         return False
     try:
         parsed = urlparse(raw)
@@ -150,17 +150,32 @@ def _assert_no_intermediate_symlinks(abs_path: Path) -> None:
 
 
 def validate_tele_track_file(path: str | Path) -> dict[str, Any]:
-    """Validate O_NOFOLLOW regular-file --tele track <= 16 MiB rejecting intermediate symlinks/junctions."""
-    abs_p = Path(os.path.abspath(os.fspath(path)))
+    """Validate O_NOFOLLOW regular-file --tele track <= 16 MiB rejecting raw '..' and intermediate symlinks."""
+    raw_path = os.fspath(path)
+    if not raw_path or "\x00" in raw_path or ".." in re.split(r"[/\\]+", raw_path):
+        raise ValueError("tele track path traversal segment '..' rejected")
+
+    abs_p = Path(os.path.abspath(raw_path))
     _assert_no_intermediate_symlinks(abs_p)
 
     if os.name == "posix" and _O_NOFOLLOW and os.open in os.supports_dir_fd:
-        parent_real = Path(os.path.realpath(abs_p.parent))
+        parts = abs_p.parts
+        if len(parts) < 2:
+            raise ValueError("tele track must be a regular file")
         dir_fd: int | None = None
         leaf_fd: int | None = None
         try:
-            dir_fd = os.open(os.fspath(parent_real), os.O_RDONLY | _O_DIRECTORY)
-            leaf_fd = os.open(abs_p.name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
+            dir_fd = os.open(parts[0], os.O_RDONLY | _O_DIRECTORY)
+            cur = Path(parts[0])
+            for seg in parts[1:-1]:
+                cur = cur / seg
+                seg_flags = os.O_RDONLY | _O_DIRECTORY
+                if not (sys.platform == "darwin" and os.fspath(cur) in _DARWIN_SYSTEM_SYMLINKS):
+                    seg_flags |= _O_NOFOLLOW
+                next_fd = os.open(seg, seg_flags, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            leaf_fd = os.open(parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
             st = os.fstat(leaf_fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError("tele track must be a regular file")

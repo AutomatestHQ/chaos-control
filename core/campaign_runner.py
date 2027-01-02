@@ -74,7 +74,8 @@ _GPU_LEASE_KEYS: frozenset[str] = frozenset({
     "max_threads",
     "gpu_temp_c",
 })
-_GH_PROSE_KEYS: frozenset[str] = frozenset({"operations", "body", "title"})
+_GH_TEXT_KEYS: frozenset[str] = frozenset({"body", "title"})
+_VALID_GH_ISSUE_OPS: frozenset[str] = frozenset({"create_issue", "update_issue", "set_labels", "graphql_issue_op"})
 
 
 def _has_gpu_or_mcp_key(node: dict[str, Any]) -> bool:
@@ -88,11 +89,27 @@ def _has_gpu_or_mcp_key(node: dict[str, Any]) -> bool:
     return False
 
 
-def _strip_pure_github_metadata_prose(node: Any) -> Any:
-    """Exclude pure GitHub metadata/issue-tracker prose from 3D/audio blob flattening.
+def _strip_gh_operation_text(op: Any) -> Any:
+    """Strip only string title/body inside a validated GitHub issue-op dict; preserve all other keys."""
+    if not isinstance(op, dict):
+        return op
+    op_name = op.get("op")
+    if not isinstance(op_name, str) or op_name.strip() not in _VALID_GH_ISSUE_OPS:
+        return op
+    if _has_gpu_or_mcp_key(op):
+        return op
+    return {
+        k: v
+        for k, v in op.items()
+        if not (k in _GH_TEXT_KEYS and isinstance(v, str))
+    }
 
-    Any non-GitHub step, any top-level non-step field, or any GitHub step carrying
-    GPU/model/MCP/exec keys or nested `cmd` anywhere inside it is preserved verbatim.
+
+def _strip_pure_github_metadata_prose(node: Any) -> Any:
+    """Exclude only string title/body inside pure GitHub metadata/issue-op dicts from 3D/audio flattening.
+
+    Every non-prose field (including unknown custom keys like `weights_ref`), any non-GitHub step,
+    or any GitHub step carrying GPU/model/MCP/exec keys or nested `cmd` is preserved verbatim.
     """
     if isinstance(node, (list, tuple, set, frozenset)):
         return [_strip_pure_github_metadata_prose(item) for item in node]
@@ -104,7 +121,15 @@ def _strip_pure_github_metadata_prose(node: Any) -> Any:
         and cmd.strip().lower() in _PURE_GITHUB_META_CMDS
         and not _has_gpu_or_mcp_key(node)
     ):
-        return {k: v for k, v in node.items() if k not in _GH_PROSE_KEYS}
+        cleaned: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in _GH_TEXT_KEYS and isinstance(v, str):
+                continue
+            if k == "operations" and isinstance(v, list):
+                cleaned[k] = [_strip_gh_operation_text(op) for op in v]
+            else:
+                cleaned[k] = v
+        return cleaned
     return {k: _strip_pure_github_metadata_prose(v) for k, v in node.items()}
 
 

@@ -60,11 +60,21 @@ def _is_symlink_or_reparse(path: str | Path) -> bool:
     return stat.S_ISLNK(st.st_mode) or is_reparse
 
 
+def _has_raw_dotdot_or_nul(path_str: str) -> bool:
+    raw = str(path_str or "")
+    if not raw or "\x00" in raw:
+        return True
+    return ".." in re.split(r"[/\\]+", raw)
+
+
 def _check_lexical_containment_and_symlinks(
     target_path: str,
     allowed_root: str,
 ) -> tuple[bool, bool, Path | None, tuple[str, ...]]:
-    """Verify target is lexically under allowed_root (or real_root) with zero intermediate symlinks."""
+    """Verify target has no raw '..' segments and is lexically under allowed_root with zero symlinks."""
+    if _has_raw_dotdot_or_nul(target_path) or _has_raw_dotdot_or_nul(allowed_root):
+        return False, True, None, ()
+
     cand_abs = Path(os.path.abspath(target_path))
     root_abs = Path(os.path.abspath(allowed_root))
     real_root = Path(os.path.realpath(allowed_root))
@@ -199,9 +209,13 @@ def validate_single_file_patch_target(
     if lower_target.endswith(_BLOCKED_PATCH_EXTS) or lower_real.endswith(_BLOCKED_PATCH_EXTS):
         errors.append("header_file_patch_blocked")
 
-    # Inspect only relative path segments under allowed_root so CI homes like /home/runner never false-positive.
+    # Inspect relative path segments under both lexical and resolved allowed_root so CI homes
+    # like /home/runner never false-positive while <symlink>/.. or resolved runner/ paths are blocked.
     if inside_root:
-        rel_parts = [p.lower() for p in lex_parts]
+        real_rel_parts = [p.lower() for p in Path(real_target).relative_to(Path(real_root)).parts]
+        rel_parts = [p.lower() for p in lex_parts] + real_rel_parts
+    elif common == real_root and real_target != real_root:
+        rel_parts = [p.lower() for p in Path(real_target).relative_to(Path(real_root)).parts]
     else:
         rel_parts = [p for p in lower_target.split("/") if p]
     if "runner" in rel_parts:

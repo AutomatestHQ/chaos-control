@@ -88,6 +88,7 @@ _FILENAME_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
 _FILENAME_SUFFIX_RE = re.compile(r"^(?:\.(?:txt|json|patch|log|tmp|bin|xml|png|jpg|jpeg|csv|bak)\b|-[A-Za-z0-9_])")
 _ISSUE_BACKUP_PREFIX_RE = re.compile(r"(?i)issue-$")
 _ISSUE_BACKUP_TOKEN_RE = re.compile(r"^\d{1,8}-[12]\d{12}$")
+_ISSUE_BACKUP_SUFFIX_RE = re.compile(r"^\.(?:json|patch)\b")
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
@@ -166,8 +167,10 @@ def _redact_luhn_pan(match: re.Match[str], *, parent_key: str = "") -> str:
     if not has_sep and _is_embedded_in_hex_token(src, match.start(), match.end()):
         return raw
     # Preserve GitHub broker backup filename tokens: issue-<digits>-<13digit_epoch>.json / .patch.
-    if _ISSUE_BACKUP_PREFIX_RE.search(prefix) and _ISSUE_BACKUP_TOKEN_RE.fullmatch(raw) and (
-        not suffix or _FILENAME_SUFFIX_RE.search(suffix)
+    if (
+        _ISSUE_BACKUP_PREFIX_RE.search(prefix)
+        and _ISSUE_BACKUP_TOKEN_RE.fullmatch(raw)
+        and _ISSUE_BACKUP_SUFFIX_RE.search(suffix)
     ):
         return raw
     if not has_sep:

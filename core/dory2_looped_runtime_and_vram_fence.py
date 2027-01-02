@@ -143,7 +143,15 @@ def validate_looped_runtime_launch(
     if isinstance(allowed_runtime_roots, (str, bytes)) or not isinstance(allowed_runtime_roots, Sequence) or not allowed_runtime_roots:
         raise ValueError("allowed_runtime_roots must be a non-empty sequence of directory paths")
 
-    cand_abs = Path(os.path.abspath(binary_path))
+    raw_bin = os.fspath(binary_path)
+    if not raw_bin or "\x00" in raw_bin or ".." in re.split(r"[/\\]+", raw_bin):
+        raise ValueError("Path traversal segment '..' rejected in binary_path")
+    for root in allowed_runtime_roots:
+        raw_root = os.fspath(root)
+        if not raw_root or "\x00" in raw_root or ".." in re.split(r"[/\\]+", raw_root):
+            raise ValueError("Path traversal segment '..' rejected in allowed_runtime_roots")
+
+    cand_abs = Path(os.path.abspath(raw_bin))
     if _is_symlink_or_reparse(cand_abs):
         raise ValueError("Symlinked runtime binary rejected")
     real_bin = Path(os.path.realpath(binary_path))

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import os
 import pathlib
+import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from core import dory2_looped_runtime_and_vram_fence as fence
 
@@ -105,6 +107,39 @@ class TestDory2LoopedRuntimeFence(unittest.TestCase):
                             weights_mib=2612.0, kv_mib=222.0, gdp_state_mib=18.3, gpu_temp_c=70,
                             loops=2, conditioning_max_loops=4, kv_mode="last_loop",
                         )
+                # Raw '..' traversal (including <symlink>/..) must be rejected before abspath.
+                with self.assertRaises(ValueError):
+                    fence.validate_looped_runtime_launch(
+                        binary_path=os.path.join(td, "sub", "..", "llama-server-dory2"),
+                        allowed_runtime_roots=[td],
+                        bind_host="127.0.0.1",
+                        weights_mib=2612.0, kv_mib=222.0, gdp_state_mib=18.3, gpu_temp_c=70,
+                        loops=2, conditioning_max_loops=4, kv_mode="last_loop",
+                    )
+                # POSIX FIFO binary must be rejected non-blockingly.
+                fifo_bin = pathlib.Path(td) / "fifo-llama"
+                os.mkfifo(fifo_bin)
+                with self.assertRaises(ValueError):
+                    fence.validate_looped_runtime_launch(
+                        binary_path=str(fifo_bin),
+                        allowed_runtime_roots=[td],
+                        bind_host="127.0.0.1",
+                        weights_mib=2612.0, kv_mib=222.0, gdp_state_mib=18.3, gpu_temp_c=70,
+                        loops=2, conditioning_max_loops=4, kv_mode="last_loop",
+                    )
+            # Mocked Windows FILE_ATTRIBUTE_REPARSE_POINT must be rejected.
+            fake_st = mock.MagicMock()
+            fake_st.st_mode = stat.S_IFREG | 0o600
+            fake_st.st_file_attributes = fence._FILE_ATTRIBUTE_REPARSE_POINT
+            with mock.patch("os.lstat", return_value=fake_st):
+                with self.assertRaises(ValueError):
+                    fence.validate_looped_runtime_launch(
+                        binary_path=str(bin_p),
+                        allowed_runtime_roots=[td],
+                        bind_host="127.0.0.1",
+                        weights_mib=2612.0, kv_mib=222.0, gdp_state_mib=18.3, gpu_temp_c=70,
+                        loops=2, conditioning_max_loops=4, kv_mode="last_loop",
+                    )
             # Bare str allowed_runtime_roots must be rejected.
             with self.assertRaises(ValueError):
                 fence.validate_looped_runtime_launch(

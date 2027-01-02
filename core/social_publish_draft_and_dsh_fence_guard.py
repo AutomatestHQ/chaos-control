@@ -29,6 +29,15 @@ _METADATA_HOSTNAMES: frozenset[str] = frozenset({
 })
 
 _BLOCKED_EXACT_IPS: frozenset[str] = frozenset({"168.63.129.16"})
+_IPV6_TRANSLATION_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+    ipaddress.ip_network("::ffff:0:0:0/96"),
+    ipaddress.ip_network("::/96"),
+    ipaddress.ip_network("2002::/16"),
+    ipaddress.ip_network("2001::/32"),
+)
+_NUMERIC_IP_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]+|[0-9]+)$")
 
 BEARER_TOKEN_PATTERN = re.compile(
     r"(bearer\s+[A-Za-z0-9._\-~+/=]{12,}|sk-[A-Za-z0-9_-]{16,})",
@@ -42,14 +51,18 @@ def _is_noncanonical_ip_literal(host: str) -> bool:
     labels = host.split(".")
     if not labels or len(labels) > 4:
         return False
-    for lbl in labels:
-        if not lbl:
-            return False
-        try:
-            int(lbl, 0)
-        except ValueError:
-            return False
-    return True
+    return all(bool(_NUMERIC_IP_LABEL_RE.fullmatch(lbl)) for lbl in labels)
+
+
+def _is_blocked_egress_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        else:
+            if any(ip in net for net in _IPV6_TRANSLATION_NETS):
+                return True
+            return not ip.is_global
+    return str(ip) in _BLOCKED_EXACT_IPS or not ip.is_global
 
 
 def enforce_publish_visibility_ceiling(
@@ -138,7 +151,7 @@ def reconcile_upload_outcome(
 def check_egress_url(url: str, has_upload_lease: bool = False) -> dict[str, Any]:
     """Fail-closed egress/SSRF denylist for ChaosControl publish/DSH bridges."""
     raw = str(url or "").strip()
-    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00", "\t", "\\")):
+    if not raw or any(ch.isspace() or ch in ("\x00", "\\") for ch in raw):
         return {"allowed": False, "reason": "invalid_scheme_or_host", "host": ""}
     try:
         parsed = urlparse(raw)
@@ -148,7 +161,7 @@ def check_egress_url(url: str, has_upload_lease: bool = False) -> dict[str, Any]
         return {"allowed": False, "reason": "invalid_scheme_or_host", "host": ""}
     scheme = parsed.scheme.lower()
     host = (host_raw or "").lower().rstrip(".")
-    if scheme not in {"https", "http"} or not host:
+    if scheme not in {"https", "http"} or not host or "%" in host:
         return {"allowed": False, "reason": "invalid_scheme_or_host", "host": host}
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return {"allowed": False, "reason": "userinfo_in_url_forbidden", "host": host}
@@ -161,8 +174,7 @@ def check_egress_url(url: str, has_upload_lease: bool = False) -> dict[str, Any]
         return {"allowed": False, "reason": "ssrf_loopback_or_metadata_blocked", "host": host}
     try:
         ip = ipaddress.ip_address(host)
-        ip = getattr(ip, "ipv4_mapped", None) or ip
-        if str(ip) in _BLOCKED_EXACT_IPS or not ip.is_global:
+        if _is_blocked_egress_ip(ip):
             return {"allowed": False, "reason": "ssrf_loopback_or_metadata_blocked", "host": host}
     except ValueError:
         if _is_noncanonical_ip_literal(host):

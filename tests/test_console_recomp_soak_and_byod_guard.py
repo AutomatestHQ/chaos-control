@@ -131,6 +131,22 @@ class TestConsoleRecompSoakAndByodGuard(unittest.TestCase):
             run_res = validate_single_file_patch_target(rfile, root, require_backup=False)
             self.assertIn("generated_runner_path_blocked", run_res["errors"])
 
+            # Raw '..' traversal (including <symlink>/.. into runner/) must be rejected before abspath.
+            dotdot_res = validate_single_file_patch_target(
+                os.path.join(root, "runner", "..", "patch_target.cpp"), root, require_backup=False
+            )
+            self.assertFalse(dotdot_res["ok"])
+            self.assertFalse(dotdot_res["nofollow_ok"])
+            if os.name == "posix":
+                sym_runner = os.path.join(root, "sub_to_runner")
+                os.symlink(runner_dir, sym_runner)
+                collapse_res = validate_single_file_patch_target(
+                    os.path.join(sym_runner, "..", "runner", "gen.cpp"), root, require_backup=False
+                )
+                self.assertFalse(collapse_res["ok"])
+                self.assertIn("generated_runner_path_blocked", collapse_res["errors"])
+                self.assertFalse(collapse_res["nofollow_ok"])
+
     def test_scrub_and_gate_queue_payload(self) -> None:
         sample_tok = "ghp_" + ("Ab12" * 5)
         pat_tok = "github_pat_" + ("Xy90" * 6)

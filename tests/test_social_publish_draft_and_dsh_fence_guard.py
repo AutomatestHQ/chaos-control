@@ -73,6 +73,18 @@ class TestSocialPublishDraftAndDshFenceGuard(unittest.TestCase):
             "http://100.100.100.200/latest/meta-data",
             "http://metadata.google.internal/computeMetadata/v1/",
             "http://[::1/bad",
+            "http://0251.0376.0251.0376/latest/meta-data",
+            "http://0177.0.0.1/admin",
+            "http://012.0.0.1/internal",
+            "http://0177.1/admin",
+            "http://017700000001/admin",
+            "http://api.upload-post.com /v1",
+            "http://metadata.google.internal /v1",
+            "http://localhost /admin",
+            "http://[64:ff9b::169.254.169.254]/latest",
+            "http://[::169.254.169.254]/latest",
+            "http://[::ffff:0:169.254.169.254]/latest",
+            "http://[fe80::1%25eth0]/latest",
         ]:
             self.assertFalse(mod.check_egress_url(url)["allowed"], url)
 

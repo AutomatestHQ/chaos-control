@@ -69,13 +69,17 @@ class TestArticulatoryFence(unittest.TestCase):
                 with self.assertRaises(OSError):
                     mod.validate_tele_track_file(link)
 
-                # Intermediate directory symlink escape must be rejected.
+                # Intermediate directory symlink escape and <symlink>/.. collapse must be rejected.
                 outside_reg = Path(outside_td) / "escaped.tele"
                 outside_reg.write_bytes(b"LA=0.2\n")
                 dir_link = Path(td) / "sub_sym"
                 dir_link.symlink_to(outside_td)
                 with self.assertRaises(OSError):
                     mod.validate_tele_track_file(dir_link / "escaped.tele")
+                with self.assertRaises((OSError, ValueError)):
+                    mod.validate_tele_track_file(os.path.join(str(dir_link), "..", Path(outside_td).name, "escaped.tele"))
+                with self.assertRaises(ValueError):
+                    mod.validate_tele_track_file(os.path.join(td, "sub", "..", "track.tele"))
 
                 # POSIX FIFO must be rejected non-blockingly.
                 fifo = Path(td) / "pipe.tele"

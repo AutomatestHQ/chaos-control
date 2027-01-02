@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import math
+import re
 import urllib.parse
 from dataclasses import dataclass
 from typing import Dict, Mapping, Optional
@@ -20,6 +21,15 @@ _METADATA_HOSTNAMES = frozenset({
     "instance-data",
 })
 _BLOCKED_EXACT_IPS = frozenset({"168.63.129.16"})
+_IPV6_TRANSLATION_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+    ipaddress.ip_network("::ffff:0:0:0/96"),
+    ipaddress.ip_network("::/96"),
+    ipaddress.ip_network("2002::/16"),
+    ipaddress.ip_network("2001::/32"),
+)
+_NUMERIC_IP_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]+|[0-9]+)$")
 
 
 @dataclass(frozen=True)
@@ -39,28 +49,36 @@ def _extract_single_auth_header(headers: Mapping[str, str]) -> Optional[str]:
 
 
 def _is_noncanonical_ip_literal(host: str) -> bool:
-    """Detect decimal/hex/octal/shorthand IPv4 literals (e.g. 2852039166, 0x7f000001, 127.1)."""
+    """Detect decimal/C-octal/hex/shorthand IPv4 literals (e.g. 2852039166, 0251.0376.0251.0376, 0177.0.0.1, 017700000001)."""
     if not host:
         return False
     labels = host.split(".")
     if not labels or len(labels) > 4:
         return False
-    for lbl in labels:
-        if not lbl:
+    return all(bool(_NUMERIC_IP_LABEL_RE.fullmatch(lbl)) for lbl in labels)
+
+
+def _is_blocked_ssrf_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if allow_loopback and ip.is_loopback:
             return False
-        try:
-            int(lbl, 0)
-        except ValueError:
-            return False
-    return True
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        else:
+            if any(ip in net for net in _IPV6_TRANSLATION_NETS):
+                return True
+            return not ip.is_global
+    if allow_loopback and ip.is_loopback:
+        return False
+    return str(ip) in _BLOCKED_EXACT_IPS or not ip.is_global
 
 
 def _safe_split_http_url(url: str) -> tuple[Optional[urllib.parse.SplitResult], Optional[str], Optional[str]]:
-    """Parse an http(s) URL rejecting control chars, backslashes, userinfo, and malformed IPv6."""
+    """Parse an http(s) URL rejecting whitespace, control chars, backslashes, userinfo, and malformed IPv6."""
     if not isinstance(url, str):
         return None, None, "unsupported_scheme"
     raw = url.strip()
-    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00", "\t", "\\")):
+    if not raw or any(ch.isspace() or ch in ("\x00", "\\") for ch in raw):
         return None, None, "malformed_url_rejected"
     try:
         parsed = urllib.parse.urlsplit(raw)
@@ -73,7 +91,7 @@ def _safe_split_http_url(url: str) -> tuple[Optional[urllib.parse.SplitResult], 
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return None, None, "userinfo_in_url_forbidden"
     host = (host_raw or "").lower().rstrip(".")
-    if not host:
+    if not host or "%" in host:
         return None, None, "missing_host"
     return parsed, host, None
 
@@ -130,8 +148,7 @@ def check_ssrf_and_offline_route_fence(url: str, *, allow_external: bool = False
         return {"ok": False, "reason": "private_or_metadata_ip_blocked"}
     try:
         ip = ipaddress.ip_address(host)
-        ip = getattr(ip, "ipv4_mapped", None) or ip
-        if str(ip) in _BLOCKED_EXACT_IPS or (not ip.is_loopback and not ip.is_global):
+        if _is_blocked_ssrf_ip(ip, allow_loopback=True):
             return {"ok": False, "reason": "private_or_metadata_ip_blocked"}
     except ValueError:
         if _is_noncanonical_ip_literal(host):

@@ -160,6 +160,16 @@ class LlvCtlE2CommandScopeAndScrubberTests(unittest.TestCase):
                     }
                 ]
             },
+            {
+                "steps": [
+                    {
+                        "cmd": "github.issue_batch",
+                        "owner": "AutomatestHQ",
+                        "repo": "chaos-control",
+                        "operations": [{"op": "create_issue", "title": "t", "body": "b", "weights_ref": marker}],
+                    }
+                ]
+            },
         ):
             with self.assertRaises(cc.ChaosSecurityError):
                 enforce_upfront_lease_admission(smuggle_case)
@@ -192,6 +202,9 @@ class LlvCtlE2CommandScopeAndScrubberTests(unittest.TestCase):
                 "pan_adj": "pan4532015112830366USD",
                 "pan_dash": "4532-0151-1283-0366",
                 "pan_issue": "billing-issue-4532-0151-1283-0366-confirmed",
+                "pan_issue_epoch_confirmed": "billing-issue-453-2015112830366-confirmed",
+                "pan_issue_epoch_txt": "billing-issue-453-2015112830366.txt",
+                "pan_issue_epoch_bare": "billing-issue-453-2015112830366",
                 "otp1": "code: 123456",
                 "otp2": "OTP is 123456",
                 "otp3": "verification code 482910",
@@ -205,6 +218,9 @@ class LlvCtlE2CommandScopeAndScrubberTests(unittest.TestCase):
         self.assertEqual(out["pan_adj"], "pan[REDACTED_PAN]USD")
         self.assertEqual(out["pan_dash"], "[REDACTED_PAN]")
         self.assertEqual(out["pan_issue"], "billing-issue-[REDACTED_PAN]-confirmed")
+        self.assertEqual(out["pan_issue_epoch_confirmed"], "billing-issue-[REDACTED_PAN]-confirmed")
+        self.assertEqual(out["pan_issue_epoch_txt"], "billing-issue-[REDACTED_PAN].txt")
+        self.assertEqual(out["pan_issue_epoch_bare"], "billing-issue-[REDACTED_PAN]")
         self.assertEqual(out["otp1"], "code: [REDACTED_OTP]")
         self.assertEqual(out["otp2"], "OTP is [REDACTED_OTP]")
         self.assertEqual(out["otp3"], "verification code [REDACTED_OTP]")
