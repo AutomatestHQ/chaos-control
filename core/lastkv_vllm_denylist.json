@@ -1,0 +1,42 @@
+{
+  "blocked_flags": [
+    "--trust-remote-code",
+    "--trust_remote_code",
+    "trust_remote_code=true",
+    "trust_remote_code=1",
+    "trust_remote_code=yes",
+    "hf_hub_trust_remote_code"
+  ],
+  "denylist": [
+    "lastkv-patch-vllm",
+    "lastkv_patch_vllm",
+    "lastkv.integrations.vllm.patch_cli",
+    "patch_cli.py"
+  ],
+  "blocked_models": [
+    "zefancai/lastkv-h3",
+    "lastkv-h3",
+    "minimaxai/minimax-h3",
+    "minimax-h3",
+    "zefancai/lastkv-nvs-dl3dv",
+    "lastkv-nvs-dl3dv",
+    "zefancai/lastkv-nvs-objaverse",
+    "lastkv-nvs-objaverse",
+    "zefancai/lastkv-llm-8b",
+    "lastkv-llm-8b",
+    "zefancai/lastkv-llm-8b-base",
+    "lastkv-llm-8b-base"
+  ],
+  "blocked_licenses": [
+    "minimax-h3",
+    "minimax-h3-community",
+    "dl3dv-10k",
+    "cc-by-nc",
+    "cc-by-sa",
+    "vgg19",
+    "non-commercial",
+    "noncommercial",
+    "agpl",
+    "gpl"
+  ]
+}
