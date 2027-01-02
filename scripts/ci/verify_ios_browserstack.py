@@ -423,9 +423,10 @@ def run_browserstack_ios_smoke(
         raw_sid = (val.get("sessionId") if isinstance(val, dict) else None) or (
             sess_resp.get("sessionId") if isinstance(sess_resp, dict) else None
         )
-        session_id = str(raw_sid or "").strip()
-        if not _SAFE_SESSION_ID_RE.fullmatch(session_id):
+        candidate_sid = str(raw_sid or "").strip()
+        if not _SAFE_SESSION_ID_RE.fullmatch(candidate_sid):
             raise RuntimeError("BrowserStack session creation returned invalid sessionId")
+        session_id = candidate_sid
 
         deadline = time.monotonic() + max(0.0, float(poll_timeout_s))
         while True:

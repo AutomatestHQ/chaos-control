@@ -294,6 +294,35 @@ class TestBrowserStackIosCiVerification(unittest.TestCase):
                 fail_calls,
             )
 
+            # Hostile/malformed sessionId MUST raise BEFORE assigning session_id, issuing 0 session DELETEs while still deleting the app.
+            hostile_calls: list[tuple[str, str]] = []
+
+            def _hostile_sid_opener(req, _timeout):
+                hostile_calls.append((req.get_method(), req.full_url))
+                if req.full_url.endswith("/devices.json"):
+                    return 200, json.dumps([{"os": "ios", "os_version": "26", "device": "iPhone 15", "realMobile": True}]).encode()
+                if req.full_url.endswith("/upload"):
+                    return 200, json.dumps({"app_url": fake_app_fail}).encode()
+                if req.full_url.endswith("/wd/hub/session"):
+                    return 200, json.dumps({"value": {"sessionId": "../../../../app-automate/evil"}}).encode()
+                if req.get_method() == "DELETE" and "/app/delete/" in req.full_url:
+                    return 200, json.dumps({"success": True}).encode()
+                raise AssertionError(f"Unexpected call: {req.get_method()} {req.full_url}")
+
+            with self.assertRaises(RuntimeError) as hctx:
+                bs_mod.run_browserstack_ios_smoke(
+                    ipa,
+                    opener=_hostile_sid_opener,
+                    sleep_fn=lambda _s: None,
+                    **call_opts,
+                )
+            self.assertIn("invalid sessionId", str(hctx.exception))
+            self.assertFalse(any(m == "DELETE" and "/session/" in u for m, u in hostile_calls), hostile_calls)
+            self.assertIn(
+                ("DELETE", f"https://api-cloud.browserstack.com/app-automate/app/delete/{'b' * 32}"),
+                hostile_calls,
+            )
+
     def test_main_missing_credentials_and_stderr_scrubbing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ipa = _make_valid_ipa(Path(td) / "app.ipa")
