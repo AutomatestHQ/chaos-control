@@ -273,6 +273,26 @@ def _validate_image_magic(mime: str, raw: bytes) -> bool:
     return False
 
 
+def _parse_flag_secure(value: Any) -> bool:
+    """Strictly parse FLAG_SECURE / redaction booleans (avoid Python bool('false') == True DoS)."""
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value in (0, 1):
+            return bool(value)
+        raise ValueError("FRAME_FLAG_SECURE_INVALID")
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("", "false", "0", "no"):
+            return False
+        if norm in ("true", "1", "yes"):
+            return True
+        return True
+    raise ValueError("FRAME_FLAG_SECURE_INVALID")
+
+
 def validate_stream_frame(frame: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(frame, dict):
         raise ValueError("FRAME_INVALID")
@@ -280,7 +300,10 @@ def validate_stream_frame(frame: dict[str, Any]) -> dict[str, Any]:
     if mime not in _ALLOWED_IMAGE_MIMES:
         raise ValueError("FRAME_MIME_INVALID")
 
-    is_flag_secure = bool(frame.get("flag_secure", False) or frame.get("secure_redacted", False))
+    is_flag_secure = any(
+        _parse_flag_secure(frame.get(key))
+        for key in ("flag_secure", "secure_redacted", "redacted")
+    )
 
     width = frame.get("width", 0)
     height = frame.get("height", 0)
@@ -909,6 +932,7 @@ class _WsClient:
     sock: socket.socket
     lock: threading.Lock = field(default_factory=threading.Lock)
     closed: bool = False
+    last_frame_gen: int = 0
 
     def _send_frame_locked(self, frame: bytes) -> bool:
         if self.closed:
@@ -933,10 +957,14 @@ class _WsClient:
                 except OSError:
                     pass
 
-    def send_json(self, doc: dict[str, Any]) -> bool:
+    def send_json(self, doc: dict[str, Any], *, frame_gen: int | None = None) -> bool:
         encoded = json.dumps(doc, separators=(",", ":")).encode("utf-8")
         frame = _ws_encode_frame(encoded, opcode=0x1)
         with self.lock:
+            if frame_gen is not None:
+                if frame_gen <= self.last_frame_gen:
+                    return True
+                self.last_frame_gen = frame_gen
             return self._send_frame_locked(frame)
 
     def send_pong(self, payload: bytes) -> bool:
@@ -1451,6 +1479,11 @@ body {{
   border-color: var(--border);
 }}
 
+.btn:disabled {{
+  opacity: 0.52;
+  cursor: not-allowed;
+}}
+
 .btn:active,
 .btn[data-caliber-phase="pressing"] {{
   transform: scale(0.98);
@@ -1462,12 +1495,13 @@ body {{
 }}
 
 .btn[data-caliber-phase="settled"] {{
+  opacity: 1;
   border-color: var(--pill-ok-fg);
 }}
 
-.btn:disabled {{
-  opacity: 0.52;
-  cursor: not-allowed;
+.btn[data-caliber-phase="error"] {{
+  opacity: 1;
+  border-color: var(--pill-err-fg);
 }}
 
 .btn:focus-visible,
@@ -1818,6 +1852,7 @@ def render_js() -> str:
     activeDeviceId: null,
     displayIndex: 0,
     frameCount: 0,
+    frameGen: 0,
     lastFps: 0,
     pointerDown: false,
     lastDoctor: null,
@@ -1967,9 +2002,14 @@ def render_js() -> str:
   }
 
   function formatOfflineAgo(dev) {
-    if (!dev || dev.online) return "Online";
-    var ts = Number(dev.offline_since_ms || dev.last_seen_ms || 0);
-    if (!Number.isFinite(ts) || ts <= 0) return "Offline";
+    if (!dev) return "Offline";
+    if (dev.online) return "Online";
+    var offMs = Number(dev.offline_since_ms);
+    var lastMs = Number(dev.last_seen_ms);
+    var ts = (Number.isFinite(offMs) && offMs > 0)
+      ? offMs
+      : ((Number.isFinite(lastMs) && lastMs > 0) ? lastMs : 0);
+    if (ts <= 0) return "Offline";
     var diffMs = Math.max(0, Date.now() - ts);
     var mins = Math.floor(diffMs / 60000);
     if (mins < 1) return "Offline · <1m ago";
@@ -1979,11 +2019,20 @@ def render_js() -> str:
     return "Offline · " + String(Math.floor(hrs / 24)) + "d ago";
   }
 
+  function isActionResultFailed(result) {
+    if (!result || typeof result !== "object") return false;
+    if (result.ok === false) return true;
+    if (result.data && typeof result.data === "object" && result.data.ok === false) return true;
+    return false;
+  }
+
   function caliberAsyncAction(btn, pendingLabel, settledLabel, taskFn) {
     if (!btn) {
-      return Promise.resolve().then(taskFn);
+      return Promise.resolve().then(taskFn).catch(function () {
+        showBanner("Action failed. Please try again.");
+      });
     }
-    if (btn.getAttribute("data-caliber-phase") === "pending") {
+    if (btn.hasAttribute("data-caliber-phase")) {
       return Promise.resolve();
     }
     var reduced = prefersReducedMotion();
@@ -1997,16 +2046,21 @@ def render_js() -> str:
     btn.setAttribute("data-caliber-phase", "pressing");
     btn.disabled = true;
 
-    function finish(phaseLabel) {
-      btn.setAttribute("data-caliber-phase", "settled");
+    function finish(phaseName, phaseLabel) {
+      if (!btn.isConnected) {
+        return Promise.resolve();
+      }
+      btn.setAttribute("data-caliber-phase", phaseName);
       if (phaseLabel) btn.textContent = phaseLabel;
       var holdMs = reduced ? 0 : 180;
       return new Promise(function (resolve) {
         window.setTimeout(function () {
-          btn.removeAttribute("data-caliber-phase");
-          btn.textContent = origLabel;
-          btn.disabled = origDisabled;
-          btn.style.minWidth = origWidth;
+          if (btn.isConnected) {
+            btn.removeAttribute("data-caliber-phase");
+            btn.textContent = origLabel;
+            btn.disabled = origDisabled;
+            btn.style.minWidth = origWidth;
+          }
           resolve();
         }, holdMs);
       });
@@ -2016,17 +2070,28 @@ def render_js() -> str:
     return new Promise(function (resolve) {
       window.setTimeout(resolve, pressMs);
     }).then(function () {
-      btn.setAttribute("data-caliber-phase", "pending");
-      if (pendingLabel) btn.textContent = pendingLabel;
+      if (btn.isConnected) {
+        btn.setAttribute("data-caliber-phase", "pending");
+        if (pendingLabel) btn.textContent = pendingLabel;
+      }
       return Promise.resolve().then(taskFn);
     }).then(function (result) {
-      return finish(settledLabel).then(function () { return result; });
-    }, function (err) {
-      return finish("").then(function () { throw err; });
+      if (isActionResultFailed(result)) {
+        var errCode = (result && result.data && result.data.error_code)
+          ? String(result.data.error_code)
+          : "error";
+        showBanner("Action failed: " + errCode);
+        return finish("error", "Failed").then(function () { return result; });
+      }
+      return finish("settled", settledLabel).then(function () { return result; });
+    }, function () {
+      showBanner("Action failed. Please try again.");
+      return finish("error", "Failed");
     });
   }
 
   function clearCanvas(message) {
+    state.frameGen += 1;
     var canvas = el("remote-canvas");
     if (canvas) {
       var ctx = canvas.getContext("2d");
@@ -2134,8 +2199,11 @@ def render_js() -> str:
         var pend = dev.online ? "Disconnecting..." : "Reconnecting...";
         var done = dev.online ? "Offline" : "Online";
         caliberAsyncAction(toggleBtn, pend, done, function () {
-          return apiFetch(ep, "POST", { device_id: dev.device_id }).then(function () {
-            return loadDevices();
+          return apiFetch(ep, "POST", { device_id: dev.device_id }).then(function (res) {
+            if (!res.ok || !res.data || !res.data.ok) {
+              return res;
+            }
+            return loadDevices().then(function () { return res; });
           });
         });
       });
@@ -2152,12 +2220,13 @@ def render_js() -> str:
       if (res.ok && res.data && res.data.ok) {
         renderDevices(res.data.devices || []);
       }
+      return res;
     });
   }
 
   function loadDoctor() {
     return apiFetch("/api/doctor", "GET").then(function (res) {
-      if (!res.ok || !res.data || !res.data.ok) return;
+      if (!res.ok || !res.data || !res.data.ok) return res;
       var d = res.data;
       state.lastDoctor = d;
       if (el("doc-rss")) el("doc-rss").textContent = String(d.daemon_rss_mib || 0) + " MiB";
@@ -2172,6 +2241,7 @@ def render_js() -> str:
       }
       if (el("doc-epoch")) el("doc-epoch").textContent = String(d.active_session_epoch || 0);
       if (el("doc-fps")) el("doc-fps").textContent = String(d.fps || state.lastFps || 0);
+      return res;
     });
   }
 
@@ -2180,8 +2250,11 @@ def render_js() -> str:
     var title = el("viewer-title");
     if (title) title.textContent = "Remote Viewer: " + label;
     return apiFetch("/api/stream/start", "POST", { device_id: deviceId, display_index: state.displayIndex })
-      .then(function () {
-        return loadDoctor();
+      .then(function (res) {
+        if (!res.ok || !res.data || !res.data.ok) {
+          return res;
+        }
+        return loadDoctor().then(function () { return res; });
       });
   }
 
@@ -2190,11 +2263,14 @@ def render_js() -> str:
     var title = el("viewer-title");
     if (title) title.textContent = "Remote Viewer";
     clearCanvas("Select a fleet device and choose View & Remote Control.");
-    return apiFetch("/api/stream/stop", "POST", {}).then(function () {
+    return apiFetch("/api/stream/stop", "POST", {}).then(function (res) {
       if (state.ws && state.ws.readyState === WebSocket.OPEN) {
         state.ws.send(JSON.stringify({ type: "stream.stop" }));
       }
-      return loadDoctor();
+      if (!res.ok || !res.data || !res.data.ok) {
+        return res;
+      }
+      return loadDoctor().then(function () { return res; });
     });
   }
 
@@ -2219,8 +2295,11 @@ def render_js() -> str:
     if (!ctx || !msg.data_b64) return;
     var mime = String(msg.mime || "image/png").trim().toLowerCase();
     if (!ALLOWED_IMAGE_MIMES[mime]) return;
+    state.frameGen += 1;
+    var gen = state.frameGen;
     var img = new Image();
     img.onload = function () {
+      if (gen !== state.frameGen) return;
       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
         canvas.width = img.naturalWidth;
         canvas.height = img.naturalHeight;
@@ -3032,6 +3111,8 @@ class DesktopCompanionServer:
         self._frame_lock = threading.Lock()
         self._frames: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_FRAME_BUFFER)
         self._frame_count = 0
+        self._frame_gen = 0
+        self._last_cached_frame_gen = 0
         self._last_fps = 0.0
         self._last_frame_ts = 0.0
         self._active_device_id: str | None = None
@@ -3134,8 +3215,16 @@ class DesktopCompanionServer:
     def start_stream(self, device_id: str, *, display_index: int = 0) -> dict[str, Any]:
         res = self.backend.start_stream(device_id, display_index=display_index)
         if res.get("ok"):
-            self._active_device_id = _validate_device_id(device_id)
+            clean_id = _validate_device_id(device_id)
+            prev_id = self._active_device_id
+            self._active_device_id = clean_id
             self._streaming = True
+            if prev_id != clean_id:
+                with self._frame_lock:
+                    self._frames.clear()
+                    self._frame_gen += 1
+                    self._last_cached_frame_gen = 0
+                    self._last_fps = 0.0
             self.broadcast_event({"type": "stream.status", **res})
         return res
 
@@ -3144,6 +3233,11 @@ class DesktopCompanionServer:
         if res.get("ok"):
             self._active_device_id = None
             self._streaming = False
+            with self._frame_lock:
+                self._frames.clear()
+                self._frame_gen += 1
+                self._last_cached_frame_gen = 0
+                self._last_fps = 0.0
             self.broadcast_event({"type": "stream.status", **res})
         return res
 
@@ -3152,6 +3246,8 @@ class DesktopCompanionServer:
         now = time.monotonic()
         with self._frame_lock:
             self._frame_count += 1
+            self._frame_gen += 1
+            gen = self._frame_gen
             if clean["seq"] == 0:
                 clean["seq"] = self._frame_count
             if clean["flag_secure"]:
@@ -3163,7 +3259,8 @@ class DesktopCompanionServer:
             self._last_frame_ts = now
             self._last_fps = float(clean["fps"])
             self._frames.append(clean)
-        return self.broadcast_event(clean)
+            self._last_cached_frame_gen = gen
+        return self.broadcast_event(clean, frame_gen=gen)
 
     def broadcast_fleet(self) -> int:
         try:
@@ -3172,13 +3269,13 @@ class DesktopCompanionServer:
             return 0
         return self.broadcast_event({"type": "fleet.update", "devices": devices})
 
-    def broadcast_event(self, doc: dict[str, Any]) -> int:
+    def broadcast_event(self, doc: dict[str, Any], *, frame_gen: int | None = None) -> int:
         with self._ws_lock:
             clients = list(self._ws_clients)
         sent = 0
         dead: list[_WsClient] = []
         for client in clients:
-            if client.send_json(doc):
+            if client.send_json(doc, frame_gen=frame_gen):
                 sent += 1
             else:
                 dead.append(client)
@@ -3231,8 +3328,9 @@ class DesktopCompanionServer:
         try:
             with self._frame_lock:
                 recent = list(self._frames)[-1:] if self._frames else []
+                recent_gen = self._last_cached_frame_gen if recent else 0
             for frame in recent:
-                if not client.send_json(frame):
+                if not client.send_json(frame, frame_gen=recent_gen):
                     return
             while True:
                 try:

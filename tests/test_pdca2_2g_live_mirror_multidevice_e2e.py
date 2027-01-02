@@ -273,6 +273,23 @@ def _http_json(
     return resp.status, resp_hdrs, json.loads(raw)
 
 
+_MISSING = object()
+
+
+def _restore_relay_globals(orig_env: dict[str, Any], orig_attrs: dict[str, Any]) -> None:
+    for name, prev in orig_attrs.items():
+        if prev is _MISSING:
+            if hasattr(_RELAY_MOD, name):
+                delattr(_RELAY_MOD, name)
+        else:
+            setattr(_RELAY_MOD, name, prev)
+    for k, v in orig_env.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
 def _start_local_relay(
     *,
     relay_secret: str,
@@ -290,8 +307,7 @@ def _start_local_relay(
     )
     orig_env = {k: os.environ.get(k) for k in env_keys}
     attr_names = ("SECRET", "OWNER_ECDSA_SPKI_B64", "REQUIRE_E2EE_V2")
-    missing = object()
-    orig_attrs = {name: getattr(_RELAY_MOD, name, missing) for name in attr_names}
+    orig_attrs = {name: getattr(_RELAY_MOD, name, _MISSING) for name in attr_names}
 
     os.environ["CHAOS_CONTROL_SECRET"] = relay_secret
     os.environ["OWNER_ECDSA_SPKI_B64"] = owner_spki_b64
@@ -303,41 +319,51 @@ def _start_local_relay(
     _RELAY_MOD.OWNER_ECDSA_SPKI_B64 = owner_spki_b64
     _RELAY_MOD.REQUIRE_E2EE_V2 = require_e2ee_v2
 
-    state = _RELAY_MOD.RelayState(relay_secret)
-    loop = asyncio.new_event_loop()
-    ready = threading.Event()
+    loop: asyncio.AbstractEventLoop | None = None
+    thread: threading.Thread | None = None
     stop_holder: list[asyncio.Event] = []
+    try:
+        state = _RELAY_MOD.RelayState(relay_secret)
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
 
-    def _run() -> None:
-        asyncio.set_event_loop(loop)
+        def _run() -> None:
+            assert loop is not None
+            asyncio.set_event_loop(loop)
 
-        async def _serve() -> None:
-            ev = asyncio.Event()
-            stop_holder.append(ev)
-            srv = await asyncio.start_server(
-                lambda r, w: _RELAY_MOD.handle_client(state, r, w),
-                "127.0.0.1",
-                relay_port,
-            )
-            ready.set()
-            async with srv:
-                await ev.wait()
-                srv.close()
-                for t in list(state._active_client_tasks):
-                    t.cancel()
-                if state._active_client_tasks:
-                    await asyncio.gather(*list(state._active_client_tasks), return_exceptions=True)
+            async def _serve() -> None:
+                ev = asyncio.Event()
+                stop_holder.append(ev)
+                srv = await asyncio.start_server(
+                    lambda r, w: _RELAY_MOD.handle_client(state, r, w),
+                    "127.0.0.1",
+                    relay_port,
+                )
+                ready.set()
+                async with srv:
+                    await ev.wait()
+                    srv.close()
+                    for t in list(state._active_client_tasks):
+                        t.cancel()
+                    if state._active_client_tasks:
+                        await asyncio.gather(*list(state._active_client_tasks), return_exceptions=True)
 
-        try:
-            loop.run_until_complete(_serve())
-        finally:
-            loop.close()
+            try:
+                loop.run_until_complete(_serve())
+            finally:
+                loop.close()
 
-    thread = threading.Thread(target=_run, daemon=True)
-    thread.start()
-    if not ready.wait(5.0):
-        raise RuntimeError("Local relay failed to start")
-    return relay_port, state, loop, thread, stop_holder, orig_env, orig_attrs
+        thread = threading.Thread(target=_run, daemon=True)
+        thread.start()
+        if not ready.wait(5.0):
+            raise RuntimeError("Local relay failed to start")
+        return relay_port, state, loop, thread, stop_holder, orig_env, orig_attrs
+    except Exception:
+        if loop is not None and thread is not None:
+            _stop_local_relay(loop, thread, stop_holder, orig_env, orig_attrs)
+        else:
+            _restore_relay_globals(orig_env, orig_attrs)
+        raise
 
 
 def _stop_local_relay(
@@ -347,17 +373,15 @@ def _stop_local_relay(
     orig_env: dict[str, Any],
     orig_attrs: dict[str, Any],
 ) -> None:
-    if stop_holder:
-        loop.call_soon_threadsafe(stop_holder[0].set)
-    thread.join(timeout=3.0)
-    for name, prev in orig_attrs.items():
-        if hasattr(_RELAY_MOD, name) and prev is not None:
-            setattr(_RELAY_MOD, name, prev)
-    for k, v in orig_env.items():
-        if v is None:
-            os.environ.pop(k, None)
-        else:
-            os.environ[k] = v
+    try:
+        if stop_holder and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(stop_holder[0].set)
+            except RuntimeError:
+                pass
+        thread.join(timeout=3.0)
+    finally:
+        _restore_relay_globals(orig_env, orig_attrs)
 
 
 class TestPdca2LiveMirrorMultideviceE2E(unittest.TestCase):
@@ -805,7 +829,10 @@ class TestPdca2LiveMirrorMultideviceE2E(unittest.TestCase):
                 )
                 in_deadline = time.monotonic() + 5.0
                 while not injected_events and time.monotonic() < in_deadline:
-                    _ws_recv_json(viewer_ws, timeout=2.0)
+                    try:
+                        _ws_recv_json(viewer_ws, timeout=1.0)
+                    except (socket.timeout, TimeoutError):
+                        continue
                 self.assertGreaterEqual(len(injected_events), 1)
 
                 # Push FLAG_SECURE frame WITH pixels attached -> MUST strip pixels & purge cached frames
@@ -959,15 +986,82 @@ class TestPdca2LiveMirrorMultideviceE2E(unittest.TestCase):
         self.assertIn("Protected screen (FLAG_SECURE)", js)
         self.assertIn("FLAG_SECURE · 0 FPS", js)
         self.assertIn("clearCanvas(", js)
+        self.assertIn("if (gen !== state.frameGen) return;", js)
         self.assertIn("function formatOfflineAgo(", js)
+        self.assertIn('if (!dev) return "Offline";', js)
         self.assertIn("Offline · ", js)
         self.assertIn("function caliberAsyncAction(", js)
+        self.assertIn('if (btn.hasAttribute("data-caliber-phase"))', js)
+        self.assertIn("if (!btn.isConnected)", js)
         self.assertIn("prefers-reduced-motion: reduce", js)
         self.assertIn("caliberAsyncAction(refreshDevicesBtn", js)
         self.assertIn("caliberAsyncAction(refreshDoctorBtn", js)
         self.assertIn("caliberAsyncAction(viewBtn", js)
         self.assertIn("caliberAsyncAction(toggleBtn", js)
         self.assertIn("caliberAsyncAction(stopCtrlBtn", js)
+
+        # R1 P2-2: CSS pending/settled phase rules MUST appear after .btn:disabled
+        self.assertLess(css.index(".btn:disabled"), css.index('.btn[data-caliber-phase="pending"]'))
+        self.assertLess(css.index(".btn:disabled"), css.index('.btn[data-caliber-phase="settled"]'))
+
+        # R1 P2-1: Strict boolean parsing on flag_secure / secure_redacted / redacted
+        sample_png_b64 = base64.b64encode(_make_png_bytes(16, 12)).decode("ascii")
+        non_sec = _COMPANION_MOD.validate_stream_frame(
+            {"data_b64": sample_png_b64, "mime": "image/png", "width": 16, "height": 12, "flag_secure": "false"}
+        )
+        self.assertIs(non_sec["flag_secure"], False)
+        self.assertEqual(non_sec["data_b64"], sample_png_b64)
+        redacted_only = _COMPANION_MOD.validate_stream_frame(
+            {"data_b64": sample_png_b64, "mime": "image/png", "width": 16, "height": 12, "redacted": True}
+        )
+        self.assertIs(redacted_only["flag_secure"], True)
+        self.assertIs(redacted_only["redacted"], True)
+        self.assertEqual(redacted_only["data_b64"], "")
+
+        # R1 P1-2: Server _WsClient drops stale out-of-order frame_gen & stop_stream clears _frames
+        sent_frames: list[bytes] = []
+
+        class _FakeSock:
+            def gettimeout(self) -> float:
+                return 5.0
+
+            def settimeout(self, _t: float | None) -> None:
+                return
+
+            def sendall(self, data: bytes) -> None:
+                sent_frames.append(data)
+
+            def close(self) -> None:
+                return
+
+        ws_c = _COMPANION_MOD._WsClient(_FakeSock())  # type: ignore[arg-type]
+        self.assertTrue(ws_c.send_json({"type": "stream.frame", "flag_secure": True}, frame_gen=5))
+        self.assertEqual(len(sent_frames), 1)
+        self.assertTrue(ws_c.send_json({"type": "stream.frame", "flag_secure": False}, frame_gen=4))
+        self.assertEqual(len(sent_frames), 1)
+
+        class _StubHandler:
+            def start_stream(self, dev_id: str, display_index: int = 0) -> dict[str, Any]:
+                return {"ok": True, "device_id": dev_id, "display_index": display_index}
+
+            def stop_stream(self) -> dict[str, Any]:
+                return {"ok": True}
+
+            def send_input(self, _ev: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": True}
+
+        srv_tmp = _COMPANION_MOD.DesktopCompanionServer(
+            backend=_COMPANION_MOD.CompanionBackend(stream_handler=_StubHandler())
+        )
+        srv_tmp.start_stream("dev-a")
+        srv_tmp.push_frame({"data_b64": sample_png_b64, "mime": "image/png", "width": 16, "height": 12})
+        self.assertEqual(len(srv_tmp._frames), 1)
+        srv_tmp.start_stream("dev-b")
+        self.assertEqual(len(srv_tmp._frames), 0)
+        srv_tmp.push_frame({"data_b64": sample_png_b64, "mime": "image/png", "width": 16, "height": 12})
+        self.assertEqual(len(srv_tmp._frames), 1)
+        srv_tmp.stop_stream()
+        self.assertEqual(len(srv_tmp._frames), 0)
 
         # _sanitize_device_dict preserves valid offline timestamps and drops invalid ones
         now_ms = int(time.time() * 1000)
