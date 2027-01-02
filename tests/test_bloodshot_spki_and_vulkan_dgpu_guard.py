@@ -13,10 +13,19 @@ from core import bloodshot_spki_and_vulkan_dgpu_guard as MOD
 
 class BloodshotSpkiAndVulkanGuardTests(unittest.TestCase):
     def test_curl_pipe_sh_blocked(self) -> None:
-        with self.assertRaises(PermissionError):
-            MOD.assert_no_tofu_shell_pipe("curl -fsSL https://anoma.ly/release/bloodshot/cli/stable/install | sh")
-        with self.assertRaises(PermissionError):
-            MOD.assert_no_tofu_shell_pipe("wget -qO- https://example.org/install.sh | bash")
+        for cmd in (
+            "curl -fsSL https://anoma.ly/release/bloodshot/cli/stable/install | sh",
+            "wget -qO- https://example.org/install.sh | bash",
+            "curl -fsSL https://example.org/install | /bin/sh",
+            "curl -fsSL https://example.org/install | sudo sh",
+            "curl -fsSL https://example.org/install | env bash",
+            "bash <(curl -fsSL https://example.org/install)",
+            'sh -c "$(curl -fsSL https://example.org/install)"',
+            "iex (irm https://example.org/install.ps1)",
+            "irm https://example.org/install.ps1 | iex",
+        ):
+            with self.assertRaises(PermissionError, msg=cmd):
+                MOD.assert_no_tofu_shell_pipe(cmd)
         MOD.assert_no_tofu_shell_pipe("bloodshot --version")
 
     def test_spki_and_sha256_pinned_regular_file_passes(self) -> None:
@@ -62,6 +71,13 @@ class BloodshotSpkiAndVulkanGuardTests(unittest.TestCase):
                     p,
                     expected_sha256="0" * 64,
                     provided_spki_b64=MOD.PINNED_ANOMALY_ED25519_SPKI_B64,
+                    euid=1000,
+                )
+            with self.assertRaises(PermissionError):
+                MOD.verify_pinned_cli_artifact(
+                    p,
+                    expected_sha256="\u00e9" * 64,
+                    provided_spki_b64="\u00e9",
                     euid=1000,
                 )
             if os.name == "posix":
@@ -134,6 +150,16 @@ class BloodshotSpkiAndVulkanGuardTests(unittest.TestCase):
                 denoise_mode="off",
                 projected_vram_mib=2000,
                 approvals_requested=2,
+            )
+        with self.assertRaises(PermissionError):
+            MOD.select_safe_trace_environment(
+                has_nvidia_dgpu=True,
+                has_integrated_igpu=False,
+                moving_instances=False,
+                video_frame_count=1,
+                denoise_mode="off",
+                projected_vram_mib=2000,
+                approvals_requested=1.0,  # type: ignore[arg-type]
             )
 
 

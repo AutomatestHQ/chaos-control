@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import hashlib
 import hmac
@@ -17,10 +18,31 @@ MAX_BINARY_BYTES = 512 * 1024 * 1024
 MAX_LOCAL_DGPU_VRAM_MIB = 4740
 MAX_APPROVALS = 1
 
-_PIPE_TO_SH_RE = re.compile(r"\b(?:curl|wget)\b[^|;\n]*\|\s*(?:ba|z|da|k)?sh\b", re.IGNORECASE)
+_PIPE_TO_SH_RE = re.compile(
+    r"(?:"
+    r"\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+|env\s+|/usr/bin/env\s+)?(?:/[^\s]+/)?(?:ba|z|da|k)?sh\b"
+    r"|\b(?:ba|z|da|k)?sh\b[^;\n]*(?:<\(\s*(?:curl|wget)\b|-c\s+[\"']?\$\(\s*(?:curl|wget)\b)"
+    r"|\b(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b[^|;\n]*\|\s*(?:iex|invoke-expression)\b"
+    r"|\b(?:iex|invoke-expression)\s*\(\s*(?:irm|iwr|invoke-restmethod|invoke-webrequest)\b"
+    r")",
+    re.IGNORECASE,
+)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _CHUNK_BYTES = 1024 * 1024
+
+
+def _effective_uid() -> int:
+    if hasattr(os, "geteuid"):
+        return int(os.geteuid())
+    if os.name == "nt":
+        try:
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+            return 0 if is_admin else 1000
+        except Exception:
+            return 0
+    return 0
 
 
 def assert_no_tofu_shell_pipe(command_text: str) -> None:
@@ -63,7 +85,8 @@ def _hash_regular_file_nofollow(artifact_path: pathlib.Path) -> tuple[int, str]:
             os.close(fd)
 
     st = os.lstat(artifact_path)
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    is_reparse = bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+    if stat.S_ISLNK(st.st_mode) or is_reparse or not stat.S_ISREG(st.st_mode):
         raise PermissionError("NON_REGULAR_OR_SYMLINK_ARTIFACT_FORBIDDEN")
     if os.name == "posix" and (st.st_mode & 0o002):
         raise PermissionError("WORLD_WRITABLE_ARTIFACT_FORBIDDEN")
@@ -91,18 +114,18 @@ def verify_pinned_cli_artifact(
     provided_spki_b64: str,
     euid: int | None = None,
 ) -> dict[str, object]:
-    if euid is None:
-        uid = os.geteuid() if hasattr(os, "geteuid") else 1000
-    else:
-        uid = euid
+    uid = _effective_uid() if euid is None else euid
     if uid == 0:
         raise PermissionError("ROOT_INSTALL_FORBIDDEN")
-    if not hmac.compare_digest(provided_spki_b64.strip(), PINNED_ANOMALY_ED25519_SPKI_B64):
+    if not hmac.compare_digest(
+        provided_spki_b64.strip().encode("utf-8"),
+        PINNED_ANOMALY_ED25519_SPKI_B64.encode("utf-8"),
+    ):
         raise PermissionError("SPKI_PIN_MISMATCH")
 
     total_bytes, digest = _hash_regular_file_nofollow(pathlib.Path(artifact_path))
     expected_norm = expected_sha256.strip().lower()
-    if not expected_norm or not hmac.compare_digest(digest, expected_norm):
+    if not expected_norm or not hmac.compare_digest(digest.encode("utf-8"), expected_norm.encode("utf-8")):
         raise PermissionError("ARTIFACT_SHA256_MISMATCH")
     return {"ok": True, "bytes": total_bytes, "sha256": digest}
 
@@ -117,7 +140,12 @@ def select_safe_trace_environment(
     projected_vram_mib: int,
     approvals_requested: int = 1,
 ) -> Mapping[str, str]:
-    if isinstance(approvals_requested, bool) or approvals_requested < 1 or approvals_requested > MAX_APPROVALS:
+    if (
+        isinstance(approvals_requested, bool)
+        or not isinstance(approvals_requested, int)
+        or approvals_requested < 1
+        or approvals_requested > MAX_APPROVALS
+    ):
         raise PermissionError("APPROVAL_BUDGET_EXCEEDED")
     if projected_vram_mib > MAX_LOCAL_DGPU_VRAM_MIB:
         raise MemoryError("VRAM_CAP_EXCEEDED")

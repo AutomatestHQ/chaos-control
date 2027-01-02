@@ -73,6 +73,22 @@ class TestCentralizedApprovalAndCodeactSandboxFence(unittest.TestCase):
         self.assertFalse(res_bad_cap["allowed"])
         self.assertIn("invalid_max_approvals:2", res_bad_cap["violations"])
 
+        # NaN approvals_used_in_campaign, float max_approvals, and non-ASCII pending digests must fail closed cleanly
+        res_nan = evaluate_action_approval_fence(
+            action="apply_approved_patch",
+            requester="agent",
+            approver="owner",
+            approval_mode="require_lease",
+            lease_digest=digest,
+            pending_lease_digests=["\u00e9" * 64],
+            approvals_used_in_campaign=float("nan"),  # type: ignore[arg-type]
+            max_approvals=1.0,  # type: ignore[arg-type]
+        )
+        self.assertFalse(res_nan["allowed"])
+        self.assertIn("invalid_max_approvals:1.0", res_nan["violations"])
+        self.assertIn("invalid_approvals_used:nan", res_nan["violations"])
+        self.assertIn("lease_digest_not_pending", res_nan["violations"])
+
     def test_allows_isolated_codeact_and_cached_loopback_slm(self) -> None:
         res = audit_codeact_and_slm_preflight(
             code_snippet="result = 2 + 2\nprint(result)",

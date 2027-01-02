@@ -131,12 +131,50 @@ class TestMob18CancelledErrorReceipt(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tid, "mob18-pub1")
         self.assertEqual(payload["status"], "error")
         self.assertEqual(payload["error_code"], "RELAY_SHUTDOWN_INTERRUPTED")
+        self.assertEqual(payload["dispatch_stage"], "DISPATCHED_IN_FLIGHT")
+        self.assertFalse(payload["safe_to_retry"])
+        self.assertTrue(payload["unknown_outcome_no_retry"])
+        self.assertEqual(payload["outcome_class"], "UNKNOWN_NO_RETRY")
         self.assertEqual(payload["steps_executed"], 0)
         self.assertFalse(payload["output"]["ok"])
         self.assertEqual(payload["output"]["error_code"], "RELAY_SHUTDOWN_INTERRUPTED")
         self.assertTrue(payload["output"]["unknown_outcome_no_retry"])
         self.assertIn("UNKNOWN_NO_RETRY", payload["summary"])
-        self.assertTrue(payload.get("completed_at"))
+        self.assertTrue(str(payload.get("completed_at") or "").endswith("Z"))
+
+    async def test_cancelled_during_download_emits_safe_pre_dispatch_receipt(self) -> None:
+        file_meta = {
+            "id": "file-mob18-pre",
+            "name": "task-mob18-pre.json",
+            "shared": False,
+            "ownedByMe": True,
+            "appProperties": {"target_slot": "desktop"},
+        }
+        fake = _FakeDriveClient(file_meta, {"task_id": "mob18-pre", "cmd": "ping"})
+        download_started = asyncio.Event()
+        hold_open = asyncio.Event()
+        real_to_thread = asyncio.to_thread
+
+        async def _intercept_to_thread(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            if fn == fake.download_json:
+                download_started.set()
+                await hold_open.wait()
+            return await real_to_thread(fn, *args, **kwargs)
+
+        with mock.patch.object(relay.asyncio, "to_thread", side_effect=_intercept_to_thread):
+            worker = asyncio.create_task(relay.process_drive_queue_once(self.state, drive_client=fake))
+            await asyncio.wait_for(download_started.wait(), timeout=2.0)
+            worker.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await worker
+
+        self.assertEqual(len(fake.results), 1)
+        tid, payload = fake.results[0]
+        self.assertEqual(tid, "mob18-pre")
+        self.assertEqual(payload["dispatch_stage"], "CLAIMED_PRE_DOWNLOAD")
+        self.assertTrue(payload["safe_to_retry"])
+        self.assertFalse(payload["unknown_outcome_no_retry"])
+        self.assertEqual(payload["outcome_class"], "SAFE_PRE_DISPATCH_RETRY")
 
     async def test_cancelled_receipt_upload_error_still_reraises(self) -> None:
         file_meta = {

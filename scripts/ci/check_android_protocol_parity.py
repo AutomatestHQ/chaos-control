@@ -37,7 +37,30 @@ REQ_PAIRS = (("desc", "content_desc"), ("ref", "node_ref"))
 _KEY_RE = re.compile(r'req\.(?:opt|get)\w*\(\s*"([^"]+)"|req\.has\(\s*"([^"]+)"')
 _PAIR_RE = re.compile(r'resolveAliasedStrictSelector\(\s*req\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)')
 _CASE_RE = re.compile(r'case\s+"([^"]+)"\s*:')
+_EQ_RE = re.compile(r'"([a-z][a-z0-9_.]*)"\s*\.equals\(|\.equals\(\s*"([a-z][a-z0-9_.]*)"\s*\)')
+_CMD_CONST_RE = re.compile(r'\bCMD_[A-Z0-9_]+\s*=\s*"([a-z][a-z0-9_.]*)"')
+_AS_LIST_RE = re.compile(r'Arrays\.asList\((.*?)\)', re.DOTALL)
 _STR_RE = re.compile(r'"([a-z][a-z0-9_.]*)"')
+_JAVA_TOKEN_RE = re.compile(
+    r'"""[\s\S]*?"""|"(?:\\[^\r\n]|[^"\\\r\n])*"|\'(?:\\[^\r\n]|[^\'\\\r\n])*\'|//[^\r\n]*|/\*[\s\S]*?\*/'
+)
+
+
+def _strip_java_comments(src: str) -> str:
+    return _JAVA_TOKEN_RE.sub(
+        lambda m: " " if m.group(0).startswith(("//", "/*")) else m.group(0),
+        src,
+    )
+
+
+def _extract_java_commands(clean_src: str) -> set[str]:
+    cmds = set(_CASE_RE.findall(clean_src))
+    for m in _EQ_RE.finditer(clean_src):
+        cmds.add(m.group(1) or m.group(2))
+    cmds.update(_CMD_CONST_RE.findall(clean_src))
+    for blk in _AS_LIST_RE.findall(clean_src):
+        cmds.update(_STR_RE.findall(blk))
+    return cmds
 
 
 def _registry_names(path: Path) -> set[str]:
@@ -53,9 +76,10 @@ def _registry_names(path: Path) -> set[str]:
 
 
 def extract_selector_keys(src: str) -> tuple[set[str], set[tuple[str, str]]]:
-    keys = {m.group(1) or m.group(2) for m in _KEY_RE.finditer(src)}
+    clean = _strip_java_comments(src)
+    keys = {m.group(1) or m.group(2) for m in _KEY_RE.finditer(clean)}
     pairs: set[tuple[str, str]] = set()
-    for m in _PAIR_RE.finditer(src):
+    for m in _PAIR_RE.finditer(clean):
         a, b = m.group(1), m.group(2)
         keys.update((a, b))
         pairs.update(((a, b), (b, a)))
@@ -72,17 +96,20 @@ def audit_parity(
 ) -> dict[str, Any]:
     shared = sorted(json.loads(manifest_path.read_text(encoding="utf-8"))["sets"]["SHARED_V3_COMMANDS"])
     reg = _registry_names(registry_path)
-    bg = bg_service_path.read_text(encoding="utf-8", errors="replace")
-    jcmds = set(_CASE_RE.findall(bg))
+    bg_raw = bg_service_path.read_text(encoding="utf-8", errors="replace")
+    bg_clean = _strip_java_comments(bg_raw)
+    jcmds = _extract_java_commands(bg_clean)
     for p in sorted(java_dir.glob("*.java")):
-        jcmds.update(_STR_RE.findall(bg if p == bg_service_path else p.read_text(encoding="utf-8", errors="replace")))
+        if p == bg_service_path:
+            continue
+        jcmds.update(_extract_java_commands(_strip_java_comments(p.read_text(encoding="utf-8", errors="replace"))))
     m_reg = [c for c in shared if c not in reg]
     m_java = [c for c in shared if not any(x in jcmds for x in (c,) + ALIASES.get(c, ()))]
-    keys, pairs = extract_selector_keys(bg)
+    keys, pairs = extract_selector_keys(bg_raw)
     m_pairs = [
         [a, b]
         for a, b in (REQ_PAIRS if strict_selector_aliases else ())
-        if (a, b) not in pairs and not (a in keys and b in keys)
+        if (a, b) not in pairs
     ]
     return {
         "ok": not m_reg and not m_java and not m_pairs,

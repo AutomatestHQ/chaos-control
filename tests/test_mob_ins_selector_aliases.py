@@ -99,6 +99,7 @@ public class SelectorAliasHarness {{
         eq("n12", resolveAliasedStrictSelector(new JSONObject().put("node_ref", "n12"), "node_ref", "ref"), "node_ref only");
         eq("Share", resolveAliasedStrictSelector(new JSONObject().put("content_desc", "Share").put("desc", "Share"), "content_desc", "desc"), "identical dual");
         eq("Share", resolveAliasedStrictSelector(new JSONObject().put("content_desc", "   ").put("desc", "Share"), "content_desc", "desc"), "blank primary");
+        eq("Share", resolveAliasedStrictSelector(new JSONObject().put("content_desc", "Share").put("desc", "   "), "content_desc", "desc"), "blank alias");
         eq("", resolveAliasedStrictSelector(new JSONObject(), "content_desc", "desc"), "neither set");
         try {{
             resolveAliasedStrictSelector(new JSONObject().put("content_desc", "Share").put("desc", "Save"), "content_desc", "desc");
@@ -108,6 +109,18 @@ public class SelectorAliasHarness {{
             if (!msg.contains("content_desc") || !msg.contains("desc")) {{
                 throw new AssertionError("Unexpected conflict message: " + msg);
             }}
+        }}
+        try {{
+            resolveAliasedStrictSelector(new JSONObject().put("content_desc", "Share").put("desc", " Share "), "content_desc", "desc");
+            throw new AssertionError("Expected IllegalArgumentException for whitespace-mismatch conflict");
+        }} catch (IllegalArgumentException expected) {{
+            // expected
+        }}
+        try {{
+            resolveAliasedStrictSelector(new JSONObject().put("desc", 123), "content_desc", "desc");
+            throw new AssertionError("Expected IllegalArgumentException for non-string alias");
+        }} catch (IllegalArgumentException expected) {{
+            // expected
         }}
         System.out.println("HARNESS_OK");
     }}

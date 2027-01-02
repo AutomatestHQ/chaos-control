@@ -13,6 +13,7 @@ class TestVoiceRefinementCheckpointAndCorsGuard(unittest.TestCase):
         self.assertTrue(mod.verify_approval_budget(1))
         self.assertFalse(mod.verify_approval_budget(2))
         self.assertFalse(mod.verify_approval_budget(True))
+        self.assertFalse(mod.verify_approval_budget(1.0))  # type: ignore[arg-type]
 
     def test_cors_auth_ordering(self) -> None:
         self.assertEqual(
@@ -48,6 +49,9 @@ class TestVoiceRefinementCheckpointAndCorsGuard(unittest.TestCase):
         self.assertEqual(dec.status_code, 429)
         dec2, _ = mod.evaluate_persistent_pin_attempt(state, pin_match=True, now_epoch_s=200.0)
         self.assertFalse(dec2.allowed)
+        dec_nan, _ = mod.evaluate_persistent_pin_attempt(state, pin_match=True, now_epoch_s=float("nan"))
+        self.assertFalse(dec_nan.allowed)
+        self.assertEqual(dec_nan.status_code, 400)
         dec3, state3 = mod.evaluate_persistent_pin_attempt(state, pin_match=True, now_epoch_s=500.0)
         self.assertTrue(dec3.allowed)
         self.assertEqual(state3["failed_attempts"], 0)
@@ -56,6 +60,7 @@ class TestVoiceRefinementCheckpointAndCorsGuard(unittest.TestCase):
         e = mod.compute_checkpoint_digest("p001", b"audio-bytes")
         self.assertFalse(mod.should_resume_piece(e, e.sha256_hex))
         self.assertTrue(mod.should_resume_piece(e, "0" * 64))
+        self.assertTrue(mod.should_resume_piece(e, "\u00e9" * 64))
         self.assertTrue(mod.should_resume_piece(None, e.sha256_hex))
 
     def test_safe_speed_rate(self) -> None:

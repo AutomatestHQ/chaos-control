@@ -961,6 +961,7 @@ class _WsClient:
         *,
         frame_gen: int | None = None,
         min_frame_gen: int | None = None,
+        min_gen_supplier: Any = None,
     ) -> bool:
         encoded = json.dumps(doc, separators=(",", ":")).encode("utf-8")
         frame = _ws_encode_frame(encoded, opcode=0x1)
@@ -968,6 +969,10 @@ class _WsClient:
             if min_frame_gen is not None and min_frame_gen > self.last_frame_gen:
                 self.last_frame_gen = min_frame_gen
             if frame_gen is not None:
+                if min_gen_supplier is not None:
+                    floor_gen = int(min_gen_supplier())
+                    if floor_gen > self.last_frame_gen:
+                        self.last_frame_gen = floor_gen
                 if frame_gen <= self.last_frame_gen:
                     return True
                 self.last_frame_gen = frame_gen
@@ -3118,6 +3123,7 @@ class DesktopCompanionServer:
         self._frames: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_FRAME_BUFFER)
         self._frame_count = 0
         self._frame_gen = 0
+        self._min_accepted_frame_gen = 0
         self._last_cached_frame_gen = 0
         self._last_fps = 0.0
         self._last_frame_ts = 0.0
@@ -3231,6 +3237,7 @@ class DesktopCompanionServer:
                     self._frames.clear()
                     self._frame_gen += 1
                     status_min_gen = self._frame_gen
+                    self._min_accepted_frame_gen = status_min_gen
                     self._last_cached_frame_gen = 0
                     self._last_fps = 0.0
             self.broadcast_event({"type": "stream.status", **res}, min_frame_gen=status_min_gen)
@@ -3245,6 +3252,7 @@ class DesktopCompanionServer:
                 self._frames.clear()
                 self._frame_gen += 1
                 status_min_gen = self._frame_gen
+                self._min_accepted_frame_gen = status_min_gen
                 self._last_cached_frame_gen = 0
                 self._last_fps = 0.0
             self.broadcast_event({"type": "stream.status", **res}, min_frame_gen=status_min_gen)
@@ -3278,6 +3286,10 @@ class DesktopCompanionServer:
             return 0
         return self.broadcast_event({"type": "fleet.update", "devices": devices})
 
+    def _get_min_accepted_frame_gen(self) -> int:
+        with self._frame_lock:
+            return self._min_accepted_frame_gen
+
     def broadcast_event(
         self,
         doc: dict[str, Any],
@@ -3289,8 +3301,14 @@ class DesktopCompanionServer:
             clients = list(self._ws_clients)
         sent = 0
         dead: list[_WsClient] = []
+        supplier = self._get_min_accepted_frame_gen if frame_gen is not None else None
         for client in clients:
-            if client.send_json(doc, frame_gen=frame_gen, min_frame_gen=min_frame_gen):
+            if client.send_json(
+                doc,
+                frame_gen=frame_gen,
+                min_frame_gen=min_frame_gen,
+                min_gen_supplier=supplier,
+            ):
                 sent += 1
             else:
                 dead.append(client)
@@ -3317,7 +3335,7 @@ class DesktopCompanionServer:
         return doc
 
     def reserve_ws_client(self, sock: socket.socket) -> _WsClient | None:
-        client = _WsClient(sock)
+        client = _WsClient(sock, last_frame_gen=self._get_min_accepted_frame_gen())
         with self._ws_lock:
             if len(self._ws_clients) >= MAX_WS_CLIENTS:
                 return None

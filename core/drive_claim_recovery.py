@@ -29,7 +29,7 @@ def build_shutdown_interrupted_receipt(
     steps_executed: int = 0,
     completed_at: str | None = None,
 ) -> dict[str, Any]:
-    if isinstance(steps_executed, bool) or steps_executed < 0:
+    if isinstance(steps_executed, bool) or not isinstance(steps_executed, int) or steps_executed < 0:
         raise ValueError("steps_executed must be non-negative")
     ts = completed_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     safe = stage in _PRE and steps_executed == 0

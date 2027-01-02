@@ -1239,6 +1239,30 @@ public class Hints290Driver {
             m4 = _ws_recv_json(buf_cli, timeout=2.0)
             self.assertEqual(m4["type"], "stream.status")
 
+            # Simulate concurrent interleaving BEFORE stream.status reaches a client:
+            # server bumps _min_accepted_frame_gen under _frame_lock while existing client has not yet
+            # received stream.status; stale frame (gen < _min_accepted_frame_gen) MUST be dropped atomically.
+            with srv._frame_lock:
+                srv._frame_gen += 1
+                racing_stale_gen = srv._frame_gen
+                srv._frame_gen += 1
+                srv._min_accepted_frame_gen = srv._frame_gen
+            srv.broadcast_event({"type": "stream.frame", "seq": 99, "device": "dev-old"}, frame_gen=racing_stale_gen)
+            self.assertEqual(ws_client.last_frame_gen, 8)
+            srv.broadcast_event({"type": "stream.status", "ok": True, "streaming": False}, min_frame_gen=8)
+            m5 = _ws_recv_json(buf_cli, timeout=2.0)
+            self.assertEqual(m5["type"], "stream.status")
+
+            # Newly reserved client inherits _min_accepted_frame_gen immediately on registration
+            s_srv2, s_cli2 = socket.socketpair()
+            try:
+                ws_client2 = srv.reserve_ws_client(s_srv2)
+                assert ws_client2 is not None
+                self.assertEqual(ws_client2.last_frame_gen, 8)
+            finally:
+                s_srv2.close()
+                s_cli2.close()
+
             # Verify _parse_flag_secure strict fail-closed semantics
             self.assertFalse(_COMPANION_MOD._parse_flag_secure(""))
             self.assertFalse(_COMPANION_MOD._parse_flag_secure("false"))

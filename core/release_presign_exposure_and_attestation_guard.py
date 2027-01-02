@@ -42,11 +42,19 @@ def evaluate_presign_mutation_gate(
     reasons: list[str] = []
     if stage not in LIFECYCLE:
         reasons.append("STAGE")
-    if isinstance(approvals_requested, bool) or approvals_requested != MAX_APPROVALS:
+    if isinstance(approvals_requested, bool) or not isinstance(approvals_requested, int) or approvals_requested != MAX_APPROVALS:
         reasons.append("APPROVALS")
-    if any(_is_exposed_artifact(f) for f in (exposed_files or ())):
+    if isinstance(exposed_files, (str, bytes)):
+        exposed_iter: Iterable[object] = (exposed_files,)
+    else:
+        exposed_iter = exposed_files or ()
+    if any(_is_exposed_artifact(f) for f in exposed_iter):
         reasons.append("EXPOSED")
-    if debug_flags and any(str(flag).strip() for flag in debug_flags):
+    if isinstance(debug_flags, (str, bytes)):
+        flags_iter: Iterable[object] = (debug_flags,)
+    else:
+        flags_iter = debug_flags or ()
+    if any(str(flag).strip() for flag in flags_iter):
         reasons.append("DEBUG")
     return {"allow": not reasons, "reasons": reasons}
 
@@ -62,13 +70,18 @@ def verify_pinned_attestation(
     expected_norm = str(expected_hex or "").strip().lower()
     spki_norm = str(spki_sha256 or "").strip().lower()
 
-    integrity_ok = bool(digest_norm and expected_norm and hmac.compare_digest(digest_norm, expected_norm))
+    integrity_ok = bool(
+        digest_norm
+        and expected_norm
+        and hmac.compare_digest(digest_norm.encode("utf-8"), expected_norm.encode("utf-8"))
+    )
     pin_matched = False
     if spki_norm:
+        spki_b = spki_norm.encode("utf-8")
         for pin in pinned_spkis or ():
             pin_norm = str(pin or "").strip().lower()
             if pin_norm:
-                pin_matched |= hmac.compare_digest(spki_norm, pin_norm)
+                pin_matched |= hmac.compare_digest(spki_b, pin_norm.encode("utf-8"))
 
     return {
         "integrity_ok": integrity_ok,

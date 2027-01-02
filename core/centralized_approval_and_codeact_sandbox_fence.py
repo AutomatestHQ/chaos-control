@@ -60,7 +60,7 @@ def evaluate_action_approval_fence(
     violations: list[str] = []
     action_norm = action.strip()
 
-    if isinstance(max_approvals, bool) or max_approvals != MAX_APPROVALS:
+    if isinstance(max_approvals, bool) or not isinstance(max_approvals, int) or max_approvals != MAX_APPROVALS:
         violations.append(f"invalid_max_approvals:{max_approvals}")
 
     if action_norm not in ALLOWED_ACTIONS:
@@ -85,16 +85,17 @@ def evaluate_action_approval_fence(
             violations.append("missing_or_invalid_lease_digest")
         else:
             pending_matched = False
+            norm_digest_b = norm_digest.encode("utf-8")
             for candidate in pending_lease_digests:
                 cand_norm = str(candidate or "").strip().lower()
                 if cand_norm:
-                    pending_matched |= hmac.compare_digest(norm_digest, cand_norm)
+                    pending_matched |= hmac.compare_digest(norm_digest_b, cand_norm.encode("utf-8"))
             if not pending_matched:
                 violations.append("lease_digest_not_pending")
 
-    if isinstance(approvals_used_in_campaign, bool) or approvals_used_in_campaign < 0:
+    if isinstance(approvals_used_in_campaign, bool) or not isinstance(approvals_used_in_campaign, int) or approvals_used_in_campaign < 0:
         violations.append(f"invalid_approvals_used:{approvals_used_in_campaign}")
-    elif requires_lease and approvals_used_in_campaign >= max_approvals:
+    elif requires_lease and isinstance(max_approvals, int) and not isinstance(max_approvals, bool) and approvals_used_in_campaign >= max_approvals:
         violations.append(f"approval_budget_exhausted:{approvals_used_in_campaign}>={max_approvals}")
 
     return {

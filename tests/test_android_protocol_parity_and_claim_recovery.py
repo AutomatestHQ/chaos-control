@@ -52,12 +52,30 @@ class TestAndroidProtocolParityAndClaimRecovery(unittest.TestCase):
                 audit_parity(manifest_path=m, bg_service_path=bg, java_dir=t, strict_selector_aliases=True)["ok"]
             )
 
-    def test_strict_aliases_fail_when_missing(self) -> None:
+    def test_strict_aliases_fail_when_missing_or_split_or_commented(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             m, bg, t = _fx(tmp, ["ping"], 'case "ping": req.optString("resource_id");')
             r = audit_parity(manifest_path=m, bg_service_path=bg, java_dir=t, strict_selector_aliases=True)
             self.assertFalse(r["ok"])
             self.assertEqual(len(r["missing_alias_pairs"]), 2)
+
+            # Split raw req.optString without resolveAliasedStrictSelector MUST fail strict mode
+            m2, bg2, t2 = _fx(
+                tmp,
+                ["ping"],
+                'case "ping": req.optString("desc"); req.optString("content_desc"); '
+                'req.optString("ref"); req.optString("node_ref"); '
+                '// resolveAliasedStrictSelector(req,"desc","content_desc");',
+            )
+            r2 = audit_parity(manifest_path=m2, bg_service_path=bg2, java_dir=t2, strict_selector_aliases=True)
+            self.assertFalse(r2["ok"])
+            self.assertEqual(len(r2["missing_alias_pairs"]), 2)
+
+            # Commented-out command case must not satisfy parity
+            m3, bg3, t3 = _fx(tmp, ["ping", "ui.ghost"], 'case "ping": break; /* case "ui.ghost": break; */')
+            r3 = audit_parity(manifest_path=m3, bg_service_path=bg3, java_dir=t3, strict_selector_aliases=False)
+            self.assertFalse(r3["ok"])
+            self.assertIn("ui.ghost", r3["missing_in_java"])
 
     def test_pre_dispatch_receipt_retryable(self) -> None:
         for st in (ClaimDispatchStage.CLAIMED_PRE_DOWNLOAD, ClaimDispatchStage.DOWNLOADED_PRE_DISPATCH):

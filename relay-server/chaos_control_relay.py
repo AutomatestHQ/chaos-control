@@ -7263,14 +7263,15 @@ async def process_drive_queue_once(
                 continue
 
         # Single-claim guarantee: rename to DONE_<name> BEFORE downloading or executing.
-        await asyncio.to_thread(client.claim_file, access_token, file_id, file_name)
-
         task_id = _derive_task_id(file_name, {})
+        dispatch_stage = "CLAIMED_PRE_DOWNLOAD"
         try:
+            await asyncio.to_thread(client.claim_file, access_token, file_id, file_name)
             task_doc = await asyncio.to_thread(client.download_json, access_token, file_id)
             if not isinstance(task_doc, dict):
                 raise ValueError("Task payload must be a JSON object.")
             task_id = _derive_task_id(file_name, task_doc)
+            dispatch_stage = "DOWNLOADED_PRE_DISPATCH"
             hb_fn = getattr(client, "upload_running_heartbeat", None)
             hb_stop = asyncio.Event()
             done_event = threading.Event()
@@ -7321,6 +7322,7 @@ async def process_drive_queue_once(
 
                 hb_task = asyncio.create_task(_emit_running_heartbeats())
             try:
+                dispatch_stage = "DISPATCHED_IN_FLIGHT"
                 result_payload = await _execute_drive_task_payload(state, task_id, task_doc)
             finally:
                 with hb_lock:
@@ -7345,21 +7347,30 @@ async def process_drive_queue_once(
                         if outer_cancelled:
                             raise
         except asyncio.CancelledError:
+            safe_to_retry = dispatch_stage in ("CLAIMED_PRE_DOWNLOAD", "DOWNLOADED_PRE_DISPATCH")
+            outcome_class = "SAFE_PRE_DISPATCH_RETRY" if safe_to_retry else "UNKNOWN_NO_RETRY"
             cancel_payload = {
                 "task_id": task_id,
                 "status": "error",
                 "error_code": "RELAY_SHUTDOWN_INTERRUPTED",
+                "dispatch_stage": dispatch_stage,
+                "safe_to_retry": safe_to_retry,
+                "unknown_outcome_no_retry": not safe_to_retry,
+                "outcome_class": outcome_class,
                 "summary": (
-                    f"Relay worker cancelled (shutdown/SIGTERM) after claiming '{file_name}'; "
-                    "outcome unknown (UNKNOWN_NO_RETRY)."
+                    f"Relay worker cancelled (shutdown/SIGTERM) at stage {dispatch_stage} "
+                    f"for '{file_name}' ({outcome_class})."
                 ),
                 "steps_executed": 0,
                 "output": {
                     "ok": False,
                     "error_code": "RELAY_SHUTDOWN_INTERRUPTED",
-                    "unknown_outcome_no_retry": True,
+                    "dispatch_stage": dispatch_stage,
+                    "safe_to_retry": safe_to_retry,
+                    "unknown_outcome_no_retry": not safe_to_retry,
+                    "outcome_class": outcome_class,
                 },
-                "completed_at": datetime.now(timezone.utc).isoformat(),
+                "completed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             }
             try:
                 await asyncio.wait_for(

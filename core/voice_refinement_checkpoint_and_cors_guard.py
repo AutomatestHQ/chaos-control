@@ -63,6 +63,11 @@ def evaluate_persistent_pin_attempt(
     """Evaluate a 6-digit LAN PIN attempt with persistent lockout across restarts."""
     failed = int(state.get("failed_attempts", 0))
     locked_until = float(state.get("locked_until_s", 0.0))
+    if isinstance(now_epoch_s, bool) or not math.isfinite(now_epoch_s) or not math.isfinite(locked_until):
+        return (
+            AuthGateDecision(False, 400, "invalid_timestamp", 0),
+            {"failed_attempts": failed, "locked_until_s": locked_until if math.isfinite(locked_until) else 0.0},
+        )
     if now_epoch_s < locked_until:
         return (
             AuthGateDecision(False, 429, "locked_out", 0),
@@ -95,7 +100,11 @@ def compute_checkpoint_digest(piece_id: str, payload: bytes) -> CheckpointEntry:
 
 
 def verify_approval_budget(approvals_requested: int) -> bool:
-    return not isinstance(approvals_requested, bool) and approvals_requested == MAX_APPROVALS
+    return (
+        not isinstance(approvals_requested, bool)
+        and isinstance(approvals_requested, int)
+        and approvals_requested == MAX_APPROVALS
+    )
 
 
 def should_resume_piece(entry: CheckpointEntry | None, expected_sha256: str) -> bool:
@@ -104,7 +113,7 @@ def should_resume_piece(entry: CheckpointEntry | None, expected_sha256: str) -> 
         return True
     actual = entry.sha256_hex.strip().lower()
     expected = (expected_sha256 or "").strip().lower()
-    return not (actual and expected and hmac.compare_digest(actual, expected))
+    return not (actual and expected and hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8")))
 
 
 def validate_safe_speed_rate(rate: float) -> bool:

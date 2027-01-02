@@ -38,6 +38,10 @@ class TestReleasePresignExposureAndAttestationGuard(unittest.TestCase):
         self.assertFalse(bool_approval["allow"])
         self.assertEqual(bool_approval["reasons"], ["APPROVALS"])
 
+        float_and_str = evaluate_presign_mutation_gate("VERIFY", False, "secret.env", [], 1.0)  # type: ignore[arg-type]
+        self.assertFalse(float_and_str["allow"])
+        self.assertEqual(set(float_and_str["reasons"]), {"APPROVALS", "EXPOSED"})
+
     def test_separates_digest_integrity_from_pinned_spki_auth(self) -> None:
         self.assertEqual(
             verify_pinned_attestation("aa", "AA", "bb", ["cc"]),
@@ -53,6 +57,11 @@ class TestReleasePresignExposureAndAttestationGuard(unittest.TestCase):
         )
         self.assertEqual(
             verify_pinned_attestation("", "", "bb", ["bb"]),
+            {"integrity_ok": False, "authenticated_pinned": False},
+        )
+        # Non-ASCII values must fail closed cleanly without raising TypeError
+        self.assertEqual(
+            verify_pinned_attestation("aa", "\u00e9", "\u00e9", ["\u00e9"]),
             {"integrity_ok": False, "authenticated_pinned": False},
         )
 
