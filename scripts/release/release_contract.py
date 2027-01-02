@@ -721,7 +721,9 @@ def upgrade_local_desktop(
         if str(eff_env.get("CHAOS_SKIP_SYSTEMCTL") or "").strip() != "1":
             if (
                 str(eff_env.get("CHAOS_TEST_FORBID_LIVE_SYSTEMD") or "").strip() == "1"
+                or str(os.environ.get("CHAOS_TEST_FORBID_LIVE_SYSTEMD") or "").strip() == "1"
                 or bool(eff_env.get("PYTEST_CURRENT_TEST"))
+                or bool(os.environ.get("PYTEST_CURRENT_TEST"))
             ):
                 raise PermissionError(
                     "LIVE_SYSTEMD_MUTATION_FORBIDDEN_IN_TEST: refusing to execute live "

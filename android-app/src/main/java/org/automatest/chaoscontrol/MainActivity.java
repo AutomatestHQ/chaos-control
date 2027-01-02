@@ -3671,7 +3671,7 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         View statusDot = new View(this);
         int dotPx = dp(VrCopilotCardModel.STATUS_DOT_DP);
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dotPx, dotPx);
-        dotLp.rightMargin = dp(8);
+        dotLp.setMarginEnd(dp(8));
         statusDot.setLayoutParams(dotLp);
         GradientDrawable dotDrawable = new GradientDrawable();
         dotDrawable.setShape(GradientDrawable.OVAL);
@@ -3704,6 +3704,8 @@ public final class MainActivity extends Activity implements ShizukuBridgeManager
         Button closeBtn = new Button(this);
         closeBtn.setText("\u2715");
         closeBtn.setAllCaps(false);
+        closeBtn.setIncludeFontPadding(false);
+        closeBtn.setGravity(Gravity.CENTER);
         closeBtn.setContentDescription("Close VR Co-Pilot card");
         closeBtn.setMinWidth(closeBtnPx);
         closeBtn.setMinimumWidth(closeBtnPx);

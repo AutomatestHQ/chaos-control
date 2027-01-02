@@ -485,8 +485,122 @@ class TestSystemdMemorySwapAndIsolation468And461(unittest.TestCase):
                 )
             self.assertIn("LIVE_SYSTEMD_MUTATION_FORBIDDEN_IN_TEST", str(ctx_rs.exception))
 
+            # PR #472 P3: custom empty env={} inside pytest MUST still hit os.environ fallback
+            # for PYTEST_CURRENT_TEST and CHAOS_TEST_FORBID_LIVE_SYSTEMD, while honoring CHAOS_SKIP_SYSTEMCTL=1.
+            fake_ok = subprocess.CompletedProcess(args=["bash"], returncode=0, stdout="", stderr="")
+            with mock.patch.object(release_contract.subprocess, "run", return_value=fake_ok) as m_run:
+                with mock.patch.dict(os.environ, {"PYTEST_CURRENT_TEST": "test::case"}, clear=False):
+                    os.environ.pop("CHAOS_TEST_FORBID_LIVE_SYSTEMD", None)
+                    with self.assertRaises(PermissionError) as ctx_empty_pytest:
+                        release_contract.upgrade_local_desktop(
+                            bundle_dir,
+                            install_dir=dest_dir,
+                            bin_dir=bin_dir,
+                            restart_service=True,
+                            dry_run=False,
+                            allow_ephemeral_install_dir=True,
+                            env={},
+                        )
+                    self.assertIn("LIVE_SYSTEMD_MUTATION_FORBIDDEN_IN_TEST", str(ctx_empty_pytest.exception))
+
+                with mock.patch.dict(os.environ, {"CHAOS_TEST_FORBID_LIVE_SYSTEMD": "1"}, clear=False):
+                    os.environ.pop("PYTEST_CURRENT_TEST", None)
+                    with self.assertRaises(PermissionError) as ctx_empty_forbid:
+                        release_contract.upgrade_local_desktop(
+                            bundle_dir,
+                            install_dir=dest_dir,
+                            bin_dir=bin_dir,
+                            restart_service=True,
+                            dry_run=False,
+                            allow_ephemeral_install_dir=True,
+                            env={},
+                        )
+                    self.assertIn("LIVE_SYSTEMD_MUTATION_FORBIDDEN_IN_TEST", str(ctx_empty_forbid.exception))
+
+                m_run.reset_mock()
+                with mock.patch.dict(
+                    os.environ,
+                    {"PYTEST_CURRENT_TEST": "test::case", "CHAOS_TEST_FORBID_LIVE_SYSTEMD": "1"},
+                    clear=False,
+                ):
+                    skip_res = release_contract.upgrade_local_desktop(
+                        bundle_dir,
+                        install_dir=dest_dir,
+                        bin_dir=bin_dir,
+                        restart_service=True,
+                        dry_run=False,
+                        allow_ephemeral_install_dir=True,
+                        env={"CHAOS_SKIP_SYSTEMCTL": "1"},
+                    )
+                self.assertTrue(skip_res["ok"])
+                self.assertFalse(skip_res["service_restarted"])
+                self.assertEqual(m_run.call_count, 1)
+
         after_snap = _live_desktop_unit_snapshot()
         self.assertEqual(before_snap, after_snap, "Live ~/.config/systemd/user/chaos-control-desktop.service mutated!")
+
+
+class TestPr472P3FollowUps(unittest.TestCase):
+    def test_truncate_and_scrub_applies_tail_guard_on_small_custom_cap(self) -> None:
+        # Cut mid-secret at small custom pipe cap: truncated_before_scrub is False, cap_exceeded is True.
+        raw_small = b"OK_PREFIX_" + b"ghp_" + b"Q" * 16
+        out_small, trunc_small, _, _ = bridge_mod.ScopedCliRunner._truncate_and_scrub(
+            raw_small,
+            cap_exceeded=True,
+            max_chars=bridge_mod.ScopedCliRunner.MAX_OUTPUT_CHARS,
+            tail_overlap=bridge_mod.ScopedCliRunner.SCRUB_TAIL_OVERLAP,
+            scrub_placeholders_fn=None,
+            secret_values={},
+        )
+        self.assertTrue(trunc_small)
+        self.assertEqual(out_small, "")
+        self.assertNotIn("ghp_", out_small)
+
+        # Output slightly larger than the 512-char default tail_guard keeps prefix and trims split tail.
+        raw_medium = (b"SAFE_" * 40) + (b"X" * 400) + b"ghp_" + (b"Z" * 12)
+        out_med, trunc_med, _, _ = bridge_mod.ScopedCliRunner._truncate_and_scrub(
+            raw_medium,
+            cap_exceeded=True,
+            max_chars=bridge_mod.ScopedCliRunner.MAX_OUTPUT_CHARS,
+            tail_overlap=bridge_mod.ScopedCliRunner.SCRUB_TAIL_OVERLAP,
+            scrub_placeholders_fn=None,
+            secret_values={},
+        )
+        self.assertTrue(trunc_med)
+        self.assertTrue(out_med.startswith("SAFE_"))
+        self.assertEqual(len(out_med), len(raw_medium) - 512)
+        self.assertNotIn("ghp_", out_med)
+
+    def test_close_win32_job_handle_sets_argtypes_and_restype(self) -> None:
+        import ctypes
+
+        calls: list[int] = []
+
+        class _FakeCloseHandle:
+            argtypes = None
+            restype = None
+
+            def __call__(self, handle: int) -> int:
+                calls.append(handle)
+                return 1
+
+        fake_close = _FakeCloseHandle()
+        fake_kernel32 = mock.Mock()
+        fake_kernel32.CloseHandle = fake_close
+        fake_proc = mock.Mock()
+        fake_proc._chaos_job = 0x123456789ABC
+
+        with (
+            mock.patch.object(bridge_mod.os, "name", "nt"),
+            mock.patch.object(ctypes, "WinDLL", create=True, return_value=fake_kernel32) as m_windll,
+        ):
+            bridge_mod.ScopedCliRunner._close_win32_job_handle(fake_proc)
+
+        m_windll.assert_called_once_with("kernel32", use_last_error=True)
+        self.assertEqual(fake_close.argtypes, [ctypes.c_void_p])
+        self.assertIs(fake_close.restype, ctypes.c_int)
+        self.assertEqual(calls, [0x123456789ABC])
+        self.assertIsNone(fake_proc._chaos_job)
 
 
 if __name__ == "__main__":

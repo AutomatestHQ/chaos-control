@@ -1952,12 +1952,14 @@ public final class LiveScreenMirrorActivity extends Activity implements ChaosRel
         LinearLayout header = new LinearLayout(ctx);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(20), dp(14), dp(12), dp(8));
+        header.setPaddingRelative(dp(20), dp(14), dp(12), dp(8));
 
         TextView titleTv = new TextView(ctx);
         titleTv.setText(title == null ? "" : title);
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setIncludeFontPadding(false);
+        titleTv.setPaddingRelative(0, 0, dp(8), 0);
         titleTv.setTextColor(tokens.textPrimary);
         titleTv.setLayoutParams(new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));

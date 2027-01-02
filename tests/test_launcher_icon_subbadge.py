@@ -36,8 +36,8 @@ CANONICAL_PATHS: tuple[str, ...] = (
 
 CANONICAL_SHA256: dict[str, str] = {
     "symbol-primary.svg": "a4e5d4d9bb3ae6dab85d7e1328dde8268985b69137d908f22e075d08329a02b8",
-    "lockup-light.svg": "07db6420ddbf197cb8aba00530e3bd28d1848293798891515e10d5cc7380b3c2",
-    "lockup-dark.svg": "4b3fced35c0e5c9f6edafcf594f23a4f4ab0307b8c5e8138afd53c4c783627d9",
+    "lockup-light.svg": "865a60851c5d131d9a2db058575b171717a45ff2a0f22a356acc7118767f2006",
+    "lockup-dark.svg": "e09f3edba14e5e2ba1e814768952fee7f3ef827f075090846c2af4b77836663c",
 }
 
 FORBIDDEN_HEXES = frozenset({"#005596", "#06080D", "#10141C", "#FF3B4D"})
