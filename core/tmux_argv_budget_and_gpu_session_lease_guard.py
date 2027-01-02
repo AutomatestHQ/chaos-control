@@ -1,0 +1,708 @@
+# SPDX-License-Identifier: MIT
+"""Headed tmux command-buffer guard, per-task session_id isolator, and GPU lease verifier.
+
+Implements Wave VSR-AZ Phase-2 decisions for AutomatestHQ/chaos-control (ADR-VSR-AZ-005, ADR-VSR-AZ-006):
+- Prevents silent ``tmux new-session`` command-line truncation when inline payloads exceed 1,500 B.
+- Enforces ``backend="tmux"`` (``app.slice``, ``memory.high=max``) over ``backend="pty"``
+  (512 MiB service cgroup) whenever heavy ML/audio/TTS synthesis or corpus curation runs on a
+  shared GPU workstation.
+- Enforces per-task ``session_id="sess-<task_id>"`` monotonic sequence isolation across concurrent
+  Drive Queue submissions.
+- Validates ``MAX_APPROVALS = 1`` workstation GPU training leases (<= 4,740 MiB peak VRAM),
+  resident ``llama-server:18080`` pre-pause snapshot and automatic restore audit fields,
+  canonical SHA-256 / HMAC-SHA256 receipt digests, and ``O_NOFOLLOW`` confined receipt reads.
+
+Pure Python stdlib. Zero interactive ``input()``, zero outbound network calls, zero PII.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import hashlib
+import hmac
+import html
+import json
+import os
+from pathlib import Path
+import posixpath
+import re
+import shlex
+import stat
+import sys
+from typing import Any
+import unicodedata
+from urllib.parse import unquote
+
+try:
+    from core.version import APP_VERSION, APP_VERSION_CODE
+except ModuleNotFoundError:  # pragma: no cover - standalone importlib load fallback
+    APP_VERSION = "4.0.3"
+    APP_VERSION_CODE = 38
+
+MAX_TMUX_ARGV_UTF8_BYTES: int = 1500
+MAX_TMUX_INLINE_ARGV_BYTES: int = MAX_TMUX_ARGV_UTF8_BYTES
+MAX_PTY_ARGV_UTF8_BYTES: int = 16_384
+MAX_ARGV_ITEMS: int = 64
+MAX_CWD_UTF8_BYTES: int = 1024
+MAX_WORKSTATION_VRAM_MIB: int = 4740
+MAX_APPROVALS: int = 1
+MAX_APPROVALS_BUDGET: int = 1
+MID_RUN_APPROVALS_ALLOWED: int = 0
+POST_RUN_APPROVALS_ALLOWED: int = 0
+MAX_PID: int = 4_194_304
+MAX_SAFE_INT_BITS: int = 63
+MAX_RECEIPT_BYTES: int = 16_384
+MAX_TRACKED_SESSIONS: int = 1024
+MAX_DECODE_ROUNDS: int = 4
+
+ALLOWED_HEADED_BACKENDS: frozenset[str] = frozenset({"tmux", "pty"})
+RESERVED_SHARED_SESSION_IDS: frozenset[str] = frozenset({
+    "default",
+    "sess-default",
+    "sess-shared",
+    "sess-global",
+    "sess-common",
+    "sess-main",
+})
+FORBIDDEN_HEADED_BINARIES: frozenset[str] = frozenset({
+    "systemctl",
+    "service",
+    "launchctl",
+    "init",
+    "telinit",
+    "shutdown",
+    "reboot",
+    "poweroff",
+    "halt",
+    "killall",
+    "pkill",
+    "sudo",
+    "su",
+    "doas",
+    "mkfs",
+    "fdisk",
+    "parted",
+    "dd",
+})
+
+_RECEIPT_REQUIRED_KEYS: frozenset[str] = frozenset({
+    "task_id",
+    "session_id",
+    "owner_approved",
+    "approval_count",
+    "peak_vram_mib",
+    "resident_llm_paused_pid",
+    "resident_llm_restored_ok",
+})
+_RECEIPT_ALLOWED_KEYS: frozenset[str] = _RECEIPT_REQUIRED_KEYS | frozenset({
+    "receipt_sha256",
+    "rollback_doc_verified",
+})
+
+_SAFE_TASK_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{3,119}\Z", re.ASCII)
+_SAFE_TASK_SESSION_RE = re.compile(r"\Asess-[A-Za-z0-9][A-Za-z0-9._-]{3,119}\Z", re.ASCII)
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
+_ASCII_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_ASCII_JSON_FORBIDDEN_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_INVISIBLE_FILLER_RE = re.compile(
+    r"[\u034f\u115f\u1160\u17b4\u17b5\u180e\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]"
+)
+_PATH_SPLIT_RE = re.compile(r"[/\\]+")
+_BACKSLASH_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{8})|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_DARWIN_SYSTEM_SYMLINKS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
+
+
+def _has_forbidden_chars(text: str, *, allow_json_ws: bool = False) -> bool:
+    """Reject ASCII controls, C1 controls, Unicode Cf/Cc/Cs/Zl/Zp, surrogates, and invisible fillers."""
+    if text.isascii():
+        pattern = _ASCII_JSON_FORBIDDEN_CTRL_RE if allow_json_ws else _ASCII_CTRL_RE
+        return bool(pattern.search(text))
+    for ch in text:
+        cp = ord(ch)
+        if allow_json_ws and ch in ("\t", "\n", "\r"):
+            continue
+        if cp < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F or 0xD800 <= cp <= 0xDFFF:
+            return True
+        if unicodedata.category(ch) in ("Cf", "Cc", "Cs", "Zl", "Zp"):
+            return True
+    return bool(_INVISIBLE_FILLER_RE.search(text))
+
+
+def _encode_strict_utf8(text: object, *, field_name: str) -> bytes:
+    if not isinstance(text, str):
+        raise ValueError(f"{field_name} must be a string, got {type(text).__name__}")
+    if _has_forbidden_chars(text):
+        raise ValueError(f"{field_name} contains forbidden control, format, or surrogate characters")
+    try:
+        return text.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{field_name} is not valid UTF-8") from exc
+
+
+def _strict_int(
+    value: object,
+    *,
+    name: str,
+    min_value: int | None = None,
+    max_value: int | None = None,
+    exc_type: type[Exception] = ValueError,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise exc_type(f"{name} must be an integer, got {type(value).__name__}")
+    if value.bit_length() > MAX_SAFE_INT_BITS:
+        raise exc_type(f"{name} exceeds {MAX_SAFE_INT_BITS}-bit integer bound")
+    if min_value is not None and value < min_value:
+        raise exc_type(f"{name} ({value}) must be >= {min_value}")
+    if max_value is not None and value > max_value:
+        raise exc_type(f"{name} ({value}) must be <= {max_value}")
+    return value
+
+
+def _strict_bool(value: object, *, name: str, exc_type: type[Exception] = ValueError) -> bool:
+    if not isinstance(value, bool):
+        raise exc_type(f"{name} must be a boolean, got {type(value).__name__}")
+    return value
+
+
+def _decode_backslash_escapes_strict(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        hex_val = match.group(1) or match.group(2) or match.group(3)
+        if not hex_val:
+            return match.group(0)
+        cp = int(hex_val, 16)
+        if cp < 0x20 or cp == 0x7F or 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
+            raise ValueError("forbidden escaped control or surrogate codepoint")
+        return chr(cp)
+
+    return _BACKSLASH_ESCAPE_RE.sub(_repl, text)
+
+
+def _has_raw_traversal_segment(raw_path: str, *, max_bytes: int = MAX_CWD_UTF8_BYTES) -> bool:
+    """Return True if path has NUL/control/Cf, exceeds max_bytes, or contains raw/encoded '..'."""
+    if not isinstance(raw_path, str) or not raw_path:
+        return True
+    try:
+        encoded = _encode_strict_utf8(raw_path, field_name="path")
+    except ValueError:
+        return True
+    if len(encoded) > max_bytes:
+        return True
+    if any(seg == ".." for seg in _PATH_SPLIT_RE.split(raw_path)):
+        return True
+
+    # Skip-noop fast path: avoid multi-round decode when no escape delimiters exist.
+    if "%" not in raw_path and "&" not in raw_path and "\\" not in raw_path and raw_path.isascii():
+        return False
+
+    cur = raw_path
+    for _ in range(MAX_DECODE_ROUNDS):
+        try:
+            nxt = html.unescape(cur) if "&" in cur else cur
+            nxt = unquote(nxt) if "%" in nxt else nxt
+            nxt = _decode_backslash_escapes_strict(nxt) if "\\" in nxt else nxt
+            if not nxt.isascii():
+                nxt = unicodedata.normalize("NFKC", nxt)
+            if _has_forbidden_chars(nxt) or len(nxt.encode("utf-8", errors="strict")) > max_bytes:
+                return True
+        except (ValueError, UnicodeEncodeError):
+            return True
+        if any(seg == ".." for seg in _PATH_SPLIT_RE.split(nxt)):
+            return True
+        if nxt == cur:
+            break
+        cur = nxt
+    return False
+
+
+def validate_task_id(task_id: str) -> str:
+    """Validate an isolated task identifier used to bind ``session_id='sess-<task_id>'``."""
+    if not isinstance(task_id, str) or not task_id.isascii() or _has_forbidden_chars(task_id):
+        raise ValueError(f"Invalid task_id: {task_id!r}")
+    if not _SAFE_TASK_ID_RE.fullmatch(task_id) or ".." in task_id:
+        raise ValueError(f"Invalid task_id format: {task_id!r}")
+    if f"sess-{task_id}".lower() in RESERVED_SHARED_SESSION_IDS:
+        raise ValueError(f"Reserved shared task_id forbidden: {task_id!r}")
+    return task_id
+
+
+def derive_task_session_id(task_id: str) -> str:
+    """Derive a validated per-task ``sess-<task_id>`` identifier."""
+    clean_task_id = validate_task_id(task_id)
+    return f"sess-{clean_task_id}"
+
+
+def validate_session_id(session_id: str, *, task_id: str | None = None) -> str:
+    """Validate strict per-task ``sess-<task_id>`` isolation and optional task binding."""
+    if not isinstance(session_id, str) or not session_id.isascii() or _has_forbidden_chars(session_id):
+        raise ValueError(
+            f"Envelope session_id {session_id!r} must follow 'sess-<task_id>' to prevent sequence-ordering collisions."
+        )
+    if (
+        not _SAFE_TASK_SESSION_RE.fullmatch(session_id)
+        or ".." in session_id
+        or session_id.lower() in RESERVED_SHARED_SESSION_IDS
+    ):
+        raise ValueError(
+            f"Envelope session_id {session_id!r} must follow 'sess-<task_id>' to prevent sequence-ordering collisions."
+        )
+    if task_id is not None:
+        expected = derive_task_session_id(task_id)
+        if session_id != expected:
+            raise ValueError(
+                f"Envelope session_id {session_id!r} does not match bound task_id {task_id!r} (expected {expected!r})."
+            )
+    return session_id
+
+
+class TaskSessionSequenceIsolator:
+    """Enforce strictly monotonic per-task ``seq_ms`` ordering isolated by ``sess-<task_id>``."""
+
+    def __init__(self, *, max_sessions: int = MAX_TRACKED_SESSIONS) -> None:
+        self._max_sessions = _strict_int(
+            max_sessions,
+            name="max_sessions",
+            min_value=1,
+            max_value=65_536,
+        )
+        self._last_seq_by_session: dict[str, int] = {}
+
+    def accept(self, session_id: str, seq_ms: int, *, task_id: str | None = None) -> int:
+        """Record a monotonic ``seq_ms`` for ``session_id``, failing closed on replay/regression."""
+        clean_sid = validate_session_id(session_id, task_id=task_id)
+        clean_seq = _strict_int(seq_ms, name="seq_ms", min_value=1)
+        prev = self._last_seq_by_session.get(clean_sid)
+        if prev is None:
+            if len(self._last_seq_by_session) >= self._max_sessions:
+                raise RuntimeError(
+                    f"Session sequence table full ({self._max_sessions}); close completed sessions before opening new tasks."
+                )
+            self._last_seq_by_session[clean_sid] = clean_seq
+            return clean_seq
+        if clean_seq <= prev:
+            raise ValueError(
+                f"Non-monotonic seq_ms ({clean_seq}) for session_id {clean_sid!r}; must exceed last accepted {prev}."
+            )
+        self._last_seq_by_session[clean_sid] = clean_seq
+        return clean_seq
+
+    def last_seq(self, session_id: str) -> int | None:
+        """Return last accepted ``seq_ms`` for ``session_id``, or ``None`` if unseen."""
+        clean_sid = validate_session_id(session_id)
+        return self._last_seq_by_session.get(clean_sid)
+
+    def close_session(self, session_id: str) -> bool:
+        """Release a completed session slot, returning True if it was tracked."""
+        clean_sid = validate_session_id(session_id)
+        return self._last_seq_by_session.pop(clean_sid, None) is not None
+
+
+@dataclass(frozen=True)
+class GpuTrainingSessionReceipt:
+    task_id: str
+    session_id: str
+    owner_approved: bool
+    approval_count: int
+    peak_vram_mib: int
+    resident_llm_paused_pid: int | None
+    resident_llm_restored_ok: bool
+    receipt_sha256: str | None = None
+    rollback_doc_verified: bool | None = None
+
+
+def validate_headed_launch_envelope(
+    step: Mapping[str, object],
+    *,
+    session_id: str,
+    is_heavy_ml_or_audio: bool = False,
+    task_id: str | None = None,
+) -> int:
+    """Validate ``terminal.launch_headed`` backend, inline argv UTF-8 byte ceiling, and ``session_id`` isolation."""
+    if not isinstance(step, Mapping):
+        raise ValueError(f"step must be a Mapping, got {type(step).__name__}")
+    _strict_bool(is_heavy_ml_or_audio, name="is_heavy_ml_or_audio")
+
+    cmd = step.get("cmd")
+    if not isinstance(cmd, str) or cmd != "terminal.launch_headed":
+        raise ValueError(f"Expected cmd='terminal.launch_headed', got {cmd!r}")
+
+    raw_backend = step.get("backend")
+    if raw_backend is None:
+        backend = ""
+    elif not isinstance(raw_backend, str) or not raw_backend.isascii() or _has_forbidden_chars(raw_backend):
+        raise ValueError(f"Invalid backend value: {raw_backend!r}")
+    else:
+        backend = raw_backend.strip().lower()
+
+    if is_heavy_ml_or_audio and backend != "tmux":
+        raise PermissionError(
+            f"Heavy ML/audio tasks must use backend='tmux' (app.slice memory.high=max) rather than {backend!r} (512 MiB service cgroup)."
+        )
+    if backend not in ALLOWED_HEADED_BACKENDS:
+        raise ValueError(f"Unsupported headed terminal backend: {backend!r}")
+
+    step_session_id = step.get("session_id")
+    if step_session_id is not None and step_session_id != session_id:
+        raise ValueError("Envelope step.session_id disagrees with outer session_id")
+
+    step_task_id = step.get("task_id")
+    effective_task_id = task_id
+    if step_task_id is not None:
+        if not isinstance(step_task_id, str):
+            raise ValueError("Envelope step.task_id must be a string")
+        validate_task_id(step_task_id)
+        if effective_task_id is not None and effective_task_id != step_task_id:
+            raise ValueError("Envelope step.task_id disagrees with outer task_id")
+        effective_task_id = step_task_id
+
+    validate_session_id(session_id, task_id=effective_task_id)
+
+    raw_cwd = step.get("cwd")
+    if raw_cwd is not None:
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+            raise ValueError("terminal.launch_headed cwd must be a non-empty string when provided")
+        if raw_cwd.startswith("-"):
+            raise ValueError("terminal.launch_headed cwd must not start with '-'")
+        if _has_raw_traversal_segment(raw_cwd, max_bytes=MAX_CWD_UTF8_BYTES):
+            raise ValueError("terminal.launch_headed cwd contains traversal, control, or oversized path")
+
+    argv = step.get("argv")
+    if not isinstance(argv, Sequence) or isinstance(argv, (str, bytes, bytearray)) or not argv:
+        raise ValueError("terminal.launch_headed requires a non-empty argv list")
+    if len(argv) > MAX_ARGV_ITEMS:
+        raise ValueError(f"terminal.launch_headed argv exceeds {MAX_ARGV_ITEMS} items")
+
+    byte_limit = MAX_TMUX_ARGV_UTF8_BYTES if backend == "tmux" else MAX_PTY_ARGV_UTF8_BYTES
+    tokens: list[str] = []
+    running_raw_bytes = 0
+    for idx, tok in enumerate(argv):
+        encoded = _encode_strict_utf8(tok, field_name=f"argv[{idx}]")
+        running_raw_bytes += len(encoded)
+        if running_raw_bytes > byte_limit:
+            if backend == "tmux":
+                raise ValueError(
+                    f"tmux inline argv size ({running_raw_bytes} B) exceeds {MAX_TMUX_ARGV_UTF8_BYTES} B ceiling; "
+                    "upload worker script via Drive/rclone and invoke a <1 KB bootstrap."
+                )
+            raise ValueError(f"pty argv size ({running_raw_bytes} B) exceeds {MAX_PTY_ARGV_UTF8_BYTES} B ceiling")
+        tokens.append(tok)
+
+    exe = tokens[0]
+    if not exe.strip() or exe.startswith("-"):
+        raise ValueError("terminal.launch_headed argv[0] must be a non-option executable token")
+    exe_base = posixpath.basename(exe.replace("\\", "/")).lower()
+    if exe_base in FORBIDDEN_HEADED_BINARIES:
+        raise PermissionError(f"Forbidden executable in terminal.launch_headed argv[0]: {exe_base!r}")
+
+    serialized_bytes = len(shlex.join(tokens).encode("utf-8"))
+    if backend == "tmux" and serialized_bytes > MAX_TMUX_ARGV_UTF8_BYTES:
+        raise ValueError(
+            f"tmux inline argv size ({serialized_bytes} B) exceeds {MAX_TMUX_ARGV_UTF8_BYTES} B ceiling; "
+            "upload worker script via Drive/rclone and invoke a <1 KB bootstrap."
+        )
+    if backend != "tmux" and serialized_bytes > MAX_PTY_ARGV_UTF8_BYTES:
+        raise ValueError(f"pty argv size ({serialized_bytes} B) exceeds {MAX_PTY_ARGV_UTF8_BYTES} B ceiling")
+    return serialized_bytes
+
+
+def compute_gpu_receipt_digest(
+    receipt: GpuTrainingSessionReceipt,
+    *,
+    hmac_key: bytes | bytearray | None = None,
+) -> str:
+    """Compute canonical SHA-256 (or HMAC-SHA256) hex digest over all receipt audit fields."""
+    if not isinstance(receipt, GpuTrainingSessionReceipt):
+        raise TypeError(f"receipt must be a GpuTrainingSessionReceipt, got {type(receipt).__name__}")
+    validate_task_id(receipt.task_id)
+    validate_session_id(receipt.session_id)
+    owner_approved = _strict_bool(receipt.owner_approved, name="owner_approved")
+    approval_count = _strict_int(receipt.approval_count, name="approval_count")
+    peak_vram_mib = _strict_int(receipt.peak_vram_mib, name="peak_vram_mib")
+    paused_pid: int | None = None
+    if receipt.resident_llm_paused_pid is not None:
+        paused_pid = _strict_int(receipt.resident_llm_paused_pid, name="resident_llm_paused_pid")
+    restored_ok = _strict_bool(receipt.resident_llm_restored_ok, name="resident_llm_restored_ok")
+    rollback_ok: bool | None = None
+    if receipt.rollback_doc_verified is not None:
+        rollback_ok = _strict_bool(receipt.rollback_doc_verified, name="rollback_doc_verified")
+
+    canonical_obj = {
+        "approval_count": approval_count,
+        "owner_approved": owner_approved,
+        "peak_vram_mib": peak_vram_mib,
+        "resident_llm_paused_pid": paused_pid,
+        "resident_llm_restored_ok": restored_ok,
+        "rollback_doc_verified": rollback_ok,
+        "session_id": receipt.session_id,
+        "task_id": receipt.task_id,
+    }
+    canonical = json.dumps(
+        canonical_obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+        ensure_ascii=True,
+    ).encode("utf-8")
+    if hmac_key is not None:
+        if not isinstance(hmac_key, (bytes, bytearray)) or not hmac_key:
+            raise ValueError("hmac_key must be non-empty bytes when provided")
+        return hmac.new(bytes(hmac_key), canonical, hashlib.sha256).hexdigest()
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _validate_sha256_hex(digest: object, *, field_name: str) -> str:
+    if not isinstance(digest, str) or not digest.isascii() or not _SHA256_HEX_RE.fullmatch(digest):
+        raise ValueError(f"{field_name} must be a lowercase 64-character hex SHA-256 digest")
+    return digest
+
+
+def verify_gpu_training_session_receipt(
+    receipt: GpuTrainingSessionReceipt,
+    *,
+    expected_sha256: str | None = None,
+    hmac_key: bytes | bytearray | None = None,
+    require_digest: bool = False,
+    require_rollback_doc: bool = False,
+) -> None:
+    """Assert MAX_APPROVALS=1, <= 4,740 MiB peak VRAM, task/session binding, LLM restore, and digest integrity."""
+    if not isinstance(receipt, GpuTrainingSessionReceipt):
+        raise TypeError(f"receipt must be a GpuTrainingSessionReceipt, got {type(receipt).__name__}")
+    _strict_bool(require_digest, name="require_digest")
+    _strict_bool(require_rollback_doc, name="require_rollback_doc")
+
+    if (
+        not isinstance(receipt.owner_approved, bool)
+        or not receipt.owner_approved
+        or isinstance(receipt.approval_count, bool)
+        or not isinstance(receipt.approval_count, int)
+        or receipt.approval_count != MAX_APPROVALS_BUDGET
+    ):
+        raise PermissionError(
+            f"Invalid GPU training approval state: approved={receipt.owner_approved!r}, "
+            f"count={receipt.approval_count!r} (expected {MAX_APPROVALS_BUDGET})."
+        )
+
+    validate_task_id(receipt.task_id)
+    validate_session_id(receipt.session_id, task_id=receipt.task_id)
+
+    peak_vram = _strict_int(
+        receipt.peak_vram_mib,
+        name="peak_vram_mib",
+        exc_type=PermissionError,
+    )
+    if peak_vram <= 0 or peak_vram > MAX_WORKSTATION_VRAM_MIB:
+        raise PermissionError(
+            f"Measured peak VRAM {peak_vram} MiB violates {MAX_WORKSTATION_VRAM_MIB} MiB workstation guard."
+        )
+
+    if receipt.resident_llm_paused_pid is not None:
+        _strict_int(
+            receipt.resident_llm_paused_pid,
+            name="resident_llm_paused_pid",
+            min_value=1,
+            max_value=MAX_PID,
+        )
+
+    restored_ok = _strict_bool(receipt.resident_llm_restored_ok, name="resident_llm_restored_ok")
+    if receipt.resident_llm_paused_pid is not None and not restored_ok:
+        raise RuntimeError(
+            f"Resident LLM (paused PID {receipt.resident_llm_paused_pid}) failed post-training health restoration!"
+        )
+
+    if receipt.rollback_doc_verified is not None:
+        rollback_ok = _strict_bool(receipt.rollback_doc_verified, name="rollback_doc_verified")
+        if not rollback_ok:
+            raise PermissionError("ROLLBACK.md verification failed for GPU training session receipt.")
+    elif require_rollback_doc:
+        raise PermissionError("ROLLBACK.md verification is required for GPU training session receipt.")
+
+    if hmac_key is not None and (not isinstance(hmac_key, (bytes, bytearray)) or not hmac_key):
+        raise ValueError("hmac_key must be non-empty bytes when provided")
+
+    declared_digest: str | None = None
+    if receipt.receipt_sha256 is not None:
+        declared_digest = _validate_sha256_hex(receipt.receipt_sha256, field_name="receipt_sha256")
+    expected_digest: str | None = None
+    if expected_sha256 is not None:
+        expected_digest = _validate_sha256_hex(expected_sha256, field_name="expected_sha256")
+
+    if require_digest or hmac_key is not None or declared_digest is not None or expected_digest is not None:
+        if declared_digest is None and expected_digest is None:
+            raise PermissionError("Missing required receipt_sha256 digest on GPU training session receipt.")
+        computed = compute_gpu_receipt_digest(receipt, hmac_key=hmac_key)
+        if declared_digest is not None and not hmac.compare_digest(declared_digest, computed):
+            raise PermissionError("GPU training receipt_sha256 integrity mismatch.")
+        if expected_digest is not None and not hmac.compare_digest(expected_digest, computed):
+            raise PermissionError("GPU training receipt expected_sha256 mismatch.")
+
+
+def _read_confined_regular_file_bytes(
+    root: str | Path,
+    target: str | Path,
+    *,
+    max_bytes: int = MAX_RECEIPT_BYTES,
+    enforce_0600: bool = True,
+) -> bytes:
+    """Open and read a regular file confined under ``root`` via ``O_NOFOLLOW`` with zero TOCTOU."""
+    raw_root = os.fspath(root)
+    raw_target = os.fspath(target)
+    if _has_raw_traversal_segment(raw_root, max_bytes=4096):
+        raise ValueError("root path traversal, control character, or oversized path rejected")
+    if _has_raw_traversal_segment(raw_target, max_bytes=4096):
+        raise ValueError("receipt path traversal, control character, or oversized path rejected")
+
+    real_root = Path(os.path.realpath(os.path.abspath(raw_root)))
+    candidate = Path(raw_target)
+    abs_target = Path(
+        os.path.abspath(raw_target if candidate.is_absolute() else os.path.join(os.fspath(real_root), raw_target))
+    )
+
+    cur = Path(abs_target.anchor) if abs_target.anchor else Path(".")
+    for seg in abs_target.parts[1 if abs_target.anchor else 0 :]:
+        cur = cur / seg
+        if sys.platform == "darwin" and os.fspath(cur) in _DARWIN_SYSTEM_SYMLINKS:
+            continue
+        if cur.is_symlink():
+            raise ValueError(f"symlink rejected in confined receipt path: {cur}")
+
+    real_target = Path(os.path.realpath(abs_target))
+    try:
+        rel_target = real_target.relative_to(real_root)
+    except ValueError as exc:
+        raise ValueError("receipt path escapes confined root") from exc
+
+    rel_parts = rel_target.parts
+    if not rel_parts:
+        raise ValueError("receipt path must reference a regular file, not root directory")
+
+    if os.name == "posix" and _O_NOFOLLOW and os.open in os.supports_dir_fd:
+        dir_fd: int | None = None
+        leaf_fd: int | None = None
+        try:
+            dir_fd = os.open(os.fspath(real_root), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+            for seg in rel_parts[:-1]:
+                next_fd = os.open(seg, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+            leaf_fd = os.open(rel_parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
+            st = os.fstat(leaf_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("receipt path must be a regular file")
+            if enforce_0600 and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                raise PermissionError(
+                    f"receipt file permissions {oct(stat.S_IMODE(st.st_mode))} must not grant group/other access (expected 0600)"
+                )
+            if st.st_size > max_bytes:
+                raise ValueError(f"receipt file size ({st.st_size} B) exceeds {max_bytes} B ceiling")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(leaf_fd, min(4096, (max_bytes - total) + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError(f"receipt file exceeds {max_bytes} B ceiling")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            if leaf_fd is not None:
+                os.close(leaf_fd)
+            if dir_fd is not None:
+                os.close(dir_fd)
+
+    st = os.lstat(real_target)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("receipt path must be a regular non-symlink file")
+    if st.st_size > max_bytes:
+        raise ValueError(f"receipt file size ({st.st_size} B) exceeds {max_bytes} B ceiling")
+    with open(real_target, "rb") as fh:
+        data = fh.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"receipt file exceeds {max_bytes} B ceiling")
+    return data
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise ValueError(f"Duplicate JSON key rejected in receipt: {key!r}")
+        out[key] = val
+    return out
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected in receipt: {token!r}")
+
+
+def load_and_verify_gpu_training_receipt_file(
+    root: str | Path,
+    receipt_path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+    hmac_key: bytes | bytearray | None = None,
+    require_digest: bool = True,
+    require_rollback_doc: bool = False,
+    enforce_0600: bool = True,
+) -> GpuTrainingSessionReceipt:
+    """Read a confined JSON GPU lease receipt via ``O_NOFOLLOW`` and verify all invariants."""
+    _strict_bool(enforce_0600, name="enforce_0600")
+    raw_bytes = _read_confined_regular_file_bytes(
+        root,
+        receipt_path,
+        max_bytes=MAX_RECEIPT_BYTES,
+        enforce_0600=enforce_0600,
+    )
+    if not raw_bytes:
+        raise ValueError("GPU training receipt file is empty")
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError("GPU training receipt file is not valid UTF-8") from exc
+    if _has_forbidden_chars(text, allow_json_ws=True):
+        raise ValueError("GPU training receipt file contains forbidden control, format, or surrogate characters")
+
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_non_finite_json_constant,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed GPU training receipt JSON: {exc.msg}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("GPU training receipt JSON root must be an object")
+
+    keys = frozenset(parsed.keys())
+    missing = sorted(_RECEIPT_REQUIRED_KEYS - keys)
+    if missing:
+        raise ValueError(f"GPU training receipt missing required fields: {missing}")
+    extra = sorted(keys - _RECEIPT_ALLOWED_KEYS)
+    if extra:
+        raise ValueError(f"GPU training receipt contains unexpected fields: {extra}")
+
+    receipt = GpuTrainingSessionReceipt(
+        task_id=parsed["task_id"],
+        session_id=parsed["session_id"],
+        owner_approved=parsed["owner_approved"],
+        approval_count=parsed["approval_count"],
+        peak_vram_mib=parsed["peak_vram_mib"],
+        resident_llm_paused_pid=parsed["resident_llm_paused_pid"],
+        resident_llm_restored_ok=parsed["resident_llm_restored_ok"],
+        receipt_sha256=parsed.get("receipt_sha256"),
+        rollback_doc_verified=parsed.get("rollback_doc_verified"),
+    )
+    verify_gpu_training_session_receipt(
+        receipt,
+        expected_sha256=expected_sha256,
+        hmac_key=hmac_key,
+        require_digest=require_digest,
+        require_rollback_doc=require_rollback_doc,
+    )
+    return receipt
