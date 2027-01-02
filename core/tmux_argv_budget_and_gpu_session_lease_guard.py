@@ -106,13 +106,44 @@ _WRAPPER_BINARIES: frozenset[str] = frozenset({
     "taskset",
 })
 _WRAPPER_VALUE_FLAGS: Mapping[str, frozenset[str]] = {
-    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "env": frozenset({
+        "-u",
+        "--unset",
+        "-C",
+        "--chdir",
+        "-S",
+        "--split-string",
+        "--block-signal",
+        "--default-signal",
+        "--ignore-signal",
+    }),
     "nice": frozenset({"-n", "--adjustment"}),
     "timeout": frozenset({"-k", "--kill-after", "-s", "--signal"}),
     "stdbuf": frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}),
     "ionice": frozenset({"-c", "--class", "-n", "--classdata", "-p", "-P", "-u"}),
-    "chrt": frozenset({"-p"}),
-    "xargs": frozenset({"-I", "-L", "-n", "-P", "-s", "-d", "-a", "-E", "-e"}),
+    "chrt": frozenset({"-p", "--pid"}),
+    "xargs": frozenset({
+        "-I",
+        "-i",
+        "-L",
+        "-l",
+        "-n",
+        "-P",
+        "-s",
+        "-d",
+        "-a",
+        "-E",
+        "-e",
+        "--replace",
+        "--max-lines",
+        "--max-args",
+        "--max-procs",
+        "--max-chars",
+        "--delimiter",
+        "--arg-file",
+        "--eof",
+        "--process-slot-var",
+    }),
     "taskset": frozenset({"-c", "--cpu-list", "-p", "--pid"}),
     "caffeinate": frozenset({"-t", "-w"}),
 }
@@ -141,13 +172,41 @@ _INTERPRETER_BASENAMES: frozenset[str] = frozenset({
     "lua",
     "osascript",
 })
+_INTERPRETER_SHORT_EXEC_FLAGS: Mapping[str, frozenset[str]] = {
+    "python": frozenset({"c"}),
+    "python3": frozenset({"c"}),
+    "py": frozenset({"c"}),
+    "perl": frozenset({"e", "E"}),
+    "ruby": frozenset({"e"}),
+    "node": frozenset({"e", "p"}),
+    "nodejs": frozenset({"e", "p"}),
+    "php": frozenset({"r", "R", "B", "E"}),
+    "lua": frozenset({"e"}),
+    "osascript": frozenset({"e"}),
+}
 _EXE_SUFFIXES: tuple[str, ...] = (".exe", ".cmd", ".bat", ".com", ".sh")
 _SHELL_INLINE_EXEC_PREFIXES: tuple[str, ...] = (
     "--command=",
     "-command=",
+    "--eval=",
+    "--print=",
+    "--run=",
+    "--encodedcommand=",
     "-encodedcommand=",
     "-enc=",
 )
+_LONG_INLINE_EXEC_FLAGS: frozenset[str] = frozenset({
+    "--command",
+    "-command",
+    "--eval",
+    "--print",
+    "--run",
+})
+_LONG_ENCODED_EXEC_FLAGS: frozenset[str] = frozenset({
+    "--encodedcommand",
+    "-encodedcommand",
+    "-enc",
+})
 
 _RECEIPT_REQUIRED_KEYS: frozenset[str] = frozenset({
     "task_id",
@@ -175,16 +234,20 @@ _PATH_SPLIT_RE = re.compile(r"[/\\]+")
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{8})|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
 _ENV_ASSIGN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=", re.ASCII)
 _TIMEOUT_DUR_RE = re.compile(r"\A[0-9]+(?:\.[0-9]+)?[smhd]?\Z", re.ASCII)
+_INT_TOKEN_RE = re.compile(r"\A[+-]?[0-9]+\Z", re.ASCII)
+_HEX_OR_INT_MASK_RE = re.compile(r"\A(?:0[xX])?[0-9A-Fa-f]+\Z", re.ASCII)
 _POSIX_SHORT_FLAG_CLUSTER_RE = re.compile(r"\A-[A-Za-z]{1,16}\Z", re.ASCII)
-_POSIX_ATTACHED_EXEC_RE = re.compile(r"\A-[A-Za-z]{0,8}[ce](.+)\Z", re.ASCII)
 _PS_FLAG_SPLIT_RE = re.compile(r"\A[-/]([A-Za-z]+)(?:[:=](.*))?\Z", re.ASCII)
 _WS_STRIP_RE = re.compile(r"\s+")
 _SHELL_QUOTE_DEOBF_RE = re.compile(r"""['"\\]""")
 _FORBIDDEN_PAYLOAD_BINARY_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])"
-    r"(?:systemctl|service|launchctl|telinit|shutdown|reboot|poweroff|halt|"
-    r"sudo|doas|killall|pkill|mkfs|fdisk|parted)"
-    r"(?:\.(?:exe|cmd|bat|com|sh))?"
+    r"(?:"
+    r"mkfs(?:\.[A-Za-z0-9_+-]{1,16})?"
+    r"|dd(?=\s+(?:if|of)=)"
+    r"|(?:systemctl|service|launchctl|telinit|shutdown|reboot|poweroff|halt|"
+    r"sudo|doas|killall|pkill|fdisk|parted)(?:\.(?:exe|cmd|bat|com|sh|bin|real|elf))?"
+    r")"
     r"(?![A-Za-z0-9_.-])",
     re.IGNORECASE | re.ASCII,
 )
@@ -321,7 +384,9 @@ def _is_forbidden_binary_token(token: str) -> bool:
     norm = _normalize_exe_name(token)
     if base in FORBIDDEN_HEADED_BINARIES or norm in FORBIDDEN_HEADED_BINARIES:
         return True
-    return any(base.startswith(f"{fb}.") for fb in FORBIDDEN_HEADED_BINARIES)
+    if base.startswith("mkfs.") and len(base) > 5:
+        return True
+    return any(base.startswith(f"{fb}.") and base.endswith((".bin", ".real", ".elf")) for fb in FORBIDDEN_HEADED_BINARIES)
 
 
 def _script_invokes_forbidden_binary(script_arg: str, *, allow_b64_decode: bool = False) -> bool:
@@ -368,8 +433,36 @@ def _classify_powershell_flag(arg: str) -> tuple[bool, bool, str | None]:
     return False, False, None
 
 
+def _inspect_env_split_string(split_val: str) -> None:
+    if not split_val:
+        return
+    if _script_invokes_forbidden_binary(split_val):
+        raise PermissionError("Forbidden executable in env -S/--split-string payload")
+    try:
+        split_tokens = shlex.split(split_val)
+    except ValueError:
+        return
+    if not split_tokens:
+        return
+    for tok in split_tokens:
+        if _is_forbidden_binary_token(tok):
+            raise PermissionError(f"Forbidden executable in env -S/--split-string payload: {tok!r}")
+    _inspect_inline_script_payloads(split_tokens)
+
+
+def _is_shell_or_interpreter_token(token: str) -> bool:
+    norm = _normalize_exe_name(token)
+    return (
+        norm in _POSIX_SHELL_BASENAMES
+        or norm in _CMD_BASENAMES
+        or norm in _POWERSHELL_BASENAMES
+        or norm in _INTERPRETER_BASENAMES
+        or norm.startswith(("python3.", "python2."))
+    )
+
+
 def _unwrap_wrapper_argv(tokens: list[str]) -> list[str]:
-    """Iteratively unwrap known command wrappers (env, nice, timeout, busybox, xargs, etc.)."""
+    """Iteratively unwrap known command wrappers (env, nice, timeout, busybox, chrt, taskset, xargs, etc.)."""
     cur = tokens
     for _ in range(len(tokens)):
         if not cur:
@@ -392,7 +485,7 @@ def _unwrap_wrapper_argv(tokens: list[str]) -> list[str]:
             cur = cur[idx:]
             continue
 
-        saw_timeout_duration = False
+        has_cpu_list_flag = False
         while idx < len(cur):
             arg = cur[idx]
             if arg == "--":
@@ -402,25 +495,92 @@ def _unwrap_wrapper_argv(tokens: list[str]) -> list[str]:
                 idx += 1
                 continue
             if arg.startswith("-"):
-                if norm == "env" and (arg.startswith("-S") or arg.startswith("--split-string=")):
-                    split_val = arg.split("=", 1)[1] if "=" in arg else (arg[2:] if len(arg) > 2 else (cur[idx + 1] if idx + 1 < len(cur) else ""))
-                    if _script_invokes_forbidden_binary(split_val):
-                        raise PermissionError("Forbidden executable in env -S/--split-string payload")
+                if norm == "taskset" and (
+                    arg in ("-c", "--cpu-list")
+                    or arg.startswith("--cpu-list=")
+                    or (not arg.startswith("--") and "c" in arg[1:])
+                ):
+                    has_cpu_list_flag = True
+                if norm == "env":
+                    if arg == "--split-string":
+                        if idx + 1 < len(cur):
+                            _inspect_env_split_string(cur[idx + 1])
+                            idx += 2
+                            continue
+                        idx += 1
+                        continue
+                    if arg.startswith("--split-string="):
+                        _inspect_env_split_string(arg.split("=", 1)[1])
+                        idx += 1
+                        continue
+                    if not arg.startswith("--") and "S" in arg[1:]:
+                        s_pos = arg.find("S", 1)
+                        if s_pos + 1 < len(arg):
+                            _inspect_env_split_string(arg[s_pos + 1 :])
+                            idx += 1
+                            continue
+                        if idx + 1 < len(cur):
+                            _inspect_env_split_string(cur[idx + 1])
+                            idx += 2
+                            continue
+                        idx += 1
+                        continue
+                    if (
+                        not arg.startswith("--")
+                        and len(arg) > 2
+                        and arg[-1] in ("u", "C")
+                        and arg[1:-1].isalpha()
+                        and idx + 1 < len(cur)
+                    ):
+                        idx += 2
+                        continue
                 if arg in val_flags and idx + 1 < len(cur):
                     idx += 2
                 else:
                     idx += 1
                 continue
-            if norm == "timeout" and not saw_timeout_duration and _TIMEOUT_DUR_RE.fullmatch(arg):
-                saw_timeout_duration = True
-                idx += 1
-                continue
             break
+
+        if norm == "timeout" and idx < len(cur) and _TIMEOUT_DUR_RE.fullmatch(cur[idx]):
+            idx += 1
+        elif norm == "chrt" and idx + 1 < len(cur) and _INT_TOKEN_RE.fullmatch(cur[idx]):
+            idx += 1
+        elif (
+            norm == "taskset"
+            and not has_cpu_list_flag
+            and idx + 1 < len(cur)
+            and _HEX_OR_INT_MASK_RE.fullmatch(cur[idx])
+        ):
+            idx += 1
 
         if idx >= len(cur):
             return cur
         cur = cur[idx:]
     return cur
+
+
+def _inspect_short_exec_flag(
+    tokens: list[str],
+    idx: int,
+    arg: str,
+    exec_letters: frozenset[str],
+    label: str,
+) -> None:
+    """Inspect both attached payloads (-creboot, -ereboot) and next-token payloads (-lc '...', -E '...')."""
+    if not arg.startswith("-") or arg.startswith("--") or len(arg) < 2:
+        return
+    for pos in range(1, len(arg)):
+        ch = arg[pos]
+        if ch in exec_letters:
+            if pos + 1 < len(arg) and _script_invokes_forbidden_binary(arg[pos + 1 :]):
+                raise PermissionError(f"Forbidden binary in {label} attached inline command argument")
+            if _POSIX_SHORT_FLAG_CLUSTER_RE.fullmatch(arg) and idx + 1 < len(tokens):
+                s_idx = idx + 2 if (tokens[idx + 1] == "--" and idx + 2 < len(tokens)) else idx + 1
+                if _script_invokes_forbidden_binary(tokens[s_idx]):
+                    raise PermissionError(f"Forbidden binary in {label} inline command argument")
+            return
+        if not ch.isalpha():
+            return
 
 
 def _inspect_inline_script_payloads(tokens: list[str]) -> None:
@@ -431,7 +591,8 @@ def _inspect_inline_script_payloads(tokens: list[str]) -> None:
     is_posix_shell = norm in _POSIX_SHELL_BASENAMES
     is_cmd_shell = norm in _CMD_BASENAMES
     is_powershell = norm in _POWERSHELL_BASENAMES
-    is_interpreter = norm in _INTERPRETER_BASENAMES or norm.startswith(("python3.", "python2."))
+    interp_key = "python3" if norm.startswith(("python3.", "python2.")) else norm
+    interp_exec_letters = _INTERPRETER_SHORT_EXEC_FLAGS.get(interp_key)
 
     for idx, arg in enumerate(tokens[1:], start=1):
         low_arg = arg.lower()
@@ -456,11 +617,20 @@ def _inspect_inline_script_payloads(tokens: list[str]) -> None:
         for pref in _SHELL_INLINE_EXEC_PREFIXES:
             if low_arg.startswith(pref):
                 inline_script = arg[len(pref) :]
-                inline_encoded = pref in ("-encodedcommand=", "-enc=")
+                inline_encoded = pref in ("--encodedcommand=", "-encodedcommand=", "-enc=")
                 break
         if inline_script is not None:
             if _script_invokes_forbidden_binary(inline_script, allow_b64_decode=inline_encoded):
                 raise PermissionError("Forbidden binary in inline shell command argument")
+            continue
+
+        if low_arg in _LONG_INLINE_EXEC_FLAGS or low_arg in _LONG_ENCODED_EXEC_FLAGS:
+            if idx + 1 < len(tokens):
+                s_idx = idx + 2 if (tokens[idx + 1] == "--" and idx + 2 < len(tokens)) else idx + 1
+                is_enc = low_arg in _LONG_ENCODED_EXEC_FLAGS
+                cand = tokens[s_idx] if is_enc else " ".join(tokens[s_idx:])
+                if _script_invokes_forbidden_binary(cand, allow_b64_decode=is_enc):
+                    raise PermissionError("Forbidden binary in long inline command argument")
             continue
 
         if is_cmd_shell and (low_arg.startswith("/c") or low_arg.startswith("/k")):
@@ -470,28 +640,21 @@ def _inspect_inline_script_payloads(tokens: list[str]) -> None:
             continue
 
         if is_posix_shell:
-            if _POSIX_SHORT_FLAG_CLUSTER_RE.fullmatch(arg) and "c" in arg[1:]:
-                if idx + 1 < len(tokens):
-                    s_idx = idx + 2 if (tokens[idx + 1] == "--" and idx + 2 < len(tokens)) else idx + 1
-                    if _script_invokes_forbidden_binary(tokens[s_idx]):
-                        raise PermissionError("Forbidden binary in POSIX shell -c command argument")
-                continue
-            m_att = _POSIX_ATTACHED_EXEC_RE.fullmatch(arg)
-            if m_att is not None and "c" in arg[: arg.find(m_att.group(1))]:
-                if _script_invokes_forbidden_binary(m_att.group(1)):
-                    raise PermissionError("Forbidden binary in POSIX shell attached -c argument")
-                continue
+            _inspect_short_exec_flag(tokens, idx, arg, frozenset({"c"}), "POSIX shell")
 
-        if is_interpreter:
-            if _POSIX_SHORT_FLAG_CLUSTER_RE.fullmatch(arg) and ("c" in arg[1:] or "e" in arg[1:]):
-                if idx + 1 < len(tokens):
-                    s_idx = idx + 2 if (tokens[idx + 1] == "--" and idx + 2 < len(tokens)) else idx + 1
-                    if _script_invokes_forbidden_binary(tokens[s_idx]):
-                        raise PermissionError("Forbidden binary in interpreter inline code argument")
-                continue
-            m_att = _POSIX_ATTACHED_EXEC_RE.fullmatch(arg)
-            if m_att is not None and _script_invokes_forbidden_binary(m_att.group(1)):
-                raise PermissionError("Forbidden binary in interpreter attached code argument")
+        if interp_exec_letters is not None:
+            _inspect_short_exec_flag(tokens, idx, arg, interp_exec_letters, "interpreter")
+
+
+def _enforce_wrapper_tail_backstop(tokens: list[str]) -> None:
+    """Class-level backstop when argv[0] is a wrapper: scan all tail tokens for forbidden binaries or nested shells."""
+    if not tokens or _normalize_exe_name(tokens[0]) not in _WRAPPER_BINARIES:
+        return
+    for pos, tok in enumerate(tokens[1:], start=1):
+        if _is_forbidden_binary_token(tok):
+            raise PermissionError(f"Forbidden executable in wrapped terminal.launch_headed argv: {tok!r}")
+        if _is_shell_or_interpreter_token(tok):
+            _inspect_inline_script_payloads(tokens[pos:])
 
 
 def validate_task_id(task_id: str) -> str:
@@ -724,6 +887,7 @@ def validate_headed_launch_envelope(
         raise PermissionError(f"Forbidden executable in terminal.launch_headed argv[0]: {exe!r}")
 
     unwrapped = _unwrap_wrapper_argv(tokens)
+    _enforce_wrapper_tail_backstop(tokens)
     if unwrapped:
         _inspect_inline_script_payloads(unwrapped)
     if unwrapped is not tokens:

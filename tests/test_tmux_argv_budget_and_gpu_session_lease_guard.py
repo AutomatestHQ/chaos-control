@@ -144,17 +144,36 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
                         session_id="sess-ctrav1",
                     )
 
-        # Direct, .exe, wrapper, shell -c/-lc, interpreter -c, quote-split, and PowerShell -enc bypasses.
+        # Direct, .exe, wrapper, shell -c/-lc/--command, interpreter -c/-r/-p/-E/--eval, attached flags, and mkfs.* bypasses.
         ps_enc = base64.b64encode("systemctl stop llama-server".encode("utf-16-le")).decode("ascii")
         for forbidden_argv in (
             ["/usr/bin/systemctl", "stop", "llama-server"],
             ["shutdown.exe", "/s", "/t", "0"],
             ["/usr/bin/env", "FOO=1", "systemctl", "stop", "llama-server"],
             ["/usr/bin/env", "-S", "systemctl stop llama-server"],
+            ["/usr/bin/env", "--split-string", "systemctl stop llama-server"],
+            ["/usr/bin/env", "-iS", "systemctl stop llama-server"],
+            ["/usr/bin/env", "-uX", "-iS", "systemctl stop llama-server"],
             ["/usr/bin/timeout", "30", "nohup", "sudo", "reboot"],
+            ["/usr/bin/timeout", "--", "10", "systemctl", "stop", "llama-server"],
+            ["/usr/bin/chrt", "1", "systemctl", "stop", "llama-server"],
+            ["/usr/bin/taskset", "0x1", "systemctl", "stop", "llama-server"],
+            ["/usr/bin/xargs", "--max-args", "1", "systemctl", "stop", "llama-server"],
             ["/bin/busybox", "sh", "-c", "systemctl stop llama-server"],
             ["/bin/sh", "-c", "systemctl stop llama-server"],
+            ["/bin/sh", "-creboot"],
+            ["/bin/sh", "-c", "mkfs.ext4 /dev/sda1"],
+            ["/bin/sh", "-c", "dd if=/dev/zero of=/dev/sda"],
             ["/bin/bash", "-lc", "s'y'stemctl stop llama-server"],
+            ["/usr/bin/fish", "--command", "systemctl stop llama-server"],
+            ["/usr/bin/php", "-r", "system(\"systemctl stop llama-server\");"],
+            ["/usr/bin/php", "-rsystem(\"reboot\");"],
+            ["/usr/bin/node", "--eval", "require(\"child_process\").execSync(\"systemctl stop llama-server\")"],
+            ["/usr/bin/node", "--eval=require(\"child_process\").execSync(\"reboot\")"],
+            ["/usr/bin/node", "-p", "require(\"child_process\").execSync(\"systemctl stop llama-server\")"],
+            ["/usr/bin/node", "--print=require(\"child_process\").execSync(\"reboot\")"],
+            ["/usr/bin/perl", "-E", "system(\"systemctl stop llama-server\")"],
+            ["/usr/bin/perl", "-ereboot"],
             ["/usr/bin/python3", "-c", "import subprocess; subprocess.run(['systemctl', 'stop', 'llama-server'])"],
             ["cmd.exe", "/c", "shutdown /s"],
             ["pwsh", "-EncodedCommand", ps_enc],
@@ -165,6 +184,24 @@ class TmuxArgvBudgetAndGpuSessionLeaseGuardTests(unittest.TestCase):
                         dict(base, argv=forbidden_argv),
                         session_id="sess-sysd01",
                     )
+
+        # Benign wrapped and interpreter commands remain allowed (including script filenames like service.py).
+        for benign_argv in (
+            ["/usr/bin/env", "CUDA_VISIBLE_DEVICES=0", "/usr/bin/python3", "worker.py"],
+            ["/usr/bin/env", "FOO=1", "/usr/bin/python3", "service.py"],
+            ["/usr/bin/timeout", "300", "/usr/bin/python3", "worker.py"],
+            ["/usr/bin/node", "-e", "console.log('ready')"],
+            ["/usr/bin/php", "-r", "echo 'ready';"],
+            ["/usr/bin/perl", "-E", "say 'ready'"],
+        ):
+            with self.subTest(benign_argv=benign_argv):
+                self.assertGreater(
+                    guard.validate_headed_launch_envelope(
+                        dict(base, argv=benign_argv),
+                        session_id="sess-okwrp1",
+                    ),
+                    0,
+                )
 
         # NUL, newline, ESC, Cf bidi, unpaired surrogate, non-str token in argv.
         for bad_tok in ("ok\x00rest", "ok\nnew-window", "ok\x1b[31m", "ok\u202ehi", "bad\ud800surr", 123):
