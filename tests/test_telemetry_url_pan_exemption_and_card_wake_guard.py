@@ -22,9 +22,9 @@ class TestTelemetryUrlPanExemptionAndCardWakeGuard(unittest.TestCase):
         self.assertEqual(scrub_sensitive_telemetry(reel_url), reel_url)
         self.assertEqual(scrub_sensitive_telemetry(video_url), video_url)
 
-        # Non-URL '/reel/' prefix must NOT exempt a real PAN
-        fake_prefix = f"Card /reel/{luhn16}"
-        self.assertIn("[REDACTED_PAN]", scrub_sensitive_telemetry(fake_prefix))
+        # Non-URL '/reel/' prefix and degenerate host ('https://./reel/...') must NOT exempt a real PAN
+        self.assertIn("[REDACTED_PAN]", scrub_sensitive_telemetry(f"Card /reel/{luhn16}"))
+        self.assertIn("[REDACTED_PAN]", scrub_sensitive_telemetry(f"https://./reel/{luhn16}/"))
 
         # Pre-edit issue backup filename (<issue_id>-<13_digit_epoch_ms>.json/.patch) matching Luhn
         base16 = "1523176722560000"
@@ -33,8 +33,11 @@ class TestTelemetryUrlPanExemptionAndCardWakeGuard(unittest.TestCase):
         fn_patch = f"backup-AutomatestHQ-chaos-engine-issue-1523-176722560000{chk}.patch"
         self.assertEqual(scrub_sensitive_telemetry(fn_json), fn_json)
         self.assertEqual(scrub_sensitive_telemetry(fn_patch), fn_patch)
+        # Quoted JSON / Markdown backup filenames must also survive intact (R1 P2-10)
+        quoted_json = f'{{"file": "{fn_json}"}}'
+        self.assertEqual(scrub_sensitive_telemetry(quoted_json), quoted_json)
 
-        # CTL-2 P3 regression: chained extension (.json.txt) or suffix (.json-evil) must still redact
+        # CTL-2 P3 regression: chained extension (.json.txt) or suffix (.patch-bak) must still redact
         fn_chained = f"backup-AutomatestHQ-chaos-engine-issue-1523-176722560000{chk}.json.txt"
         fn_suffix = f"backup-AutomatestHQ-chaos-engine-issue-1523-176722560000{chk}.patch-bak"
         self.assertIn("[REDACTED_PAN]", scrub_sensitive_telemetry(fn_chained))

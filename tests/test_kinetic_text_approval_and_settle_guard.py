@@ -42,6 +42,14 @@ class TestKineticTextApprovalAndSettleGuard(unittest.TestCase):
 
         self.assertEqual(g.verify_copied_state_transition(False, "plain")[0], "COPY_FAILED")
 
+        # R1 P1-4: TX17 copy redactor also scrubs Cookie lines, OAuth params, and quoted KV secrets
+        _, scrubbed_extra = g.verify_copied_state_transition(
+            True, 'Cookie: sid=1; csrf=secret_csrf {"password": "pw123"} https://a.example.com/cb?code=oauth9'
+        )
+        self.assertNotIn("secret_csrf", scrubbed_extra)
+        self.assertNotIn("pw123", scrubbed_extra)
+        self.assertNotIn("oauth9", scrubbed_extra)
+
     def test_rejects_bool_and_malformed_frames(self) -> None:
         with self.assertRaises(ValueError):
             g.wait_kinetic_text_settle([], stable_frames_required=True)  # type: ignore[arg-type]

@@ -68,9 +68,9 @@ def verify_copied_state_transition(clipboard_resolved: bool, preview_text: str) 
         preview_text,
         redact_emails=False,
         redact_phones=False,
-        redact_cookies=False,
-        redact_oauth_params=False,
-        redact_kv_secrets=False,
+        redact_cookies=True,
+        redact_oauth_params=True,
+        redact_kv_secrets=True,
         secret_placeholder="[REDACTED_SECRET]",
     )
     # Normalize "Bearer [REDACTED_SECRET]" -> "[REDACTED_SECRET]" to match TX17 compact preview format.

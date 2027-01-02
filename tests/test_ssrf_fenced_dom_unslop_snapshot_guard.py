@@ -25,6 +25,12 @@ class TestSsrfFencedDomUnslopSnapshotGuard(unittest.TestCase):
             "https://example.com /path",
             "https://user:pass@example.com/",
             "https://example.com\\path",
+            "https://example.com:0/",
+            "https://example.com:/",
+            "https://169\u3002254\u3002169\u3002254/",
+            "https://\uff11\uff12\uff17.\uff10.\uff10.\uff11/",
+            "https://local\u00adhost/",
+            "https://svc.intern\u200bal/",
         ):
             with self.assertRaises(SnapshotGuardError, msg=f"Expected blocked: {bad!r}"):
                 validate_snapshot_url(bad)
@@ -94,11 +100,16 @@ class TestSsrfFencedDomUnslopSnapshotGuard(unittest.TestCase):
         self.assertIn("private_rfc1918_forbidden", str(ctx.exception))
 
     def test_scrub_dom_pii_and_readonly_request_envelope(self) -> None:
-        raw = "Contact user@example.org Authorization: Bearer abc.def_123 Cookie: session=secret999"
+        raw = (
+            'Contact user@example.org Authorization: Bearer abc.def_123 '
+            'Cookie: a=1; session=secret999; csrf=tok888 {"password": "pw_secret"}'
+        )
         cleaned = scrub_dom_pii(raw)
         self.assertNotIn("user@example.org", cleaned)
         self.assertNotIn("abc.def_123", cleaned)
-        self.assertNotIn("session=secret999", cleaned)
+        self.assertNotIn("secret999", cleaned)
+        self.assertNotIn("tok888", cleaned)
+        self.assertNotIn("pw_secret", cleaned)
         req = build_readonly_snapshot_request(
             "https://example.org/",
             raw,

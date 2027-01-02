@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from core._ctl3_hardening import (
+    scrub_jwts_with_placeholder,
     strict_float,
     strict_int,
     strip_cf_and_bidi,
@@ -48,6 +49,8 @@ def verify_fleet_thumbnail_blurhash(blurhash_str: str, aspect_w: int, aspect_h: 
         return {"ok": False, "reason": "dimension_or_length_mismatch"}
 
     flag = B83_MAP[blurhash_str[0]]
+    if flag > 80:
+        return {"ok": False, "reason": "dimension_or_length_mismatch"}
     nx, ny = (flag % 9) + 1, (flag // 9) + 1
     expected = 4 + 2 * nx * ny
     if len(blurhash_str) != expected or aw <= 0 or ah <= 0:
@@ -128,7 +131,8 @@ def audit_single_approval_card_microcopy(
     if (t_bidi + p_bidi + c_bidi + e_bidi + t_cf + p_cf + c_cf + e_cf) > 0:
         issues.append("BIDI_OR_CONTROL_IN_CARD_COPY")
 
-    if PII_TOKEN_RE.search(f"{t_clean} {p_clean} {c_clean} {e_clean}"):
+    combined_copy = f"{t_clean} {p_clean} {c_clean} {e_clean}"
+    if PII_TOKEN_RE.search(combined_copy) or scrub_jwts_with_placeholder(combined_copy) != combined_copy:
         issues.append("PII_OR_SECRET_IN_CARD_COPY")
 
     t_stripped = t_clean.strip()

@@ -61,6 +61,22 @@ class TestReviewArtifactAndOptimisticLeaseGuard(unittest.TestCase):
         self.assertNotIn("abc123", manifest["actions"][0]["target"])
         self.assertEqual(len(manifest["actions"][0]["before_digest"]), 64)
 
+        # R1 P2-9: action_id, verb, and optimistic idempotency_key are also PII-scrubbed
+        pii_act = mod.RecordedAction(
+            action_id="act-user@example.com",
+            verb="toggle_user@example.com",
+            target="safe",
+            before_state="{}",
+            after_state="{}",
+            requires_lease=False,
+            idempotency_key="key-user@example.com",
+        )
+        m2 = mod.compile_review_artifact("batch-user@example.com", [pii_act])
+        self.assertNotIn("user@example.com", m2["batch_id"])
+        self.assertNotIn("user@example.com", m2["actions"][0]["action_id"])
+        self.assertNotIn("user@example.com", m2["actions"][0]["verb"])
+        self.assertNotIn("user@example.com", m2["actions"][0]["optimistic_guard"]["idempotency_key"])
+
     def test_touch_targets_and_window_insets(self) -> None:
         ok = mod.validate_touch_and_insets(
             48, 48, 8, {"top": 24, "bottom": 16, "left": 0, "right": 0}, (16, 40, 380, 700), (412, 915)
@@ -85,6 +101,9 @@ class TestReviewArtifactAndOptimisticLeaseGuard(unittest.TestCase):
         self.assertEqual(res["preserved_t0_velocity"], 40.0)
         with self.assertRaises(ValueError):
             mod.validate_stop_guide_c1_cancel(x_pos=float("nan"), velocity=0.0)
+        # R1 P2-11: float overflow producing +/-inf raises ValueError
+        with self.assertRaises(ValueError):
+            mod.validate_stop_guide_c1_cancel(x_pos=1e308, velocity=0.0, cancel_target=0.0, k=10_000.0)
 
 
 if __name__ == "__main__":

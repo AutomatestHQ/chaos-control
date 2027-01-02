@@ -13,11 +13,13 @@ from __future__ import annotations
 import posixpath
 import re
 from typing import Any, Mapping
-from urllib.parse import urlsplit
 
 from core._ctl3_hardening import (
+    MAX_DECODE_CHARS,
     decode_fixed_point,
+    has_cf_or_control_char,
     is_blocked_ssrf_hostname,
+    safe_split_http_url,
     strict_bool,
     strict_int,
     strip_cf_and_bidi,
@@ -50,8 +52,15 @@ _BLOCKED_IMPORTS = (
 
 
 def is_private_or_loopback_host(hostname: str) -> bool:
-    """Return True if hostname targets loopback, private, metadata, obfuscated, or translated IP space."""
+    """Return True if hostname targets loopback, private, metadata, obfuscated, IDNA, or translated IP space."""
     return is_blocked_ssrf_hostname(hostname, allow_loopback=False)
+
+
+def _normalize_lease_id(raw: Any) -> str | None:
+    if not isinstance(raw, str) or has_cf_or_control_char(raw):
+        return None
+    norm = raw.strip()
+    return norm if norm else None
 
 
 def verify_approval_surface_lease(spec: Mapping[str, Any]) -> dict[str, Any]:
@@ -97,22 +106,56 @@ def verify_approval_surface_lease(spec: Mapping[str, Any]) -> dict[str, Any]:
     except ValueError:
         violations.append("POST_RUN_PROMPTS_FORBIDDEN")
 
-    lease_id = spec.get("lease_id")
-    consumed_ids = spec.get("consumed_lease_ids")
-    if lease_id is not None and consumed_ids is not None:
-        if not isinstance(lease_id, str) or not lease_id.strip():
+    has_lease_id = "lease_id" in spec and spec.get("lease_id") is not None
+    has_consumed = "consumed_lease_ids" in spec and spec.get("consumed_lease_ids") is not None
+    norm_lease_id: str | None = None
+    if has_lease_id:
+        norm_lease_id = _normalize_lease_id(spec.get("lease_id"))
+        if norm_lease_id is None:
             violations.append("INVALID_LEASE_ID")
-        elif isinstance(consumed_ids, (set, frozenset, list, tuple)) and lease_id in consumed_ids:
-            violations.append("APPROVAL_LEASE_REPLAY_BLOCKED")
+
+    if has_consumed:
+        consumed_raw = spec.get("consumed_lease_ids")
+        if not isinstance(consumed_raw, (set, frozenset, list, tuple)):
+            violations.append("INVALID_CONSUMED_LEASE_IDS")
+        else:
+            norm_consumed: set[str] = set()
+            bad_entry = False
+            for item in consumed_raw:
+                if not isinstance(item, str):
+                    bad_entry = True
+                    break
+                cleaned_item, _, _ = strip_cf_and_bidi(item)
+                stripped_item = cleaned_item.strip()
+                if stripped_item:
+                    norm_consumed.add(stripped_item)
+            if bad_entry:
+                violations.append("INVALID_CONSUMED_LEASE_IDS")
+            elif not has_lease_id:
+                violations.append("INVALID_LEASE_ID")
+            elif norm_lease_id is not None and norm_lease_id in norm_consumed:
+                violations.append("APPROVAL_LEASE_REPLAY_BLOCKED")
+            elif has_lease_id and norm_lease_id is None:
+                raw_lid = spec.get("lease_id")
+                if isinstance(raw_lid, str):
+                    cf_lid, _, _ = strip_cf_and_bidi(raw_lid)
+                    if cf_lid.strip() in norm_consumed:
+                        violations.append("APPROVAL_LEASE_REPLAY_BLOCKED")
 
     prompt_text = spec.get("prompt_text")
     if prompt_text is not None:
         if not isinstance(prompt_text, str):
             violations.append("INVALID_PROMPT_TEXT")
+        elif len(prompt_text) > MAX_DECODE_CHARS:
+            violations.append("PROMPT_TEXT_TOO_LARGE")
         else:
-            decoded_prompt = decode_fixed_point(prompt_text)
-            if _INJECTION_RE.search(decoded_prompt):
-                violations.append("PROMPT_INJECTION_BLOCKED")
+            try:
+                decoded_prompt = decode_fixed_point(prompt_text)
+            except ValueError:
+                violations.append("PROMPT_TEXT_TOO_LARGE")
+            else:
+                if _INJECTION_RE.search(decoded_prompt):
+                    violations.append("PROMPT_INJECTION_BLOCKED")
 
     ok = len(violations) == 0
     return {
@@ -130,29 +173,24 @@ def evaluate_remote_registry_and_mcp(spec: Mapping[str, Any]) -> dict[str, Any]:
     violations: list[str] = []
     raw_url = spec.get("url", "")
     if raw_url not in (None, ""):
-        if not isinstance(raw_url, str):
-            violations.append("MALFORMED_URL_REJECTED")
-        elif any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in raw_url):
-            violations.append("MALFORMED_URL_REJECTED")
+        parsed, host, err = safe_split_http_url(raw_url, allowed_schemes=frozenset({"http", "https"}))
+        if err is not None or parsed is None or host is None:
+            if err == "invalid_scheme":
+                violations.append("INSECURE_OR_INVALID_SCHEME")
+            elif err == "userinfo_in_url_forbidden":
+                violations.append("USERINFO_IN_URL_FORBIDDEN")
+            else:
+                violations.append("MALFORMED_URL_REJECTED")
         else:
+            if parsed.scheme.lower() != "https":
+                violations.append("INSECURE_OR_INVALID_SCHEME")
+            if is_private_or_loopback_host(host):
+                violations.append("SSRF_PRIVATE_OR_LOOPBACK_BLOCKED")
             try:
-                parsed = urlsplit(raw_url)
-                _ = parsed.port
-                host_raw = parsed.hostname
+                decoded_path = decode_fixed_point(parsed.path or "").lower()
             except ValueError:
                 violations.append("MALFORMED_URL_REJECTED")
-                parsed = None
-                host_raw = None
-
-            if parsed is not None:
-                if (parsed.scheme or "").lower() != "https":
-                    violations.append("INSECURE_OR_INVALID_SCHEME")
-                if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
-                    violations.append("USERINFO_IN_URL_FORBIDDEN")
-                host = (host_raw or "").lower().rstrip(".")
-                if not host or "%" in host or is_private_or_loopback_host(host):
-                    violations.append("SSRF_PRIVATE_OR_LOOPBACK_BLOCKED")
-                decoded_path = decode_fixed_point(parsed.path or "").lower()
+            else:
                 norm_path = posixpath.normpath(decoded_path) if decoded_path else ""
                 has_mcp_route = "/mcp" in decoded_path or "/mcp" in norm_path
                 if has_mcp_route and spec.get("mcp_verified") is not True:
@@ -167,16 +205,22 @@ def evaluate_remote_registry_and_mcp(spec: Mapping[str, Any]) -> dict[str, Any]:
     if raw_source not in (None, ""):
         if not isinstance(raw_source, str):
             violations.append("INVALID_SOURCE_CODE")
+        elif len(raw_source) > MAX_DECODE_CHARS:
+            violations.append("SOURCE_CODE_TOO_LARGE_BLOCKED")
         else:
-            decoded_blob = decode_fixed_point(raw_source)
-            lower_blob = decoded_blob.lower()
-            for blocked in _BLOCKED_IMPORTS:
-                if blocked in lower_blob:
-                    violations.append(f"PROPRIETARY_IMPORT_BLOCKED:{blocked}")
-            if _INJECTION_RE.search(decoded_blob):
-                violations.append("PROMPT_INJECTION_BLOCKED")
-            if _UNSAFE_EXEC_RE.search(decoded_blob):
-                violations.append("UNSAFE_CODE_EXEC_OR_INJECTION_BLOCKED")
+            try:
+                decoded_blob = decode_fixed_point(raw_source)
+            except ValueError:
+                violations.append("SOURCE_CODE_TOO_LARGE_BLOCKED")
+            else:
+                lower_blob = decoded_blob.lower()
+                for blocked in _BLOCKED_IMPORTS:
+                    if blocked in lower_blob:
+                        violations.append(f"PROPRIETARY_IMPORT_BLOCKED:{blocked}")
+                if _INJECTION_RE.search(decoded_blob):
+                    violations.append("PROMPT_INJECTION_BLOCKED")
+                if _UNSAFE_EXEC_RE.search(decoded_blob):
+                    violations.append("UNSAFE_CODE_EXEC_OR_INJECTION_BLOCKED")
 
     ok = len(violations) == 0
     return {

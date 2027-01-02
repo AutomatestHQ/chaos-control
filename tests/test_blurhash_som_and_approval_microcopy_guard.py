@@ -15,6 +15,9 @@ class TestChaosControlUiUx101Guard(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual((res["nx"], res["ny"]), (4, 3))
         self.assertFalse(g.verify_fleet_thumbnail_blurhash(bh, True, 2400)["ok"])  # type: ignore[arg-type]
+        # R1 P2-7: sizeFlag 81/82 ('}'/'~') yields ny=10 and must be rejected
+        self.assertFalse(g.verify_fleet_thumbnail_blurhash("}" + "0" * 23, 1080, 2400)["ok"])
+        self.assertFalse(g.verify_fleet_thumbnail_blurhash("~" + "0" * 43, 1080, 2400)["ok"])
 
         som = g.verify_hidpi_som_capture(1080, 2400, 2160, 4800, 2.5)
         self.assertTrue(som["ok"])

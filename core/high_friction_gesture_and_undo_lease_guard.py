@@ -12,9 +12,8 @@ from core._ctl3_hardening import (
     strict_int,
     strip_cf_and_bidi,
 )
-from core.version import APP_VERSION
+from core.version import APP_VERSION, APP_VERSION_CODE
 
-APP_VERSION_CODE = 38
 MAX_APPROVALS = 1
 CANONICAL_ALIASES = frozenset({"phone", "desktop", "mobile", "workstation"})
 SLIDE_COMMIT_THRESHOLD = 0.88
@@ -92,8 +91,10 @@ class UndoCountdownCommitBuffer:
         strict_bool(self.paused, name="paused")
         strict_bool(self.cancelled, name="cancelled")
         strict_bool(self.committed, name="committed")
+        if self.cancelled and self.committed:
+            raise ValueError("UndoCountdownCommitBuffer cannot be both cancelled and committed")
         self.duration_ms = dur
-        self.remaining_ms = dur
+        self.remaining_ms = 0 if self.committed else dur
 
     def set_focus_or_hover_pause(self, active: bool) -> None:
         self.paused = strict_bool(active, name="active")

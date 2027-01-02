@@ -11,6 +11,7 @@ from core._ctl3_hardening import (
     is_blocked_ssrf_hostname,
     is_blocked_ssrf_ip,
     safe_split_http_url,
+    scrub_jwts_with_placeholder,
     strict_bool,
     strip_cf_and_bidi,
 )
@@ -22,10 +23,12 @@ _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,2048}")
-_COOKIE_RE = re.compile(r"(?i)\b(?:cookie|set-cookie)\s*:\s*[^\r\n;]+")
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\b")
+_COOKIE_RE = re.compile(r"(?i)\b(?:cookie|set-cookie)\s*:\s*[^\r\n]+")
 _GH_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|AIza[0-9A-Za-z_-]{35})\b"
+)
+_INLINE_KV_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_])(["']?)(password|passwd|pwd|token|secret|api[_-]?key|apikey|client_secret|authorization)\1(\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;\"'<>}\]]+)"""
 )
 
 
@@ -149,13 +152,14 @@ def validate_snapshot_url(
 
 
 def scrub_dom_pii(text: str) -> str:
-    """Scrub emails, Bearer tokens, cookies, JWTs, and PATs after Cf/bidi stripping."""
+    """Scrub emails, Bearer tokens, full Cookie lines, JWTs, PATs, and inline KV secrets after Cf/bidi strip."""
     cleaned, _, _ = strip_cf_and_bidi(str(text or ""))
     out = _EMAIL_RE.sub("[REDACTED_EMAIL]", cleaned)
     out = _BEARER_RE.sub("Bearer [REDACTED_TOKEN]", out)
     out = _COOKIE_RE.sub("[REDACTED_COOKIE]", out)
-    out = _JWT_RE.sub("[REDACTED_JWT]", out)
+    out = scrub_jwts_with_placeholder(out, "[REDACTED_JWT]")
     out = _GH_TOKEN_RE.sub("[REDACTED_TOKEN]", out)
+    out = _INLINE_KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}[REDACTED_TOKEN]", out)
     return out
 
 

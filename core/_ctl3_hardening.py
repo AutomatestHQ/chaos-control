@@ -27,6 +27,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, unquote, urlsplit
 
+from core.linear_jwt_scrubber import REDACTION as _JWT_REDACTION
+from core.linear_jwt_scrubber import scrub_jwts_linear
+
 MAX_SAFE_INT_BITS = 63
 MAX_DECODE_CHARS = 65_536
 MAX_DECODE_ROUNDS = 6
@@ -34,6 +37,7 @@ MAX_DECODE_ROUNDS = 6
 _NUMERIC_IP_LABEL_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]+|[0-9]+)$")
 _PATH_SPLIT_RE = re.compile(r"[/\\]+")
 _UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+_EMPTY_PORT_RE = re.compile(r"(?:\]|[^:\]]):$")
 
 _METADATA_HOSTNAMES: frozenset[str] = frozenset({
     "metadata.google.internal",
@@ -96,14 +100,14 @@ _GH_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|AIza[0-9A-Za-z_-]{35})\b"
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{4,2048}")
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,512}\b")
+_SHORT_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{5,12}\.[A-Za-z0-9_-]{8,12}\.[A-Za-z0-9_-]{8,12}\b")
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])")
-_COOKIE_HEADER_RE = re.compile(r"(?i)\b(?:cookie|set-cookie)\s*:\s*[^\r\n;]+")
+_COOKIE_HEADER_RE = re.compile(r"(?i)\b(?:cookie|set-cookie)\s*:\s*[^\r\n]+")
 _OAUTH_PARAM_RE = re.compile(
     r"(?i)([?&#](?:code|state|access_token|id_token|refresh_token|client_secret)=)[^&#\s]+"
 )
 _INLINE_KV_SECRET_RE = re.compile(
-    r"(?i)\b(token|secret|password|passwd|pwd|api[_-]?key|apikey|client_secret|authorization)\s*([:=])\s*([^\s,;\"'<>]+)"
+    r"""(?i)(?<![A-Za-z0-9_])(["']?)(password|passwd|pwd|token|secret|api[_-]?key|apikey|client_secret|authorization|access_token|refresh_token|id_token)\1(\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;\"'<>}\]]+)"""
 )
 _PHONE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{2,4}[\s.-])\d{3,4}[\s.-]\d{3,4}(?![A-Za-z0-9])"
@@ -160,6 +164,16 @@ def strict_bool(value: Any, *, name: str) -> bool:
     return value
 
 
+def has_cf_or_control_char(text: str) -> bool:
+    """Return True if ``text`` contains any ASCII control, Unicode Cf/Cc/Cs, or bidi control character."""
+    for ch in text:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F or ch in BIDI_CONTROL_CHARS:
+            return True
+        if unicodedata.category(ch) in ("Cf", "Cc", "Cs"):
+            return True
+    return False
+
+
 def strip_cf_and_bidi(text: str) -> tuple[str, int, int]:
     """Strip Unicode Cf format characters and bidi controls.
 
@@ -199,17 +213,25 @@ def _decode_backslash_escapes(text: str) -> str:
 
 
 def decode_fixed_point(text: str, *, max_rounds: int = MAX_DECODE_ROUNDS) -> str:
-    """Iteratively decode HTML entities, percent-encoding, and ``\\u``/``\\x`` escapes + NFKC + Cf-strip."""
+    """Iteratively decode HTML entities, percent-encoding, and ``\\u``/``\\x`` escapes + NFKC + Cf-strip.
+
+    Fails closed (raises ``ValueError``) if input or expanded output exceeds ``MAX_DECODE_CHARS``
+    so oversized padding can never hide a trailing payload.
+    """
     if not isinstance(text, str):
         raise ValueError("text must be a string")
-    cur = text[:MAX_DECODE_CHARS]
+    if len(text) > MAX_DECODE_CHARS:
+        raise ValueError(f"text exceeds MAX_DECODE_CHARS ({MAX_DECODE_CHARS})")
+    cur = text
     for _ in range(max(1, min(max_rounds, MAX_DECODE_ROUNDS))):
         nxt = html.unescape(cur)
         nxt = unquote(nxt)
         nxt = _decode_backslash_escapes(nxt)
+        nxt = nxt.replace("\x00", "")
         nxt = unicodedata.normalize("NFKC", nxt)
         nxt, _, _ = strip_cf_and_bidi(nxt)
-        nxt = nxt[:MAX_DECODE_CHARS]
+        if len(nxt) > MAX_DECODE_CHARS:
+            raise ValueError(f"decoded text exceeds MAX_DECODE_CHARS ({MAX_DECODE_CHARS})")
         if nxt == cur:
             break
         cur = nxt
@@ -272,16 +294,7 @@ def is_blocked_ssrf_ip(
     )
 
 
-def is_blocked_ssrf_hostname(hostname: str, *, allow_loopback: bool = False) -> bool:
-    """Return True if ``hostname`` targets loopback, private/metadata/local space, or obfuscated IPs."""
-    if not isinstance(hostname, str):
-        return True
-    if not hostname or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in hostname):
-        return True
-    raw = hostname.lower()
-    if raw.startswith("[") and raw.endswith("]"):
-        raw = raw[1:-1]
-    host = raw.rstrip(".")
+def _check_ascii_ssrf_host(host: str, *, allow_loopback: bool) -> bool:
     if not host or "%" in host or "@" in host or "\\" in host or ".." in host:
         return True
     if host in _LOOPBACK_HOSTNAMES or host.endswith(".localhost"):
@@ -297,19 +310,57 @@ def is_blocked_ssrf_hostname(hostname: str, *, allow_loopback: bool = False) -> 
     return is_blocked_ssrf_ip(ip, allow_loopback=allow_loopback)
 
 
+def is_blocked_ssrf_hostname(hostname: str, *, allow_loopback: bool = False) -> bool:
+    """Return True if ``hostname`` targets loopback, private/metadata/local space, or obfuscated/IDNA IPs."""
+    if not isinstance(hostname, str) or not hostname:
+        return True
+    if any(ch.isspace() for ch in hostname) or has_cf_or_control_char(hostname):
+        return True
+    raw = hostname.lower()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    host = raw.rstrip(".")
+    if not host:
+        return True
+
+    candidates: list[str] = [host]
+    nfkc = unicodedata.normalize("NFKC", host).lower().rstrip(".")
+    if nfkc != host:
+        candidates.append(nfkc)
+    if not host.isascii():
+        try:
+            idna_host = host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            return True
+        candidates.append(idna_host)
+    if not nfkc.isascii():
+        try:
+            idna_nfkc = nfkc.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            return True
+        candidates.append(idna_nfkc)
+
+    for cand in candidates:
+        if _check_ascii_ssrf_host(cand, allow_loopback=allow_loopback):
+            return True
+    return False
+
+
 def safe_split_http_url(
     url: str,
     *,
     allowed_schemes: frozenset[str] = frozenset({"https"}),
 ) -> tuple[SplitResult | None, str | None, str | None]:
-    """Parse an HTTP(S) URL rejecting whitespace, control chars, backslashes, userinfo, and zone IDs."""
-    if not isinstance(url, str) or not url:
+    """Parse an HTTP(S) URL rejecting whitespace, control/Cf/NUL, backslashes, userinfo, zone IDs, and port 0."""
+    if not isinstance(url, str) or not url or len(url) > MAX_DECODE_CHARS:
         return None, None, "malformed_url_rejected"
-    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\" for ch in url):
+    if any(ch.isspace() or ch == "\\" for ch in url) or has_cf_or_control_char(url):
+        return None, None, "malformed_url_rejected"
+    if "%00" in url.lower():
         return None, None, "malformed_url_rejected"
     try:
         parsed = urlsplit(url)
-        _ = parsed.port
+        port = parsed.port
         host_raw = parsed.hostname
     except ValueError:
         return None, None, "malformed_url_rejected"
@@ -318,17 +369,24 @@ def safe_split_http_url(
         return None, None, "invalid_scheme"
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return None, None, "userinfo_in_url_forbidden"
-    if any(ch.isspace() for ch in parsed.netloc):
+    if any(ch.isspace() for ch in parsed.netloc) or _EMPTY_PORT_RE.search(parsed.netloc):
         return None, None, "malformed_url_rejected"
+    if port is not None and not (1 <= port <= 65535):
+        return None, None, "invalid_port"
     host = (host_raw or "").lower().rstrip(".")
-    if not host or "%" in host or any(ch.isspace() for ch in host):
+    if not host or "%" in host or any(ch.isspace() for ch in host) or has_cf_or_control_char(host):
         return None, None, "missing_or_invalid_host"
+    if not host.isascii():
+        try:
+            host = host.encode("idna").decode("ascii").lower().rstrip(".")
+        except UnicodeError:
+            return None, None, "missing_or_invalid_host"
     return parsed, host, None
 
 
 def has_raw_traversal_segment(raw_path: str) -> bool:
-    """Return True if ``raw_path`` contains NUL, control chars, or a raw ``..`` segment."""
-    if not isinstance(raw_path, str) or not raw_path:
+    """Return True if ``raw_path`` contains NUL, control chars, oversized input, or a raw ``..`` segment."""
+    if not isinstance(raw_path, str) or not raw_path or len(raw_path) > MAX_DECODE_CHARS:
         return True
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path):
         return True
@@ -336,7 +394,10 @@ def has_raw_traversal_segment(raw_path: str) -> bool:
     parts = _PATH_SPLIT_RE.split(cleaned)
     if any(seg == ".." for seg in parts):
         return True
-    decoded = decode_fixed_point(cleaned)
+    try:
+        decoded = decode_fixed_point(cleaned)
+    except ValueError:
+        return True
     if any(seg == ".." for seg in _PATH_SPLIT_RE.split(decoded)):
         return True
     return False
@@ -390,14 +451,14 @@ def assert_confined_regular_file(root: str | Path, target: str | Path) -> Path:
     except ValueError as exc:
         raise ValueError("target escapes confined root") from exc
 
-    if rel_target.parts and rel_target.parts[0] == "runner":
+    if rel_target.parts and rel_target.parts[0].lower() == "runner":
         raise ValueError("runner/ subtree access rejected")
 
     if os.name == "posix" and _O_NOFOLLOW and os.open in os.supports_dir_fd:
         dir_fd: int | None = None
         leaf_fd: int | None = None
         try:
-            dir_fd = os.open(os.fspath(real_root), os.O_RDONLY | _O_DIRECTORY)
+            dir_fd = os.open(os.fspath(real_root), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
             rel_parts = rel_target.parts
             if not rel_parts:
                 raise ValueError("target must be a regular file, not root directory")
@@ -422,6 +483,18 @@ def assert_confined_regular_file(root: str | Path, target: str | Path) -> Path:
     return real_target
 
 
+def scrub_jwts_with_placeholder(text: str, placeholder: str = "[REDACTED_SECRET]") -> str:
+    """Delegate JWT redaction to ``core.linear_jwt_scrubber.scrub_jwts_linear`` preserving exact placeholder."""
+    if not isinstance(text, str) or "eyJ" not in text:
+        return text
+    if placeholder == _JWT_REDACTION:
+        out = scrub_jwts_linear(text)
+    else:
+        parts = text.split(_JWT_REDACTION)
+        out = _JWT_REDACTION.join(scrub_jwts_linear(p).replace(_JWT_REDACTION, placeholder) for p in parts)
+    return _SHORT_JWT_RE.sub(placeholder, out)
+
+
 def scrub_common_secrets_and_pii(
     text: str,
     *,
@@ -440,10 +513,13 @@ def scrub_common_secrets_and_pii(
     if redact_cookies:
         cleaned = _COOKIE_HEADER_RE.sub("[REDACTED_COOKIE]", cleaned)
     cleaned = _BEARER_RE.sub(f"Bearer {secret_placeholder}", cleaned)
-    cleaned = _JWT_RE.sub(secret_placeholder, cleaned)
+    cleaned = scrub_jwts_with_placeholder(cleaned, secret_placeholder)
     cleaned = _GH_TOKEN_RE.sub(secret_placeholder, cleaned)
     if redact_kv_secrets:
-        cleaned = _INLINE_KV_SECRET_RE.sub(rf"\1\2{secret_placeholder}", cleaned)
+        cleaned = _INLINE_KV_SECRET_RE.sub(
+            lambda m: f"{m.group(1)}{m.group(2)}{m.group(1)}{m.group(3)}{secret_placeholder}",
+            cleaned,
+        )
     if redact_emails:
         cleaned = _EMAIL_RE.sub(email_placeholder, cleaned)
     if redact_phones:

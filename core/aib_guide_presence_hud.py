@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from core._ctl3_hardening import strict_bool, strict_int, strip_cf_and_bidi
@@ -38,6 +39,9 @@ BLOCKED_SPDX = frozenset({
     "UNVERIFIED_LICENSE",
 })
 _BLOCKED_SPDX_LOWER = frozenset(item.lower() for item in BLOCKED_SPDX)
+_BLOCKED_SPDX_PREFIXES = ("gpl-", "agpl-", "cc-by-", "commons-clause")
+_SPDX_OPERATORS = frozenset({"and", "or", "with"})
+_SPDX_SPLIT_RE = re.compile(r"[\s()]+")
 
 MAX_APPROVALS = 1
 MAX_INLINE_PNG_BYTES = 49_152
@@ -46,14 +50,21 @@ CONTEXT_METER_COMPACTION_THRESHOLD = 0.90
 
 
 def check_spdx(spdx_id: str) -> bool:
-    """Return True iff ``spdx_id`` is a clean non-empty SPDX identifier outside the blocked set."""
+    """Return True iff ``spdx_id`` (including compound SPDX expressions) contains no blocked licenses."""
     if not isinstance(spdx_id, str):
         return False
     cleaned, _, _ = strip_cf_and_bidi(spdx_id)
     norm = cleaned.strip()
     if not norm:
         return False
-    return norm.lower() not in _BLOCKED_SPDX_LOWER
+    tokens = [tok.lower() for tok in _SPDX_SPLIT_RE.split(norm) if tok]
+    license_tokens = [tok for tok in tokens if tok not in _SPDX_OPERATORS]
+    if not license_tokens:
+        return False
+    for tok in license_tokens:
+        if tok in _BLOCKED_SPDX_LOWER or any(tok.startswith(pref) for pref in _BLOCKED_SPDX_PREFIXES):
+            return False
+    return True
 
 
 def build_hud_state(

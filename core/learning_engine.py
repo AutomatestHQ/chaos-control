@@ -88,9 +88,11 @@ _FILENAME_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
 _FILENAME_SUFFIX_RE = re.compile(r"^(?:\.(?:txt|json|patch|log|tmp|bin|xml|png|jpg|jpeg|csv|bak)\b|-[A-Za-z0-9_])")
 _ISSUE_BACKUP_PREFIX_RE = re.compile(r"(?i)issue-$")
 _ISSUE_BACKUP_TOKEN_RE = re.compile(r"^\d{1,8}-[12]\d{12}$")
-_ISSUE_BACKUP_SUFFIX_RE = re.compile(r"^\.(?:json|patch)(?:$|\s)")
+_ISSUE_BACKUP_SUFFIX_RE = re.compile(r"""^\.(?:json|patch)(?:$|[\s),;\"'`>\]}])""")
 _URL_MEDIA_ID_PREFIX_RE = re.compile(
-    r"(?i)https?://[A-Za-z0-9.-]+(?::\d{1,5})?(?:/[A-Za-z0-9._~%-]{1,64}){0,2}"
+    r"(?i)https?://[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(?::\d{1,5})?"
+    r"(?:/[A-Za-z0-9._~%-]{1,64}){0,2}"
     r"/(?:reel|reels|videos|posts|status|statuses|share/r|share/v|photo|photos|media)"
     r"/(?:[A-Za-z0-9._~%-]{1,64}/)?$"
 )

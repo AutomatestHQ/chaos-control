@@ -40,6 +40,10 @@ class TestHighFrictionGestureGuard(unittest.TestCase):
         self.assertFalse(buf2.undo())
         self.assertEqual(buf2.tick(100), "READY_TO_COMMIT")
 
+        # R1 P2-11: contradictory cancelled=True & committed=True init rejected
+        with self.assertRaises(ValueError):
+            guard.UndoCountdownCommitBuffer("bad", duration_ms=5_000, cancelled=True, committed=True)
+
     def test_toast_stack_pii_scrub_and_3_card_cap(self) -> None:
         deck = guard.ToastStackDeck()
         synth_pat = "ghp" + "_12345678901234567890abcd"

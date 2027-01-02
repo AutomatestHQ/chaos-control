@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import math
 from typing import Any, Mapping, Sequence
 
 from core._ctl3_hardening import (
@@ -194,6 +195,8 @@ def validate_stop_guide_c1_cancel(
     acc = -stiffness * (x - target) - damping * v
     next_v = v + acc * step
     next_x = x + next_v * step
+    if not (math.isfinite(acc) and math.isfinite(next_v) and math.isfinite(next_x)):
+        raise ValueError("spring integration overflowed finite bounds")
     return {
         "c1_continuous": True,
         "preserved_t0_velocity": round(v, 6),
@@ -216,16 +219,23 @@ def compile_review_artifact(batch_id: str, actions: Sequence[RecordedAction]) ->
     for act in actions:
         if not isinstance(act, RecordedAction):
             raise ValueError("actions items must be RecordedAction instances")
+        if not all(
+            isinstance(field_val, str)
+            for field_val in (act.action_id, act.verb, act.target, act.before_state, act.after_state)
+        ):
+            raise ValueError("RecordedAction text fields must be strings")
         opt_check = guard_optimistic_mutation(
             verb=act.verb,
             requires_lease=act.requires_lease,
             idempotency_key=act.idempotency_key,
             has_rollback_snapshot=bool(act.before_state),
         )
+        if opt_check.get("idempotency_key") is not None:
+            opt_check["idempotency_key"] = scrub_pii(str(opt_check["idempotency_key"]))
         entries.append(
             {
-                "action_id": act.action_id,
-                "verb": act.verb,
+                "action_id": scrub_pii(act.action_id),
+                "verb": scrub_pii(act.verb),
                 "target": scrub_pii(act.target),
                 "before_digest": digest_state(act.before_state),
                 "after_digest": digest_state(act.after_state),

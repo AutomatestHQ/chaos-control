@@ -70,6 +70,19 @@ class TestAuthTransitionObservationAndOverlayGuard(unittest.TestCase):
         self.assertFalse(guard.validate_eval_argv(["python3", "-c", "import os"])["ok"])
         self.assertFalse(guard.validate_eval_argv(["node", "-e", "process.exit(1)"])["ok"])
         self.assertFalse(guard.validate_eval_argv(["git", "-c", "core.sshCommand=id", "status"])["ok"])
+        self.assertTrue(guard.validate_eval_argv(["git", "status", "--short"])["ok"])
+        self.assertTrue(guard.validate_eval_argv(["node", "--version"])["ok"])
+        for bad_argv in (
+            ["python3", "-uc", "import os"],
+            ["python3", "-m", "http.server"],
+            ["python3", "-m", "timeit", "1+1"],
+            ["python3", "-m", "pdb", "script.py"],
+            ["node", "-pe", "process.env"],
+            ["node", "--import", "data:text/javascript,console.log(1)"],
+            ["git", "-ccore.sshCommand=id", "status"],
+            ["git", "--config-env=core.sshCommand=EV", "status"],
+        ):
+            self.assertFalse(guard.validate_eval_argv(bad_argv)["ok"], f"Expected blocked: {bad_argv!r}")
 
     def test_adr005_anti_spoofing_fence_and_concentric_floor(self) -> None:
         self.assertTrue(guard.assert_adr005_surface_unoccluded("adr005_confirm")["ok"])

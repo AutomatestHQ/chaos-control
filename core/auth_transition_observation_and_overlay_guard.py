@@ -14,9 +14,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import html
+import re
 from typing import Any, Mapping, Sequence
 
 from core._ctl3_hardening import (
+    has_raw_traversal_segment,
     scrub_common_secrets_and_pii,
     strict_bool,
     strict_float,
@@ -66,13 +68,32 @@ _SECRET_KEY_NAMES: frozenset[str] = frozenset({
     "apikey",
 })
 
-_FORBIDDEN_EVAL_FLAGS: dict[str, frozenset[str]] = {
-    "python3": frozenset({"-c"}),
-    "node": frozenset({"-e", "--eval", "-p", "--print"}),
-    "git": frozenset({"-c", "--exec-path", "--upload-pack", "--receive-pack"}),
-}
-
 _SHELL_METACHARS: tuple[str, ...] = (";", "&&", "||", "|", "`", "$(", "<", ">", "\n", "\r")
+_SAFE_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,256}$")
+_SAFE_PYTHON_UNITTEST_FLAGS: frozenset[str] = frozenset({
+    "-v",
+    "--verbose",
+    "-q",
+    "--quiet",
+    "-f",
+    "--failfast",
+    "-b",
+    "--buffer",
+    "-c",
+    "--catch",
+    "discover",
+    "-s",
+    "-p",
+    "-t",
+})
+_SAFE_GIT_SUBCOMMANDS: dict[str, frozenset[str]] = {
+    "status": frozenset({"--short", "-s", "--porcelain", "-b", "--branch"}),
+    "rev-parse": frozenset({"HEAD", "--short", "--abbrev-ref", "--verify"}),
+    "ls-files": frozenset({"-z", "--cached", "--others", "--exclude-standard"}),
+    "diff": frozenset({"--stat", "--name-only", "--name-status", "--cached", "--staged", "--no-ext-diff"}),
+    "log": frozenset({"--oneline", "-n", "--max-count"}),
+    "apply": frozenset({"--check", "-R", "--reverse", "--stat"}),
+}
 
 
 @dataclass(frozen=True)
@@ -84,14 +105,14 @@ class SnapshotBudgetStatus:
 
 
 def redact_auth_transition_text(raw: str) -> str:
-    """Redact OAuth params, Bearer tokens, JWTs, GitHub tokens, cookies, and email addresses."""
+    """Redact OAuth params, Bearer tokens, JWTs, GitHub tokens, cookies, inline KV secrets, and emails."""
     return scrub_common_secrets_and_pii(
         str(raw or ""),
         redact_emails=True,
         redact_phones=False,
         redact_cookies=True,
         redact_oauth_params=True,
-        redact_kv_secrets=False,
+        redact_kv_secrets=True,
         secret_placeholder="[REDACTED_SECRET]",
         email_placeholder="[REDACTED_EMAIL]",
     )
@@ -178,8 +199,18 @@ def render_safe_diagnostic_chip(label: str, *, metric: str = "", severity: str =
     return f'<span class="wsa-chip" data-severity="{safe_sev}" data-label="{safe_label}">{safe_label}</span>'
 
 
+def _is_safe_relative_operand(arg: str) -> bool:
+    if not _SAFE_ARG_TOKEN_RE.fullmatch(arg):
+        return False
+    if arg.startswith("-") or arg.startswith("/") or arg.startswith("\\"):
+        return False
+    if ":" in arg or has_raw_traversal_segment(arg):
+        return False
+    return True
+
+
 def validate_eval_argv(argv: Sequence[str]) -> dict[str, Any]:
-    """Validate an allowlisted argv vector for shell=False execution."""
+    """Validate an allowlisted argv vector for shell=False execution under a strict per-binary allowlist."""
     if isinstance(argv, (str, bytes)) or not isinstance(argv, Sequence) or not argv:
         return {"ok": False, "error": "argv_must_be_nonempty_sequence"}
     clean: list[str] = []
@@ -188,19 +219,44 @@ def validate_eval_argv(argv: Sequence[str]) -> dict[str, Any]:
             return {"ok": False, "error": "argv_items_must_be_clean_strings"}
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item):
             return {"ok": False, "error": "argv_items_must_be_clean_strings"}
+        if any(tok in item for tok in _SHELL_METACHARS):
+            return {"ok": False, "error": "shell_metacharacter_rejected"}
         clean.append(item)
 
     exe = clean[0]
     if "/" in exe or "\\" in exe or exe not in ALLOWED_EVAL_BINARIES:
         return {"ok": False, "error": f"binary_not_allowlisted:{exe}"}
 
-    forbidden_flags = _FORBIDDEN_EVAL_FLAGS.get(exe, frozenset())
-    for arg in clean[1:]:
-        if any(tok in arg for tok in _SHELL_METACHARS):
-            return {"ok": False, "error": "shell_metacharacter_rejected"}
-        flag_head = arg.split("=", 1)[0]
-        if flag_head in forbidden_flags or (exe == "python3" and arg.startswith("-c")):
-            return {"ok": False, "error": f"inline_code_flag_rejected:{flag_head}"}
+    args = clean[1:]
+    if not args:
+        return {"ok": False, "error": "missing_subcommand_or_flag"}
+
+    if exe == "python3":
+        if args == ["--version"] or args == ["-V"]:
+            return {"ok": True, "argv": clean, "shell": False}
+        if len(args) < 2 or args[0] != "-m" or args[1] != "unittest":
+            return {"ok": False, "error": "python3_only_unittest_or_version_allowed"}
+        for tok in args[2:]:
+            if tok in _SAFE_PYTHON_UNITTEST_FLAGS or _is_safe_relative_operand(tok):
+                continue
+            return {"ok": False, "error": f"python3_arg_not_allowlisted:{tok}"}
+        return {"ok": True, "argv": clean, "shell": False}
+
+    if exe == "node":
+        if args == ["--version"] or args == ["-v"]:
+            return {"ok": True, "argv": clean, "shell": False}
+        if len(args) == 2 and args[0] == "--check" and _is_safe_relative_operand(args[1]):
+            return {"ok": True, "argv": clean, "shell": False}
+        return {"ok": False, "error": "node_only_version_or_check_allowed"}
+
+    sub = args[0]
+    if sub not in _SAFE_GIT_SUBCOMMANDS:
+        return {"ok": False, "error": f"git_subcommand_not_allowlisted:{sub}"}
+    allowed_flags = _SAFE_GIT_SUBCOMMANDS[sub]
+    for tok in args[1:]:
+        if tok in allowed_flags or _is_safe_relative_operand(tok):
+            continue
+        return {"ok": False, "error": f"git_arg_not_allowlisted:{tok}"}
     return {"ok": True, "argv": clean, "shell": False}
 
 
