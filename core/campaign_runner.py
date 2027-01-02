@@ -54,6 +54,47 @@ def _iter_plan_dicts(node: Any) -> list[dict[str, Any]]:
     return found
 
 
+_PURE_GITHUB_META_CMDS: frozenset[str] = frozenset({"github.issue_batch", "github.repo_metadata"})
+_GPU_LEASE_KEYS: tuple[str, ...] = (
+    "capability",
+    "model",
+    "checkpoint",
+    "template",
+    "estimated_peak_vram_mib",
+    "vram_mib",
+    "mcp_server",
+    "mcp_descriptor",
+)
+_GH_PROSE_KEYS: frozenset[str] = frozenset({"operations", "body", "title"})
+
+
+def _has_gpu_or_mcp_key(node: Any) -> bool:
+    for item in _iter_plan_dicts(node):
+        if any(k in item for k in _GPU_LEASE_KEYS):
+            return True
+    return False
+
+
+def _strip_pure_github_metadata_prose(node: Any) -> Any:
+    """Exclude pure GitHub metadata/issue-tracker prose from 3D/audio blob flattening.
+
+    Any non-GitHub step, any top-level non-step field, or any GitHub step carrying
+    GPU/model/MCP keys anywhere inside it is preserved verbatim for fail-closed checks.
+    """
+    if isinstance(node, list):
+        return [_strip_pure_github_metadata_prose(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    cmd = node.get("cmd")
+    if (
+        isinstance(cmd, str)
+        and cmd.strip().lower() in _PURE_GITHUB_META_CMDS
+        and not _has_gpu_or_mcp_key(node)
+    ):
+        return {k: v for k, v in node.items() if k not in _GH_PROSE_KEYS}
+    return {k: _strip_pure_github_metadata_prose(v) for k, v in node.items()}
+
+
 def enforce_upfront_lease_admission(plan: dict[str, Any] | None) -> None:
     """Deny non-permissive 3D/audio leases and raw-exec MCP before the single approval."""
     req = dict(plan or {})
@@ -78,7 +119,7 @@ def enforce_upfront_lease_admission(plan: dict[str, Any] | None) -> None:
                 "MCP raw-exec or unpinned launcher denied",
             )
 
-    deny_3d(validator.validate(req))
+    deny_3d(validator.validate(_strip_pure_github_metadata_prose(req)))
     render = reject_unauthenticated_render_bind(req)
     if not render.get("ok"):
         raise cc.ChaosSecurityError(

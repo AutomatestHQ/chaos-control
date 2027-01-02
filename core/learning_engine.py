@@ -74,7 +74,7 @@ _INLINE_SECRET_RE = re.compile(
 )
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])")
 _OTP_CONTEXT_RE = re.compile(
-    r"(?i)\b(?:otp|code|passcode|pin|verification|2fa|mfa)\b([^\d]{0,16})\b(\d{4,8})\b"
+    r"(?i)(?<![</])\b(?:otp|code|passcode|pin|verification|2fa|mfa)\b([^\d<>]{0,16})\b(\d{4,8})\b(?!\s*(?:bytes?|b)\b)"
 )
 _CARD_DIGITS_RE = re.compile(r"(?<!\d)\d(?:[ -]{0,2}\d){12,18}(?!\d)")
 _TIMESTAMP_KEY_NAME_RE = re.compile(
@@ -85,7 +85,10 @@ _TIMESTAMP_KEY_PREFIX_RE = re.compile(
     r"""(?i)(?:added_?on|updated_?on|created_?at|modified_?at|deleted_?at|timestamp|epoch|[a-z0-9_]{1,64}_(?:ms|us|ns|ts|time))["']?\s*[:=]\s*["']?$"""
 )
 _FILENAME_PREFIX_RE = re.compile(r"[A-Za-z0-9_]-$")
-_FILENAME_SUFFIX_RE = re.compile(r"^(?:\.(?:txt|json|log|tmp|bin|xml|png|jpg|jpeg|csv|bak)\b|-[A-Za-z0-9_])")
+_FILENAME_SUFFIX_RE = re.compile(r"^(?:\.(?:txt|json|patch|log|tmp|bin|xml|png|jpg|jpeg|csv|bak)\b|-[A-Za-z0-9_])")
+_ISSUE_BACKUP_PREFIX_RE = re.compile(r"(?i)issue-$")
+_ISSUE_BACKUP_TOKEN_RE = re.compile(r"^\d{1,8}-[12]\d{12}$")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 
 
@@ -129,16 +132,45 @@ def _luhn_valid(digits: str) -> bool:
     return (total % 10) == 0
 
 
+def _is_embedded_in_hex_token(src: str, start: int, end: int) -> bool:
+    """Return True iff the matched digit run is embedded inside a pure hex digest token (e.g., 40-hex Git SHA)."""
+    left = start
+    while left > 0 and src[left - 1] in _HEX_CHARS and (start - left) < 64:
+        left -= 1
+    right = end
+    n = len(src)
+    while right < n and src[right] in _HEX_CHARS and (right - end) < 64:
+        right += 1
+    # Must be bounded by non-alnum so words like "card4532..." or "4532...USD" still redact.
+    if left > 0 and src[left - 1].isalnum():
+        return False
+    if right < n and src[right].isalnum():
+        return False
+    token = src[left:right]
+    if len(token) < 32:
+        return False
+    # Must contain at least one hex letter a-f/A-F adjacent to or within the token.
+    return any(ch.isalpha() for ch in token)
+
+
 def _redact_luhn_pan(match: re.Match[str], *, parent_key: str = "") -> str:
     raw = match.group(0)
     has_sep = (" " in raw) or ("-" in raw)
     digits = raw.replace(" ", "").replace("-", "")
     if not _luhn_valid(digits):
         return raw
+    src = match.string
+    prefix = src[max(0, match.start() - 64) : match.start()]
+    suffix = src[match.end() : match.end() + 16]
+    # Preserve digit runs embedded inside pure hex digest tokens (e.g., 40-hex Git SHAs).
+    if not has_sep and _is_embedded_in_hex_token(src, match.start(), match.end()):
+        return raw
+    # Preserve GitHub broker backup filename tokens: issue-<digits>-<13digit_epoch>.json / .patch.
+    if _ISSUE_BACKUP_PREFIX_RE.search(prefix) and (
+        _ISSUE_BACKUP_TOKEN_RE.fullmatch(raw) or _FILENAME_SUFFIX_RE.search(suffix)
+    ):
+        return raw
     if not has_sep:
-        src = match.string
-        prefix = src[max(0, match.start() - 64) : match.start()]
-        suffix = src[match.end() : match.end() + 16]
         if len(digits) == 13 and digits[0] in ("1", "2"):
             if (parent_key and _TIMESTAMP_KEY_NAME_RE.fullmatch(parent_key.strip())) or _TIMESTAMP_KEY_PREFIX_RE.search(prefix):
                 return raw

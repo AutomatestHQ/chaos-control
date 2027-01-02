@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: MIT
+"""Unit tests for core.console_recomp_soak_and_byod_guard."""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+from core.console_recomp_soak_and_byod_guard import (
+    HOST_THERMAL_MAX_C,
+    HOST_VRAM_CEILING_MIB,
+    MAX_APPROVALS,
+    PHASE0_APPROVALS_REQUIRED,
+    plan_pid_safe_soak_teardown,
+    scrub_and_gate_recomp_queue_payload,
+    validate_single_file_patch_target,
+)
+
+
+class TestConsoleRecompSoakAndByodGuard(unittest.TestCase):
+    def test_constants(self) -> None:
+        self.assertEqual(MAX_APPROVALS, 1)
+        self.assertEqual(PHASE0_APPROVALS_REQUIRED, 0)
+        self.assertEqual(HOST_VRAM_CEILING_MIB, 4740)
+        self.assertEqual(HOST_THERMAL_MAX_C, 90.0)
+
+    def test_pid_safe_teardown_filters_zombies_and_rejects_bad_bounds(self) -> None:
+        plan = plan_pid_safe_soak_teardown(
+            4200,
+            [
+                {"pid": 4201, "pgid": 4200, "state": "S"},
+                {"pid": 4202, "pgid": 4200, "state": "Z"},
+                {"pid": 9999, "pgid": 9998, "state": "R"},
+            ],
+            vram_mib=3200,
+            thermal_c=72.5,
+        )
+        self.assertTrue(plan["kill_pgid_before_wait"])
+        self.assertFalse(plan["shell"])
+        self.assertEqual(plan["live_target_pids"], [4201])
+        self.assertEqual(plan["skipped_zombie_pids"], [4202])
+        self.assertTrue(plan["host_safe"])
+
+        with self.assertRaises(ValueError):
+            plan_pid_safe_soak_teardown(True, [])  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            plan_pid_safe_soak_teardown(4200, [], thermal_c=float("nan"))
+
+    def test_single_file_patch_target_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # Simulate a parent dir named "runner" (like GitHub Actions /home/runner) to verify zero false positives.
+            ci_like = os.path.join(td, "runner", "work")
+            root = os.path.join(ci_like, "runtime")
+            os.makedirs(root)
+            target = os.path.join(root, "patch_target.cpp")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write("// ok\n")
+            with open(target + ".orig", "w", encoding="utf-8") as f:
+                f.write("// orig\n")
+
+            ok_res = validate_single_file_patch_target(target, root)
+            self.assertTrue(ok_res["ok"], ok_res)
+
+            if os.name == "posix":
+                # Symlink escape rejected.
+                outside = os.path.join(td, "outside.cpp")
+                with open(outside, "w", encoding="utf-8") as f:
+                    f.write("// outside\n")
+                link = os.path.join(root, "escape.cpp")
+                os.symlink(outside, link)
+                sym_res = validate_single_file_patch_target(link, root, require_backup=False)
+                self.assertFalse(sym_res["ok"])
+                self.assertIn("symlink_target_rejected", sym_res["errors"])
+                self.assertIn("target_outside_allowed_root", sym_res["errors"])
+
+                # Intermediate symlink directory escape rejected.
+                outside_dir = os.path.join(td, "out_dir")
+                os.makedirs(outside_dir)
+                out_child = os.path.join(outside_dir, "child.cpp")
+                with open(out_child, "w", encoding="utf-8") as f:
+                    f.write("// child\n")
+                dir_link = os.path.join(root, "sub_link")
+                os.symlink(outside_dir, dir_link)
+                inter_res = validate_single_file_patch_target(
+                    os.path.join(dir_link, "child.cpp"), root, require_backup=False
+                )
+                self.assertFalse(inter_res["ok"])
+                self.assertIn("symlink_target_rejected", inter_res["errors"])
+
+            # Header and generated runner/ paths blocked.
+            hdr = os.path.join(root, "types.hpp")
+            with open(hdr, "w", encoding="utf-8") as f:
+                f.write("// hdr\n")
+            hdr_res = validate_single_file_patch_target(hdr, root, require_backup=False)
+            self.assertIn("header_file_patch_blocked", hdr_res["errors"])
+
+            runner_dir = os.path.join(root, "runner")
+            os.makedirs(runner_dir)
+            rfile = os.path.join(runner_dir, "gen.cpp")
+            with open(rfile, "w", encoding="utf-8") as f:
+                f.write("// gen\n")
+            run_res = validate_single_file_patch_target(rfile, root, require_backup=False)
+            self.assertIn("generated_runner_path_blocked", run_res["errors"])
+
+    def test_scrub_and_gate_queue_payload(self) -> None:
+        sample_tok = "ghp_" + ("Ab12" * 5)
+        res = scrub_and_gate_recomp_queue_payload(
+            {
+                "note": f"contact user@example.org with {sample_tok}",
+                "nested": {"owner": "admin@example.com"},
+                "attachments": ["bios_dump.bios", "disc.iso", "log.txt"],
+                "samples": [b"prefix\x7fELF"],
+            }
+        )
+        self.assertFalse(res["allowed"])
+        self.assertEqual(res["redaction_count"], 3)
+        self.assertNotIn("user@example.org", res["scrubbed_payload"]["note"])
+        self.assertNotIn(sample_tok, res["scrubbed_payload"]["note"])
+        self.assertEqual(res["scrubbed_payload"]["nested"]["owner"], "[REDACTED_EMAIL]")
+        self.assertIn("blocked_attachment_ext:bios_dump.bios", res["reasons"])
+        self.assertIn("blocked_attachment_ext:disc.iso", res["reasons"])
+        self.assertIn("blocked_magic:ELF", res["reasons"])
+
+
+if __name__ == "__main__":
+    unittest.main()
