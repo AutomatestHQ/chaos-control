@@ -14,6 +14,7 @@ confinement, SHA-256 integrity pinning, and duplicate-key rejection.
 from __future__ import annotations
 
 import errno
+import functools
 import hashlib
 import hmac
 import html
@@ -106,6 +107,7 @@ _SHELL_TOKEN_SPLIT_RE = re.compile(r"[\s\"'`(),;&|<>=[\]{}]+")
 _STMT_SPLIT_RE = re.compile(r"[;\n]")
 _BACKSLASH_ESCAPE_RE = re.compile(r"\\U([0-9a-fA-F]{8})|\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
 _HTML_NUM_CHARREF_RE = re.compile(r"&#(?:[xX]([0-9a-fA-F]+)|([0-9]+));?")
+_ASCII_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _INVISIBLE_FILLER_RE = re.compile(
     r"[\u034f\u115f\u1160\u17b4\u17b5\u180e\u3164\uffa0\ufe00-\ufe0f\U000e0100-\U000e01ef]"
 )
@@ -137,11 +139,13 @@ class LastKvDenylistPolicy:
 
 
 def _has_obfuscation_or_control(text: str) -> bool:
+    if text.isascii():
+        return bool(_ASCII_CTRL_RE.search(text)) or "%00" in text
     if has_cf_or_control_char(text):
         return True
     if _INVISIBLE_FILLER_RE.search(text):
         return True
-    return "%00" in text.lower()
+    return "%00" in text
 
 
 def _check_html_charrefs_strict(text: str) -> None:
@@ -173,22 +177,26 @@ def _decode_one_round_strict(cur: str) -> str:
     if _has_obfuscation_or_control(cur):
         raise ValueError("obfuscation or control character rejected")
     _check_html_charrefs_strict(cur)
-    nxt = html.unescape(cur)
-    if _has_obfuscation_or_control(nxt):
+    prev = cur
+    nxt = html.unescape(prev)
+    if nxt != prev and _has_obfuscation_or_control(nxt):
         raise ValueError("obfuscation or control character after html unescape")
+    prev = nxt
     try:
-        nxt = unquote(nxt, errors="strict")
+        nxt = unquote(prev, errors="strict")
     except UnicodeDecodeError as exc:
         raise ValueError("invalid percent-encoded utf-8 sequence") from exc
-    if _has_obfuscation_or_control(nxt):
+    if nxt != prev and _has_obfuscation_or_control(nxt):
         raise ValueError("obfuscation or control character after percent decode")
-    nxt = _decode_backslash_escapes_strict(nxt)
-    if _has_obfuscation_or_control(nxt):
+    prev = nxt
+    nxt = _decode_backslash_escapes_strict(prev)
+    if nxt != prev and _has_obfuscation_or_control(nxt):
         raise ValueError("obfuscation or control character after escape decode")
-    nxt = unicodedata.normalize("NFKC", nxt)
+    prev = nxt
+    nxt = unicodedata.normalize("NFKC", prev)
     if len(nxt) > MAX_DECODE_CHARS:
         raise ValueError("decoded input exceeds MAX_DECODE_CHARS")
-    if _has_obfuscation_or_control(nxt):
+    if nxt != prev and _has_obfuscation_or_control(nxt):
         raise ValueError("obfuscation or control character after NFKC")
     return nxt
 
@@ -476,6 +484,8 @@ def _matches_abbrev_double_dash_flag(hyphen_tok: str, policy: LastKvDenylistPoli
 
 def _matches_embedded_abbrev_flags(collapsed_hyphen: str, policy: LastKvDenylistPolicy) -> bool:
     """Linearly scan shell-embedded tokens for abbreviated '--' blocked flags."""
+    if "--" not in collapsed_hyphen:
+        return False
     for piece in _SHELL_TOKEN_SPLIT_RE.split(collapsed_hyphen):
         if piece.startswith("--") and _matches_abbrev_double_dash_flag(piece, policy):
             return True
@@ -507,19 +517,27 @@ def _matches_from_import_cli(text: str, policy: LastKvDenylistPolicy) -> bool:
     return False
 
 
+@functools.lru_cache(maxsize=64)
+def _compile_blocked_model_matchers(
+    blocked_models: frozenset[str],
+) -> tuple[tuple[str, str, re.Pattern[str] | None], ...]:
+    compiled: list[tuple[str, str, re.Pattern[str] | None]] = []
+    for model in sorted(blocked_models):
+        m_hyphen = model.replace("_", "-")
+        m_slug = _normalize_slug(model)
+        parts = _ALNUM_PART_RE.findall(m_slug)
+        pat = re.compile(rf"(?:^|-){'-?'.join(re.escape(p) for p in parts)}(?:$|-)") if parts else None
+        compiled.append((model, m_hyphen, pat))
+    return tuple(compiled)
+
+
 def _match_blocked_models(norm_text: str, policy: LastKvDenylistPolicy) -> list[str]:
     low = norm_text.lower()
     hyphen = low.replace("_", "-")
     slug = _normalize_slug(low)
     matched: list[str] = []
-    for model in sorted(policy.blocked_models):
-        m_hyphen = model.replace("_", "-")
-        m_slug = _normalize_slug(model)
-        if model in low or m_hyphen in hyphen or _slug_has_boundary_token(slug, m_slug):
-            matched.append(model)
-            continue
-        parts = _ALNUM_PART_RE.findall(m_slug)
-        if parts and re.search(rf"(?:^|-){'-?'.join(re.escape(p) for p in parts)}(?:$|-)", slug):
+    for model, m_hyphen, slug_re in _compile_blocked_model_matchers(policy.blocked_models):
+        if model in low or m_hyphen in hyphen or (slug_re is not None and slug_re.search(slug)):
             matched.append(model)
     return matched
 
