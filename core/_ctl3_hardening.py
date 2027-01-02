@@ -101,21 +101,21 @@ _DARWIN_SYSTEM_SYMLINKS: frozenset[str] = frozenset({"/var", "/tmp", "/etc"})
 _GH_TOKEN_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}|AIza[0-9A-Za-z_-]{35})\b"
 )
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+(?!\[REDACTED_)[A-Za-z0-9._~+/=-]{4,2048}")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+(?!\[REDACTED(?:_|\]))[A-Za-z0-9._~+/=-]{4,}")
 _AUTH_MULTI_PARAM_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(authorization)(\s*[:=]\s*)(?:Digest|AWS4-HMAC-SHA256)\s+[^\r\n}]+"
+    r"(?i)(?<![A-Za-z0-9_])(authorization)(\s*[:=]\s*)(?:Digest|AWS4-HMAC-SHA256|OAuth|Signature|MAC)\s+(?!\[REDACTED(?:_|\]))[^\r\n}]+"
 )
 _AUTH_SCHEME_CRED_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(authorization)(\s*[:=]\s*)(?!Bearer\s+\[REDACTED_|\[REDACTED_)[A-Za-z][A-Za-z0-9._-]{0,31}\s+(?!\[REDACTED_)[A-Za-z0-9._~+/=-]+"
+    r"(?i)(?<![A-Za-z0-9_])(authorization)(\s*[:=]\s*)(?!Bearer\s+\[REDACTED(?:_|\])|\[REDACTED(?:_|\]))[A-Za-z][A-Za-z0-9._-]{0,31}\s+(?!\[REDACTED(?:_|\]))[A-Za-z0-9._~+/=:-]+"
 )
 _SHORT_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{5,12}\.[A-Za-z0-9_-]{8,12}\.[A-Za-z0-9_-]{8,12}\b")
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])")
 _COOKIE_HEADER_RE = re.compile(r"(?i)\b(?:cookie|set-cookie)\s*:\s*[^\r\n]+")
 _OAUTH_PARAM_RE = re.compile(
-    r"(?i)([?&#](?:code|state|access_token|id_token|refresh_token|client_secret)=)(?!\[REDACTED_)[^&#\s]+"
+    r"(?i)([?&#](?:code|state|access_token|id_token|refresh_token|client_secret)=)(?!\[REDACTED(?:_|\]))[^&#\s]+"
 )
 _INLINE_KV_SECRET_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_])(["']?)(password|passwd|pwd|token|secret|api[_-]?key|apikey|client_secret|authorization|access_token|refresh_token|id_token)\1(\s*[:=]\s*)(?!Bearer\s+\[REDACTED_|\[REDACTED_)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;\"'<>}\]]+)"""
+    r"""(?i)(?<![A-Za-z0-9_])(["']?)(password|passwd|pwd|token|secret|api[_-]?key|apikey|client_secret|authorization|access_token|refresh_token|id_token)\1(\s*[:=]\s*)(?!Bearer\s+\[REDACTED(?:_|\])|\[REDACTED(?:_|\]))(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;\"'<>}\]]+)"""
 )
 _PHONE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:\+\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{2,4}[\s.-])\d{3,4}[\s.-]\d{3,4}(?![A-Za-z0-9])"
@@ -521,10 +521,10 @@ def scrub_common_secrets_and_pii(
         cleaned = _OAUTH_PARAM_RE.sub(rf"\1{secret_placeholder}", cleaned)
     if redact_cookies:
         cleaned = _COOKIE_HEADER_RE.sub("[REDACTED_COOKIE]", cleaned)
+    cleaned = scrub_jwts_with_placeholder(cleaned, secret_placeholder)
     cleaned = _BEARER_RE.sub(f"Bearer {secret_placeholder}", cleaned)
     cleaned = _AUTH_MULTI_PARAM_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{secret_placeholder}", cleaned)
     cleaned = _AUTH_SCHEME_CRED_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{secret_placeholder}", cleaned)
-    cleaned = scrub_jwts_with_placeholder(cleaned, secret_placeholder)
     cleaned = _GH_TOKEN_RE.sub(secret_placeholder, cleaned)
     if redact_kv_secrets:
         cleaned = _INLINE_KV_SECRET_RE.sub(

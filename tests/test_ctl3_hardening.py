@@ -201,6 +201,34 @@ class TestCtl3Hardening(unittest.TestCase):
         self.assertNotIn("tok1", out_oauth)
         self.assertNotIn("ref2", out_oauth)
 
+        # Final micro-fix regressions: >2048-char Bearer/JWT, colon-delimited & OAuth/Signature/MAC auth, [REDACTED] no ']]'
+        huge_bearer = "Bearer " + ("x" * 2500) + "tail_secret_999"
+        out_huge_b = h.scrub_common_secrets_and_pii(huge_bearer, redact_kv_secrets=True)
+        self.assertNotIn("tail_secret_999", out_huge_b)
+
+        huge_jwt = "Bearer eyJhbGciOiJIUzI1NiJ9" + "." + ("b" * 2500) + "." + "tail_sig_123456"
+        out_huge_j = h.scrub_common_secrets_and_pii(huge_jwt, redact_kv_secrets=True)
+        self.assertNotIn("tail_sig_123456", out_huge_j)
+
+        for hdr, secret in (
+            ("Authorization: ApiKey id_123:secret_456", "secret_456"),
+            ("Authorization: AWS key_id:sig_xyz", "sig_xyz"),
+            ("Authorization: SharedKey acct:key_abc", "key_abc"),
+            ("Authorization: Basic user:pass_789", "pass_789"),
+            ('Authorization: OAuth oauth_token="ot_1", oauth_signature="os_2"', "os_2"),
+            ('Authorization: Signature keyId="k1", signature="sig_999"', "sig_999"),
+            ('Authorization: MAC id="m1", mac="mac_888"', "mac_888"),
+        ):
+            out = h.scrub_common_secrets_and_pii(hdr, redact_kv_secrets=True, secret_placeholder="[REDACTED]")
+            self.assertNotIn(secret, out, f"Leaked {secret!r} in {hdr!r} -> {out!r}")
+            self.assertNotIn("]]", out)
+            self.assertEqual(out, "Authorization: [REDACTED]")
+
+        out_short_ph = h.scrub_common_secrets_and_pii(
+            oauth_url, redact_kv_secrets=True, secret_placeholder="[REDACTED]"
+        )
+        self.assertNotIn("]]", out_short_ph)
+
 
 if __name__ == "__main__":
     unittest.main()
