@@ -93,6 +93,26 @@ class TestDory2LoopedRuntimeFence(unittest.TestCase):
                         weights_mib=2612.0, kv_mib=222.0, gdp_state_mib=18.3, gpu_temp_c=70,
                         loops=2, conditioning_max_loops=4, kv_mode="last_loop",
                     )
+                # External symlink dir pointing into allowed_runtime_roots must be rejected.
+                with tempfile.TemporaryDirectory() as ext_td:
+                    ext_link = pathlib.Path(ext_td) / "into_root"
+                    ext_link.symlink_to(td)
+                    with self.assertRaises(ValueError):
+                        fence.validate_looped_runtime_launch(
+                            binary_path=str(ext_link / "llama-server-dory2"),
+                            allowed_runtime_roots=[td],
+                            bind_host="127.0.0.1",
+                            weights_mib=2612.0, kv_mib=222.0, gdp_state_mib=18.3, gpu_temp_c=70,
+                            loops=2, conditioning_max_loops=4, kv_mode="last_loop",
+                        )
+            # Bare str allowed_runtime_roots must be rejected.
+            with self.assertRaises(ValueError):
+                fence.validate_looped_runtime_launch(
+                    binary_path=str(bin_p), allowed_runtime_roots=td,  # type: ignore[arg-type]
+                    bind_host="127.0.0.1",
+                    weights_mib=2612.0, kv_mib=222.0, gdp_state_mib=18.3, gpu_temp_c=70,
+                    loops=2, conditioning_max_loops=4, kv_mode="last_loop",
+                )
 
     def test_openmdw_provenance_verifier(self) -> None:
         good = fence.verify_openmdw_provenance(
@@ -109,6 +129,14 @@ class TestDory2LoopedRuntimeFence(unittest.TestCase):
         )
         self.assertFalse(bad["ok"])
         self.assertEqual(len(bad["reasons"]), 3)
+
+        bad_str_ds = fence.verify_openmdw_provenance(
+            license_id="OpenMDW-1.1",
+            sha256_hex="a" * 64,
+            dataset_refs="nvidia/nemotron-post-training-v3",  # type: ignore[arg-type]
+        )
+        self.assertFalse(bad_str_ds["ok"])
+        self.assertIn("INVALID_DATASET_REFS", bad_str_ds["reasons"])
 
 
 if __name__ == "__main__":

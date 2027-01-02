@@ -60,6 +60,27 @@ class TestGpuArchQuantAdmissionGate(unittest.TestCase):
         bad_mode = MOD.evaluate_gpu_workload_admission({"execution_mode": "remote_untrusted"})
         self.assertFalse(bad_mode.admitted)
 
+        # Hopper sm_90a supports FP8; Blackwell sm_100a/sm_120a supports NVFP4/MXFP4.
+        self.assertTrue(
+            MOD.evaluate_gpu_workload_admission({"gpu_sm": "sm_90a", "quant_backend": "fp8_e4m3fn", "checkpoint_mib": 1000}).admitted
+        )
+        self.assertTrue(
+            MOD.evaluate_gpu_workload_admission({"gpu_sm": "sm_100a", "quant_backend": "mxfp4", "checkpoint_mib": 1000}).admitted
+        )
+        self.assertTrue(
+            MOD.evaluate_gpu_workload_admission({"gpu_sm": "sm_120a", "quant_backend": "fp4", "checkpoint_mib": 1000}).admitted
+        )
+
+        # Unknown quant backend or malformed gpu_sm must fail closed.
+        bad_quant = MOD.evaluate_gpu_workload_admission({"gpu_sm": "sm_86", "quant_backend": "mxfp4", "checkpoint_mib": 1000})
+        self.assertFalse(bad_quant.admitted)
+        unknown_quant = MOD.evaluate_gpu_workload_admission({"gpu_sm": "sm_86", "quant_backend": "exotic_quant", "checkpoint_mib": 1000})
+        self.assertFalse(unknown_quant.admitted)
+        self.assertTrue(any("UNSUPPORTED_QUANT_BACKEND" in r for r in unknown_quant.reasons))
+        bad_sm = MOD.evaluate_gpu_workload_admission({"gpu_sm": "bogus_arch", "quant_backend": "none", "checkpoint_mib": 1000})
+        self.assertFalse(bad_sm.admitted)
+        self.assertTrue(any("UNSUPPORTED_GPU_SM" in r for r in bad_sm.reasons))
+
     def test_cloud_cpu_failover_route(self):
         d = MOD.evaluate_gpu_workload_admission({
             "execution_mode": "cloud_cpu_failover",

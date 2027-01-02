@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import os
+import stat
 import tempfile
 import unittest
+from unittest import mock
 
 from core.console_recomp_soak_and_byod_guard import (
     HOST_THERMAL_MAX_C,
@@ -87,6 +89,32 @@ class TestConsoleRecompSoakAndByodGuard(unittest.TestCase):
                 )
                 self.assertFalse(inter_res["ok"])
                 self.assertIn("symlink_target_rejected", inter_res["errors"])
+                self.assertFalse(inter_res["nofollow_ok"])
+
+                # Allowed root accessed via symlink alias still detects internal symlink dir.
+                root_alias = os.path.join(td, "root_alias")
+                os.symlink(root, root_alias)
+                alias_inter = validate_single_file_patch_target(
+                    os.path.join(root_alias, "sub_link", "child.cpp"), root_alias, require_backup=False
+                )
+                self.assertFalse(alias_inter["ok"])
+                self.assertIn("symlink_target_rejected", alias_inter["errors"])
+
+                # POSIX FIFO rejected non-blockingly.
+                fifo_path = os.path.join(root, "fifo_target.cpp")
+                os.mkfifo(fifo_path)
+                fifo_res = validate_single_file_patch_target(fifo_path, root, require_backup=False)
+                self.assertFalse(fifo_res["ok"])
+                self.assertFalse(fifo_res["nofollow_ok"])
+
+            # Mocked Windows reparse point rejected.
+            fake_st = mock.MagicMock()
+            fake_st.st_mode = stat.S_IFREG | 0o600
+            fake_st.st_file_attributes = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            with mock.patch("os.lstat", return_value=fake_st):
+                rep_res = validate_single_file_patch_target(target, root, require_backup=False)
+                self.assertFalse(rep_res["ok"])
+                self.assertIn("symlink_target_rejected", rep_res["errors"])
 
             # Header and generated runner/ paths blocked.
             hdr = os.path.join(root, "types.hpp")
@@ -105,22 +133,31 @@ class TestConsoleRecompSoakAndByodGuard(unittest.TestCase):
 
     def test_scrub_and_gate_queue_payload(self) -> None:
         sample_tok = "ghp_" + ("Ab12" * 5)
+        pat_tok = "github_pat_" + ("Xy90" * 6)
         res = scrub_and_gate_recomp_queue_payload(
             {
-                "note": f"contact user@example.org with {sample_tok}",
-                "nested": {"owner": "admin@example.com"},
+                "note": f"contact user@example.org with {sample_tok} and Bearer tok_secret_12345678",
+                "nested": {"owner@example.com": (pat_tok,)},
                 "attachments": ["bios_dump.bios", "disc.iso", "log.txt"],
                 "samples": [b"prefix\x7fELF"],
             }
         )
         self.assertFalse(res["allowed"])
-        self.assertEqual(res["redaction_count"], 3)
+        self.assertGreaterEqual(res["redaction_count"], 5)
         self.assertNotIn("user@example.org", res["scrubbed_payload"]["note"])
         self.assertNotIn(sample_tok, res["scrubbed_payload"]["note"])
-        self.assertEqual(res["scrubbed_payload"]["nested"]["owner"], "[REDACTED_EMAIL]")
+        self.assertNotIn("tok_secret_12345678", res["scrubbed_payload"]["note"])
+        self.assertIn("[REDACTED_EMAIL]", res["scrubbed_payload"]["nested"])
+        self.assertEqual(res["scrubbed_payload"]["nested"]["[REDACTED_EMAIL]"], ["[REDACTED_TOKEN]"])
         self.assertIn("blocked_attachment_ext:bios_dump.bios", res["reasons"])
         self.assertIn("blocked_attachment_ext:disc.iso", res["reasons"])
         self.assertIn("blocked_magic:ELF", res["reasons"])
+
+        # Bare string attachments/samples must fail closed instead of iterating char-by-char.
+        bad_types = scrub_and_gate_recomp_queue_payload({"attachments": "disc.iso", "samples": "ELF"})
+        self.assertFalse(bad_types["allowed"])
+        self.assertIn("blocked_invalid_attachments_type", bad_types["reasons"])
+        self.assertIn("blocked_invalid_samples_type", bad_types["reasons"])
 
 
 if __name__ == "__main__":

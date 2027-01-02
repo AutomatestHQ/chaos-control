@@ -13,7 +13,35 @@ DEFAULT_VRAM_LIMIT_MIB = MAX_LOCAL_DGPU_VRAM_MIB
 DEFAULT_TEMP_LIMIT_C = 90
 CLOUD_VM_VRAM_MIB = 0
 
-_SM_RE = re.compile(r"^sm_(\d+)$")
+_SM_RE = re.compile(r"^sm_(\d+)[af]?$")
+_SAFE_QUANT_BACKENDS = frozenset({
+    "none",
+    "fp16",
+    "bf16",
+    "int8",
+    "int4",
+    "nf4",
+    "q4_k_m",
+    "q4_k_s",
+    "q5_k_m",
+    "q6_k",
+    "q8_0",
+})
+_FP8_QUANT_BACKENDS = frozenset({
+    "torchao_fp8",
+    "fp8",
+    "fp8_e4m3",
+    "fp8_e4m3fn",
+    "fp8_e5m2",
+    "transformer_engine_fp8",
+})
+_NVFP4_QUANT_BACKENDS = frozenset({
+    "nvfp4",
+    "fouroversix",
+    "nvfp4_fouroversix",
+    "mxfp4",
+    "fp4",
+})
 
 
 @dataclass(frozen=True)
@@ -86,10 +114,16 @@ def evaluate_gpu_workload_admission(spec: Mapping[str, object]) -> AdmissionDeci
         reasons.append(f"MULTI_GPU_DEVICE_BLOCKED:{vae_device}")
 
     sm_num = _parse_sm_number(sm)
-    if quant in ("nvfp4", "fouroversix", "nvfp4_fouroversix") and (sm_num is None or sm_num < 100):
-        reasons.append(f"NVFP4_REQUIRES_SM100_PLUS:{sm}")
-    if quant in ("torchao_fp8", "fp8", "transformer_engine_fp8") and (sm_num is None or sm_num < 90):
-        reasons.append(f"FP8_REQUIRES_SM90_PLUS:{sm}")
+    if sm_num is None:
+        reasons.append(f"UNSUPPORTED_GPU_SM:{sm}")
+    if quant in _NVFP4_QUANT_BACKENDS:
+        if sm_num is None or sm_num < 100:
+            reasons.append(f"NVFP4_REQUIRES_SM100_PLUS:{sm}")
+    elif quant in _FP8_QUANT_BACKENDS:
+        if sm_num is None or sm_num < 90:
+            reasons.append(f"FP8_REQUIRES_SM90_PLUS:{sm}")
+    elif quant not in _SAFE_QUANT_BACKENDS:
+        reasons.append(f"UNSUPPORTED_QUANT_BACKEND:{quant}")
     if checkpoint_mib is not None and checkpoint_mib >= DEFAULT_VRAM_LIMIT_MIB:
         reasons.append(f"CHECKPOINT_EXCEEDS_SHARED_VRAM:{checkpoint_mib}>={DEFAULT_VRAM_LIMIT_MIB}")
     if temp_c is not None and temp_c >= DEFAULT_TEMP_LIMIT_C:

@@ -74,7 +74,7 @@ _INLINE_SECRET_RE = re.compile(
 )
 _EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9-])")
 _OTP_CONTEXT_RE = re.compile(
-    r"(?i)(?<![</])\b(?:otp|code|passcode|pin|verification|2fa|mfa)\b([^\d<>]{0,16})\b(\d{4,8})\b(?!\s*(?:bytes?|b)\b)"
+    r"(?i)\b(?:otp|passcode|pin|verification|2fa|mfa|(?<!<)(?<!<\/)code(?!>))\b([^\d]{0,16})\b(\d{4,8})\b"
 )
 _CARD_DIGITS_RE = re.compile(r"(?<!\d)\d(?:[ -]{0,2}\d){12,18}(?!\d)")
 _TIMESTAMP_KEY_NAME_RE = re.compile(
@@ -166,8 +166,8 @@ def _redact_luhn_pan(match: re.Match[str], *, parent_key: str = "") -> str:
     if not has_sep and _is_embedded_in_hex_token(src, match.start(), match.end()):
         return raw
     # Preserve GitHub broker backup filename tokens: issue-<digits>-<13digit_epoch>.json / .patch.
-    if _ISSUE_BACKUP_PREFIX_RE.search(prefix) and (
-        _ISSUE_BACKUP_TOKEN_RE.fullmatch(raw) or _FILENAME_SUFFIX_RE.search(suffix)
+    if _ISSUE_BACKUP_PREFIX_RE.search(prefix) and _ISSUE_BACKUP_TOKEN_RE.fullmatch(raw) and (
+        not suffix or _FILENAME_SUFFIX_RE.search(suffix)
     ):
         return raw
     if not has_sep:

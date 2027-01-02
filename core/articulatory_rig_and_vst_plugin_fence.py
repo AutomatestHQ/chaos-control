@@ -9,6 +9,7 @@ import math
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -36,7 +37,9 @@ _PIPE_TO_SHELL_RE = re.compile(
 )
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_DARWIN_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
 
 
 def check_plugin_and_installer_fence(
@@ -101,10 +104,20 @@ def check_plugin_and_installer_fence(
 def _is_loopback_url(url: str) -> bool:
     if not isinstance(url, str):
         return False
-    parsed = urlparse(url.strip())
+    raw = url.strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00", "\t", "\\")):
+        return False
+    try:
+        parsed = urlparse(raw)
+        host_raw = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return False
     if parsed.scheme.lower() not in ("http", "https", "ws", "wss"):
         return False
-    host = (parsed.hostname or "").lower()
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    host = (host_raw or "").lower()
     if not host:
         return False
     if host == "localhost":
@@ -117,26 +130,52 @@ def _is_loopback_url(url: str) -> bool:
         return False
 
 
+def _is_symlink_or_reparse_stat(st: os.stat_result) -> bool:
+    is_reparse = bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+    return stat.S_ISLNK(st.st_mode) or is_reparse
+
+
+def _assert_no_intermediate_symlinks(abs_path: Path) -> None:
+    parts = abs_path.parts
+    if len(parts) <= 1:
+        return
+    cur = Path(parts[0])
+    for seg in parts[1:]:
+        cur = cur / seg
+        if sys.platform == "darwin" and os.fspath(cur) in _DARWIN_SYSTEM_SYMLINKS:
+            continue
+        st = os.lstat(cur)
+        if _is_symlink_or_reparse_stat(st):
+            raise OSError(errno.ELOOP, "tele track symlink or junction rejected", os.fspath(cur))
+
+
 def validate_tele_track_file(path: str | Path) -> dict[str, Any]:
-    """Validate O_NOFOLLOW regular-file --tele track <= 16 MiB (POSIX + Windows reparse-safe)."""
-    p = Path(path)
-    if os.name == "posix" and _O_NOFOLLOW:
-        flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK
-        fd = os.open(os.fspath(p), flags)
+    """Validate O_NOFOLLOW regular-file --tele track <= 16 MiB rejecting intermediate symlinks/junctions."""
+    abs_p = Path(os.path.abspath(os.fspath(path)))
+    _assert_no_intermediate_symlinks(abs_p)
+
+    if os.name == "posix" and _O_NOFOLLOW and os.open in os.supports_dir_fd:
+        parent_real = Path(os.path.realpath(abs_p.parent))
+        dir_fd: int | None = None
+        leaf_fd: int | None = None
         try:
-            st = os.fstat(fd)
+            dir_fd = os.open(os.fspath(parent_real), os.O_RDONLY | _O_DIRECTORY)
+            leaf_fd = os.open(abs_p.name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
+            st = os.fstat(leaf_fd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError("tele track must be a regular file")
             if st.st_size < 0 or st.st_size > MAX_TELE_BYTES:
                 raise ValueError(f"tele track exceeds {MAX_TELE_BYTES} bytes")
             return {"ok": True, "size_bytes": st.st_size}
         finally:
-            os.close(fd)
+            if leaf_fd is not None:
+                os.close(leaf_fd)
+            if dir_fd is not None:
+                os.close(dir_fd)
 
-    st = os.lstat(p)
-    is_reparse = bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
-    if stat.S_ISLNK(st.st_mode) or is_reparse:
-        raise OSError(errno.ELOOP, "tele track symlink rejected", os.fspath(p))
+    st = os.lstat(abs_p)
+    if _is_symlink_or_reparse_stat(st):
+        raise OSError(errno.ELOOP, "tele track symlink rejected", os.fspath(abs_p))
     if not stat.S_ISREG(st.st_mode):
         raise ValueError("tele track must be a regular file")
     if st.st_size < 0 or st.st_size > MAX_TELE_BYTES:

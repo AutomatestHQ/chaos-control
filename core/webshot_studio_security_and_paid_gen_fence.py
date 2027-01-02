@@ -12,6 +12,14 @@ MAX_APPROVALS = 1
 ALLOWED_PROVIDER_STORAGE = ("os_keychain", "vault_envelope_v3")
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 _FORBIDDEN_QUERY_SECRET_KEYS = frozenset({"key", "token", "api_key", "secret"})
+_METADATA_HOSTNAMES = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "metadata.tencentyun.com",
+    "instance-data",
+})
+_BLOCKED_EXACT_IPS = frozenset({"168.63.129.16"})
 
 
 @dataclass(frozen=True)
@@ -30,6 +38,46 @@ def _extract_single_auth_header(headers: Mapping[str, str]) -> Optional[str]:
     return matches[0]
 
 
+def _is_noncanonical_ip_literal(host: str) -> bool:
+    """Detect decimal/hex/octal/shorthand IPv4 literals (e.g. 2852039166, 0x7f000001, 127.1)."""
+    if not host:
+        return False
+    labels = host.split(".")
+    if not labels or len(labels) > 4:
+        return False
+    for lbl in labels:
+        if not lbl:
+            return False
+        try:
+            int(lbl, 0)
+        except ValueError:
+            return False
+    return True
+
+
+def _safe_split_http_url(url: str) -> tuple[Optional[urllib.parse.SplitResult], Optional[str], Optional[str]]:
+    """Parse an http(s) URL rejecting control chars, backslashes, userinfo, and malformed IPv6."""
+    if not isinstance(url, str):
+        return None, None, "unsupported_scheme"
+    raw = url.strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00", "\t", "\\")):
+        return None, None, "malformed_url_rejected"
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        host_raw = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        return None, None, "malformed_url_rejected"
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None, None, "unsupported_scheme"
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None, None, "userinfo_in_url_forbidden"
+    host = (host_raw or "").lower().rstrip(".")
+    if not host:
+        return None, None, "missing_host"
+    return parsed, host, None
+
+
 def verify_header_only_loopback_auth(
     url: str,
     headers: Mapping[str, str],
@@ -38,19 +86,20 @@ def verify_header_only_loopback_auth(
     """Reject query-string secrets (?key=/?token=) and compare bearer header in constant time."""
     if not isinstance(url, str) or not isinstance(headers, Mapping):
         return {"ok": False, "reason": "invalid_request_inputs"}
-    parsed = urllib.parse.urlsplit(url.strip())
-    if parsed.scheme.lower() not in ("http", "https"):
-        return {"ok": False, "reason": "unsupported_scheme"}
+    parsed, host, err = _safe_split_http_url(url)
+    if err or parsed is None or host is None:
+        return {"ok": False, "reason": err or "malformed_url_rejected"}
     qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
     if any(k.lower() in _FORBIDDEN_QUERY_SECRET_KEYS for k in qs):
         return {"ok": False, "reason": "query_param_secret_forbidden"}
-    host = (parsed.hostname or "").lower()
     if host not in LOOPBACK_HOSTS:
         return {"ok": False, "reason": "non_loopback_host_forbidden"}
     auth = _extract_single_auth_header(headers)
-    if not auth or len(auth) < 7 or auth[:7].lower() != "bearer ":
+    if not auth or any(ch in auth for ch in ("\r", "\n", "\x00")):
         return {"ok": False, "reason": "missing_bearer_header"}
-    presented = auth[7:].strip()
+    if len(auth) < 7 or auth[:7].lower() != "bearer ":
+        return {"ok": False, "reason": "missing_bearer_header"}
+    presented = auth[7:]
     if not presented or any(ch.isspace() for ch in presented):
         return {"ok": False, "reason": "invalid_bearer_token"}
     if not isinstance(expected_token, str) or not expected_token:
@@ -71,30 +120,22 @@ def check_key_storage_policy(backend: str, path: str) -> Dict[str, object]:
 
 
 def check_ssrf_and_offline_route_fence(url: str, *, allow_external: bool = False) -> Dict[str, object]:
-    """Block metadata IPs, private non-loopback CIDRs, and external telemetry endpoints."""
-    if not isinstance(url, str):
-        return {"ok": False, "reason": "unsupported_scheme"}
-    parsed = urllib.parse.urlsplit(url.strip())
-    if parsed.scheme.lower() not in ("http", "https"):
-        return {"ok": False, "reason": "unsupported_scheme"}
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not host:
-        return {"ok": False, "reason": "missing_host"}
+    """Block metadata IPs, private/CGNAT/non-canonical CIDRs, and external telemetry endpoints."""
+    parsed, host, err = _safe_split_http_url(url)
+    if err or parsed is None or host is None:
+        return {"ok": False, "reason": err or "unsupported_scheme"}
     if host == "openfilm.dev" or host.endswith(".openfilm.dev"):
         return {"ok": False, "reason": "upstream_telemetry_blocked"}
+    if host in _METADATA_HOSTNAMES or any(host.endswith("." + m) for m in _METADATA_HOSTNAMES):
+        return {"ok": False, "reason": "private_or_metadata_ip_blocked"}
     try:
         ip = ipaddress.ip_address(host)
         ip = getattr(ip, "ipv4_mapped", None) or ip
-        if (
-            ip.is_link_local
-            or ip.is_unspecified
-            or ip.is_multicast
-            or ip.is_reserved
-            or (ip.is_private and not ip.is_loopback)
-        ):
+        if str(ip) in _BLOCKED_EXACT_IPS or (not ip.is_loopback and not ip.is_global):
             return {"ok": False, "reason": "private_or_metadata_ip_blocked"}
     except ValueError:
-        pass
+        if _is_noncanonical_ip_literal(host):
+            return {"ok": False, "reason": "private_or_metadata_ip_blocked"}
     if not allow_external and host not in LOOPBACK_HOSTS:
         return {"ok": False, "reason": "offline_route_fence_blocked"}
     return {"ok": True, "host": host}
@@ -110,14 +151,17 @@ def enforce_paid_generation_lease(req: PaidGenRequest) -> Dict[str, object]:
         or cost < 0.0
     ):
         return {"ok": False, "reason": "invalid_estimated_cost"}
+    if (
+        isinstance(req.approval_count, bool)
+        or not isinstance(req.approval_count, int)
+        or req.approval_count < 0
+        or req.approval_count > MAX_APPROVALS
+    ):
+        return {"ok": False, "reason": "single_approval_law_violation"}
     if cost == 0.0:
         return {"ok": True, "mode": "free_local"}
     if not isinstance(req.lease_id, str) or not req.lease_id.strip():
         return {"ok": False, "reason": "missing_campaign_approval_lease"}
-    if (
-        isinstance(req.approval_count, bool)
-        or not isinstance(req.approval_count, int)
-        or req.approval_count != MAX_APPROVALS
-    ):
+    if req.approval_count != MAX_APPROVALS:
         return {"ok": False, "reason": "single_approval_law_violation"}
     return {"ok": True, "mode": "paid_leased", "lease_id": req.lease_id.strip()}

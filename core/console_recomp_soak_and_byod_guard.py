@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import math
 import os
 import re
@@ -29,10 +30,23 @@ _BLOCKED_MAGIC_BYTES: tuple[tuple[str, bytes], ...] = (
     ("AFS", b"AFS\x00"),
 )
 
+_PEM_BLOCK_RE = re.compile(
+    "-----BEGIN " + r"[A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_TOKEN_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|AIza|sk|xoxb|xoxp)[_-]?[A-Za-z0-9_-]{12,}\b")
+_TOKEN_RE = re.compile(
+    r"(?:"
+    r"\bBearer\s+[A-Za-z0-9._~+/-]+=*"
+    r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
+    r"|\bGOCSPX-[A-Za-z0-9_-]{10,}\b"
+    r"|\bya29\.[0-9A-Za-z_-]{20,}\b"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr|AIza|sk|xoxb|xoxp)[_-]?[A-Za-z0-9_-]{12,}\b"
+    r")",
+    re.IGNORECASE,
+)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _MAX_SCRUB_DEPTH = 32
 
@@ -46,20 +60,36 @@ def _is_symlink_or_reparse(path: str | Path) -> bool:
     return stat.S_ISLNK(st.st_mode) or is_reparse
 
 
-def _has_intermediate_symlink(target_path: str, allowed_root: str) -> bool:
-    try:
-        rel = os.path.relpath(os.path.abspath(target_path), os.path.abspath(allowed_root))
-    except ValueError:
-        return False
-    parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
-    if not parts or ".." in parts:
-        return False
-    cur = Path(os.path.abspath(allowed_root))
-    for seg in parts:
+def _check_lexical_containment_and_symlinks(
+    target_path: str,
+    allowed_root: str,
+) -> tuple[bool, bool, Path | None, tuple[str, ...]]:
+    """Verify target is lexically under allowed_root (or real_root) with zero intermediate symlinks."""
+    cand_abs = Path(os.path.abspath(target_path))
+    root_abs = Path(os.path.abspath(allowed_root))
+    real_root = Path(os.path.realpath(allowed_root))
+
+    matched_base: Path | None = None
+    rel_parts: tuple[str, ...] = ()
+    for base in (root_abs, real_root):
+        try:
+            rel = cand_abs.relative_to(base)
+            if rel.parts:
+                matched_base = base
+                rel_parts = rel.parts
+                break
+        except ValueError:
+            continue
+
+    if matched_base is None:
+        return False, _is_symlink_or_reparse(cand_abs), None, ()
+
+    cur = matched_base
+    for seg in rel_parts:
         cur = cur / seg
         if _is_symlink_or_reparse(cur):
-            return True
-    return False
+            return True, True, matched_base, rel_parts
+    return True, False, matched_base, rel_parts
 
 
 def plan_pid_safe_soak_teardown(
@@ -150,14 +180,17 @@ def validate_single_file_patch_target(
     real_root = os.path.realpath(allowed_root)
     real_target = os.path.realpath(target_path)
 
-    if _is_symlink_or_reparse(target_path) or _has_intermediate_symlink(target_path, allowed_root):
+    lex_inside, has_symlink, matched_base, lex_parts = _check_lexical_containment_and_symlinks(
+        target_path, allowed_root
+    )
+    if has_symlink:
         errors.append("symlink_target_rejected")
 
     try:
         common = os.path.commonpath([real_root, real_target])
     except ValueError:
         common = ""
-    inside_root = common == real_root and real_target != real_root
+    inside_root = common == real_root and real_target != real_root and lex_inside
     if not inside_root:
         errors.append("target_outside_allowed_root")
 
@@ -168,7 +201,7 @@ def validate_single_file_patch_target(
 
     # Inspect only relative path segments under allowed_root so CI homes like /home/runner never false-positive.
     if inside_root:
-        rel_parts = [p for p in os.path.relpath(real_target, real_root).lower().replace("\\", "/").split("/") if p]
+        rel_parts = [p.lower() for p in lex_parts]
     else:
         rel_parts = [p for p in lower_target.split("/") if p]
     if "runner" in rel_parts:
@@ -180,21 +213,34 @@ def validate_single_file_patch_target(
             errors.append("missing_orig_backup")
 
     nofollow_ok = True
-    if check_nofollow_open and os.path.exists(target_path) and not _is_symlink_or_reparse(target_path):
-        if os.name == "posix" and _O_NOFOLLOW:
-            flags = os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK
+    if "symlink_target_rejected" in errors or not inside_root:
+        nofollow_ok = False
+    elif check_nofollow_open and os.path.exists(target_path):
+        if os.name == "posix" and _O_NOFOLLOW and os.open in os.supports_dir_fd and matched_base is not None and lex_parts:
+            dir_fd: int | None = None
+            leaf_fd: int | None = None
             try:
-                fd = os.open(target_path, flags)
-                try:
-                    st = os.fstat(fd)
-                    if not stat.S_ISREG(st.st_mode):
-                        nofollow_ok = False
-                        errors.append("o_nofollow_open_failed")
-                finally:
-                    os.close(fd)
-            except OSError:
+                dir_fd = os.open(os.fspath(Path(os.path.realpath(matched_base))), os.O_RDONLY | _O_DIRECTORY)
+                for seg in lex_parts[:-1]:
+                    next_fd = os.open(seg, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dir_fd)
+                    os.close(dir_fd)
+                    dir_fd = next_fd
+                leaf_fd = os.open(lex_parts[-1], os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
+                st = os.fstat(leaf_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    nofollow_ok = False
+                    errors.append("o_nofollow_open_failed")
+            except OSError as exc:
                 nofollow_ok = False
-                errors.append("o_nofollow_open_failed")
+                if exc.errno == errno.ELOOP:
+                    errors.append("symlink_target_rejected")
+                else:
+                    errors.append("o_nofollow_open_failed")
+            finally:
+                if leaf_fd is not None:
+                    os.close(leaf_fd)
+                if dir_fd is not None:
+                    os.close(dir_fd)
         else:
             try:
                 st = os.lstat(target_path)
@@ -219,6 +265,11 @@ def validate_single_file_patch_target(
 def _scrub_text(value: str) -> tuple[str, int]:
     redactions = 0
 
+    def _repl_pem(_m: re.Match[str]) -> str:
+        nonlocal redactions
+        redactions += 1
+        return "[REDACTED_PRIVATE_KEY]"
+
     def _repl_email(_m: re.Match[str]) -> str:
         nonlocal redactions
         redactions += 1
@@ -229,7 +280,8 @@ def _scrub_text(value: str) -> tuple[str, int]:
         redactions += 1
         return "[REDACTED_TOKEN]"
 
-    out = _EMAIL_RE.sub(_repl_email, value)
+    out = _PEM_BLOCK_RE.sub(_repl_pem, value)
+    out = _EMAIL_RE.sub(_repl_email, out)
     out = _TOKEN_RE.sub(_repl_token, out)
     return out, redactions
 
@@ -239,7 +291,7 @@ def _scrub_obj(val: Any, depth: int = 0) -> tuple[Any, int]:
         return "[REDACTED]", 1
     if isinstance(val, str):
         return _scrub_text(val)
-    if isinstance(val, list):
+    if isinstance(val, (list, tuple, set, frozenset)):
         total = 0
         out_list: list[Any] = []
         for item in val:
@@ -249,10 +301,14 @@ def _scrub_obj(val: Any, depth: int = 0) -> tuple[Any, int]:
         return out_list, total
     if isinstance(val, dict):
         total = 0
-        out_dict: dict[str, Any] = {}
+        out_dict: dict[Any, Any] = {}
         for k, v in val.items():
+            clean_k: Any = k
+            if isinstance(k, str):
+                clean_k, k_count = _scrub_text(k)
+                total += k_count
             cleaned, count = _scrub_obj(v, depth + 1)
-            out_dict[k] = cleaned
+            out_dict[clean_k] = cleaned
             total += count
         return out_dict, total
     return val, 0
@@ -263,22 +319,32 @@ def scrub_and_gate_recomp_queue_payload(payload: dict[str, Any]) -> dict[str, An
     reasons: list[str] = []
     scrubbed, redaction_count = _scrub_obj(payload)
 
-    for fname in payload.get("attachments", []):
-        lower = str(fname).lower()
-        if any(lower.endswith(ext) for ext in _BLOCKED_QUEUE_EXTS):
-            reasons.append(f"blocked_attachment_ext:{fname}")
-
-    for blob in payload.get("samples", []):
-        if isinstance(blob, str):
-            raw = blob.encode("utf-8", errors="ignore")
-        elif isinstance(blob, (bytes, bytearray, memoryview)):
-            raw = bytes(blob)
+    raw_attachments = payload.get("attachments")
+    if raw_attachments is not None:
+        if isinstance(raw_attachments, (str, bytes)) or not isinstance(raw_attachments, (list, tuple, set, frozenset)):
+            reasons.append("blocked_invalid_attachments_type")
         else:
-            reasons.append("blocked_invalid_sample_type")
-            continue
-        for sig_name, sig in _BLOCKED_MAGIC_BYTES:
-            if sig in raw:
-                reasons.append(f"blocked_magic:{sig_name}")
+            for fname in raw_attachments:
+                lower = str(fname).lower()
+                if any(lower.endswith(ext) for ext in _BLOCKED_QUEUE_EXTS):
+                    reasons.append(f"blocked_attachment_ext:{fname}")
+
+    raw_samples = payload.get("samples")
+    if raw_samples is not None:
+        if isinstance(raw_samples, (str, bytes)) or not isinstance(raw_samples, (list, tuple, set, frozenset)):
+            reasons.append("blocked_invalid_samples_type")
+        else:
+            for blob in raw_samples:
+                if isinstance(blob, str):
+                    raw = blob.encode("utf-8", errors="ignore")
+                elif isinstance(blob, (bytes, bytearray, memoryview)):
+                    raw = bytes(blob)
+                else:
+                    reasons.append("blocked_invalid_sample_type")
+                    continue
+                for sig_name, sig in _BLOCKED_MAGIC_BYTES:
+                    if sig in raw:
+                        reasons.append(f"blocked_magic:{sig_name}")
 
     return {
         "allowed": len(reasons) == 0,

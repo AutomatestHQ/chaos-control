@@ -138,6 +138,32 @@ class LlvCtlE2CommandScopeAndScrubberTests(unittest.TestCase):
             enforce_upfront_lease_admission(smuggled)
         self.assertEqual(ctx.exception.code, DENY_NON_PERMISSIVE_3D_OR_AUDIO)
 
+        # Tuple operations, uppercase MODEL key, and nested cmd/argv smuggling must all fail closed.
+        for smuggle_case in (
+            {
+                "steps": [
+                    {
+                        "cmd": "github.issue_batch",
+                        "owner": "AutomatestHQ",
+                        "repo": "chaos-control",
+                        "operations": ({"op": "create_issue", "MODEL": marker, "title": "t", "body": "b"},),
+                    }
+                ]
+            },
+            {
+                "steps": [
+                    {
+                        "cmd": "github.issue_batch",
+                        "owner": "AutomatestHQ",
+                        "repo": "chaos-control",
+                        "operations": [{"op": "create_issue", "cmd": "cli.exec_scoped", "argv": [marker]}],
+                    }
+                ]
+            },
+        ):
+            with self.assertRaises(cc.ChaosSecurityError):
+                enforce_upfront_lease_admission(smuggle_case)
+
     def test_scrubber_preserves_hex_sha_broker_backup_and_html_code_bytes(self) -> None:
         sha = "9049596916c589514887419710ee94a74526cfec"
         backup = "backup-AutomatestHQ__chaos-engine-issue-1527-1798769959123.json"
@@ -165,17 +191,27 @@ class LlvCtlE2CommandScopeAndScrubberTests(unittest.TestCase):
                 "pan": "card=4532015112830366",
                 "pan_adj": "pan4532015112830366USD",
                 "pan_dash": "4532-0151-1283-0366",
+                "pan_issue": "billing-issue-4532-0151-1283-0366-confirmed",
                 "otp1": "code: 123456",
                 "otp2": "OTP is 123456",
                 "otp3": "verification code 482910",
+                "otp4": "OTP -> 482910",
+                "otp5": "code => 123456",
+                "otp6": "Your OTP: <b>123456</b>",
+                "otp7": "SMS/OTP: 123456",
             }
         )
         self.assertEqual(out["pan"], "card=[REDACTED_PAN]")
         self.assertEqual(out["pan_adj"], "pan[REDACTED_PAN]USD")
         self.assertEqual(out["pan_dash"], "[REDACTED_PAN]")
+        self.assertEqual(out["pan_issue"], "billing-issue-[REDACTED_PAN]-confirmed")
         self.assertEqual(out["otp1"], "code: [REDACTED_OTP]")
         self.assertEqual(out["otp2"], "OTP is [REDACTED_OTP]")
         self.assertEqual(out["otp3"], "verification code [REDACTED_OTP]")
+        self.assertEqual(out["otp4"], "OTP -> [REDACTED_OTP]")
+        self.assertEqual(out["otp5"], "code => [REDACTED_OTP]")
+        self.assertEqual(out["otp6"], "Your OTP: <b>[REDACTED_OTP]</b>")
+        self.assertEqual(out["otp7"], "SMS/OTP: [REDACTED_OTP]")
 
     def test_multi_repo_github_wave_batch_and_bounds(self) -> None:
         sealer = _load_sealer()
@@ -207,6 +243,30 @@ class LlvCtlE2CommandScopeAndScrubberTests(unittest.TestCase):
                         "operations": [{"op": "create_issue", "title": "t", "body": "b"}],
                     }
                     for i in range(sealer.MAX_GITHUB_WAVE_REPOS + 1)
+                ]
+            )
+
+        # Reject multi-repo wave exceeding MAX_GITHUB_WAVE_BYTES (2 MiB) and NaN values.
+        big_body = "x" * 60_000
+        oversized_repos = [
+            {
+                "owner": "AutomatestHQ",
+                "repo": f"big-{i}",
+                "operations": [{"op": "create_issue", "title": "t", "body": big_body} for _ in range(2)],
+            }
+            for i in range(20)
+        ]
+        with self.assertRaises(ValueError):
+            sealer.build_multi_repo_github_wave_batch(oversized_repos)
+
+        with self.assertRaises(ValueError):
+            sealer.build_multi_repo_github_wave_batch(
+                [
+                    {
+                        "owner": "AutomatestHQ",
+                        "repo": "nan-repo",
+                        "operations": [{"op": "create_issue", "title": "t", "body": "b", "meta": float("nan")}],
+                    }
                 ]
             )
 

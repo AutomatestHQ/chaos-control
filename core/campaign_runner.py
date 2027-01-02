@@ -46,7 +46,7 @@ def _iter_plan_dicts(node: Any) -> list[dict[str, Any]]:
             found.append(cur)
             for value in cur.values():
                 walk(value)
-        elif isinstance(cur, list):
+        elif isinstance(cur, (list, tuple, set, frozenset)):
             for item in cur:
                 walk(item)
 
@@ -55,7 +55,7 @@ def _iter_plan_dicts(node: Any) -> list[dict[str, Any]]:
 
 
 _PURE_GITHUB_META_CMDS: frozenset[str] = frozenset({"github.issue_batch", "github.repo_metadata"})
-_GPU_LEASE_KEYS: tuple[str, ...] = (
+_GPU_LEASE_KEYS: frozenset[str] = frozenset({
     "capability",
     "model",
     "checkpoint",
@@ -64,14 +64,27 @@ _GPU_LEASE_KEYS: tuple[str, ...] = (
     "vram_mib",
     "mcp_server",
     "mcp_descriptor",
-)
+    "command",
+    "args",
+    "argv",
+    "port",
+    "url",
+    "socket",
+    "cpu_nice",
+    "max_threads",
+    "gpu_temp_c",
+})
 _GH_PROSE_KEYS: frozenset[str] = frozenset({"operations", "body", "title"})
 
 
-def _has_gpu_or_mcp_key(node: Any) -> bool:
+def _has_gpu_or_mcp_key(node: dict[str, Any]) -> bool:
     for item in _iter_plan_dicts(node):
-        if any(k in item for k in _GPU_LEASE_KEYS):
-            return True
+        for k in item:
+            low = str(k).strip().lower()
+            if low in _GPU_LEASE_KEYS:
+                return True
+            if item is not node and low == "cmd":
+                return True
     return False
 
 
@@ -79,9 +92,9 @@ def _strip_pure_github_metadata_prose(node: Any) -> Any:
     """Exclude pure GitHub metadata/issue-tracker prose from 3D/audio blob flattening.
 
     Any non-GitHub step, any top-level non-step field, or any GitHub step carrying
-    GPU/model/MCP keys anywhere inside it is preserved verbatim for fail-closed checks.
+    GPU/model/MCP/exec keys or nested `cmd` anywhere inside it is preserved verbatim.
     """
-    if isinstance(node, list):
+    if isinstance(node, (list, tuple, set, frozenset)):
         return [_strip_pure_github_metadata_prose(item) for item in node]
     if not isinstance(node, dict):
         return node

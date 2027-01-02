@@ -60,6 +60,30 @@ class TestWebShotStudioSecurityAndPaidGenFence(unittest.TestCase):
         self.assertFalse(
             sec.check_ssrf_and_offline_route_fence("http://0.0.0.0:8080/health", allow_external=True)["ok"]
         )
+        for bypass_url in (
+            "http://evil.com\\@127.0.0.1/api",
+            "http://user@127.0.0.1/api",
+            "http://2852039166/latest/meta-data",
+            "http://0x7f000001/admin",
+            "http://168.63.129.16/machine",
+            "http://100.100.100.200/latest/meta-data",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://[::1/bad",
+        ):
+            self.assertFalse(
+                sec.check_ssrf_and_offline_route_fence(bypass_url, allow_external=True)["ok"],
+                bypass_url,
+            )
+            self.assertFalse(
+                sec.verify_header_only_loopback_auth(bypass_url, {"Authorization": "Bearer secret-123"}, "secret-123")["ok"],
+                bypass_url,
+            )
+        crlf_auth = sec.verify_header_only_loopback_auth(
+            "http://127.0.0.1:4123/api/status",
+            {"Authorization": "Bearer secret-123\r\nX-Injected: 1"},
+            "secret-123",
+        )
+        self.assertFalse(crlf_auth["ok"])
         self.assertTrue(sec.check_ssrf_and_offline_route_fence("http://127.0.0.1:8080/health")["ok"])
 
     def test_single_approval_law_for_paid_generation_and_numeric_hardening(self):
@@ -75,6 +99,9 @@ class TestWebShotStudioSecurityAndPaidGenFence(unittest.TestCase):
         self.assertFalse(sec.enforce_paid_generation_lease(bad_neg)["ok"])
         free_local = sec.PaidGenRequest("r2e", "local", 0.0, 0, None)
         self.assertTrue(sec.enforce_paid_generation_lease(free_local)["ok"])
+        for bad_free_count in (5, -1, True):
+            bad_free = sec.PaidGenRequest("r2f", "local", 0.0, bad_free_count, None)  # type: ignore[arg-type]
+            self.assertFalse(sec.enforce_paid_generation_lease(bad_free)["ok"], repr(bad_free_count))
         good = sec.PaidGenRequest("r3", "veo", 1.25, 1, "lease-1")
         self.assertTrue(sec.enforce_paid_generation_lease(good)["ok"])
 

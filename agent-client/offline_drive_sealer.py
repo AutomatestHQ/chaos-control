@@ -225,7 +225,7 @@ def build_multi_repo_github_wave_batch(
         batch_timeout_ms=batch_timeout_ms,
     )
     encoded_bytes = len(
-        json.dumps(batch, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        json.dumps(batch, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     )
     if encoded_bytes > MAX_GITHUB_WAVE_BYTES:
         raise ValueError(

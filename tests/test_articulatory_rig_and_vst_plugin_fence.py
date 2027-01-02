@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from core import articulatory_rig_and_vst_plugin_fence as mod
 
@@ -38,6 +40,10 @@ class TestArticulatoryFence(unittest.TestCase):
         bad_scheme = mod.check_plugin_and_installer_fence(poll_url="file://127.0.0.1/etc/passwd")
         self.assertFalse(bad_scheme["allowed"])
 
+        for bad_poll in ("http://evil.com\\@127.0.0.1/poll", "http://user@127.0.0.1/poll", "http://[::1/bad"):
+            res_poll = mod.check_plugin_and_installer_fence(poll_url=bad_poll)
+            self.assertFalse(res_poll["allowed"], bad_poll)
+
     def test_blocks_vram_thermal_and_nan_bool_overage(self):
         res = mod.check_plugin_and_installer_fence(vram_mib=5000, gpu_temp_c=92.0, cpu_temp_c=96.0)
         self.assertFalse(res["allowed"])
@@ -52,8 +58,8 @@ class TestArticulatoryFence(unittest.TestCase):
         self.assertFalse(nan_res["allowed"])
         self.assertEqual(len(nan_res["reasons"]), 4)
 
-    def test_validate_tele_regular_and_rejects_symlink(self):
-        with tempfile.TemporaryDirectory() as td:
+    def test_validate_tele_regular_rejects_symlinks_fifo_and_windows_reparse(self):
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as outside_td:
             reg = Path(td) / "track.tele"
             reg.write_bytes(b"LA=0.1\n")
             self.assertTrue(mod.validate_tele_track_file(reg)["ok"])
@@ -62,6 +68,28 @@ class TestArticulatoryFence(unittest.TestCase):
                 link.symlink_to(reg)
                 with self.assertRaises(OSError):
                     mod.validate_tele_track_file(link)
+
+                # Intermediate directory symlink escape must be rejected.
+                outside_reg = Path(outside_td) / "escaped.tele"
+                outside_reg.write_bytes(b"LA=0.2\n")
+                dir_link = Path(td) / "sub_sym"
+                dir_link.symlink_to(outside_td)
+                with self.assertRaises(OSError):
+                    mod.validate_tele_track_file(dir_link / "escaped.tele")
+
+                # POSIX FIFO must be rejected non-blockingly.
+                fifo = Path(td) / "pipe.tele"
+                os.mkfifo(fifo)
+                with self.assertRaises(ValueError):
+                    mod.validate_tele_track_file(fifo)
+
+            # Mocked Windows FILE_ATTRIBUTE_REPARSE_POINT must be rejected.
+            fake_st = mock.MagicMock()
+            fake_st.st_mode = stat.S_IFREG | 0o600
+            fake_st.st_file_attributes = mod._FILE_ATTRIBUTE_REPARSE_POINT
+            with mock.patch("os.lstat", return_value=fake_st):
+                with self.assertRaises(OSError):
+                    mod.validate_tele_track_file(reg)
 
 
 if __name__ == "__main__":
