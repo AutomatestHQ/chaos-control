@@ -82,21 +82,25 @@ def _validate_browserstack_url(url: str) -> str:
     return url
 
 
-def _scrub_secrets(text: str, *, username: str, access_key: str, auth_header: str) -> str:
-    out = text
+def _contains_any_secret(text: str, *, username: str, access_key: str, auth_header: str) -> bool:
     raw_b64 = auth_header.removeprefix("Basic ").strip() if auth_header.startswith("Basic ") else ""
-    candidates = [
+    for candidate in (
         auth_header,
         raw_b64,
         urllib.parse.quote(access_key, safe="") if access_key else "",
         urllib.parse.quote(username, safe="") if username else "",
         access_key,
         username,
-    ]
-    # Replace longest sensitive tokens first to avoid partial residue.
-    for secret in sorted({c for c in candidates if c and len(c) >= 4}, key=len, reverse=True):
-        out = out.replace(secret, "[REDACTED]")
-    return out
+    ):
+        if candidate and len(candidate) >= 4 and candidate in text:
+            return True
+    return False
+
+
+def _scrub_secrets(text: str, *, username: str, access_key: str, auth_header: str) -> str:
+    if _contains_any_secret(text, username=username, access_key=access_key, auth_header=auth_header):
+        return "[REDACTED]"
+    return text
 
 
 def _make_auth_header(username: str, access_key: str) -> str:
@@ -585,8 +589,14 @@ def main(argv: list[str] | None = None) -> int:
             keep_app=bool(args.keep_app),
         )
     except Exception as exc:
-        safe_err = _scrub_secrets(str(exc), username=username, access_key=access_key, auth_header=auth_header)
-        print(f"[FAIL] BrowserStack iOS verification failed: {safe_err}", file=sys.stderr)
+        err_msg = str(exc)
+        if _contains_any_secret(err_msg, username=username, access_key=access_key, auth_header=auth_header):
+            print(
+                f"[FAIL] BrowserStack iOS verification failed ({type(exc).__name__}): [REDACTED]",
+                file=sys.stderr,
+            )
+        else:
+            print(f"[FAIL] BrowserStack iOS verification failed ({type(exc).__name__}): {err_msg}", file=sys.stderr)
         return 1
 
     print(json.dumps(receipt, sort_keys=True))
