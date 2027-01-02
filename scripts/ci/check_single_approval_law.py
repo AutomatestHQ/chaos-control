@@ -192,6 +192,12 @@ RUNTIME_PYTHON_FILES = (
     "core/mcp_gateway_virtual_toolset_and_ssrf_guard.py",
     "core/skill_evaluator_bundle_guard.py",
     "core/private_bundle_preseal_hook.py",
+    "core/release_presign_exposure_and_attestation_guard.py",
+    "core/artifact_trap_admission_and_terminal_sanitizer.py",
+    "core/centralized_approval_and_codeact_sandbox_fence.py",
+    "core/bloodshot_spki_and_vulkan_dgpu_guard.py",
+    "core/drive_claim_recovery.py",
+    "core/voice_refinement_checkpoint_and_cors_guard.py",
     "scripts/release/release_contract.py",
 )
 

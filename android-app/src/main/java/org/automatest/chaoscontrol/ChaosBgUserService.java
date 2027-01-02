@@ -1481,9 +1481,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 try {
                     selText = optStrictString(req, "text");
                     selTarget = optStrictString(req, "target");
-                    selDesc = optStrictString(req, "content_desc");
+                    selDesc = resolveAliasedStrictSelector(req, "content_desc", "desc");
                     selResId = optStrictString(req, "resource_id");
-                    selRef = optStrictString(req, "node_ref");
+                    selRef = resolveAliasedStrictSelector(req, "node_ref", "ref");
                     String rawDir = optStrictString(req, "direction").trim().toLowerCase(Locale.ROOT);
                     direction = rawDir.isEmpty() ? "down" : rawDir;
                     excludedPkgs = ownerPolicy.effectiveExcludedPackages(extractExcludedPackages(req));
@@ -1570,9 +1570,9 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
                 try {
                     selText = optStrictString(req, "text");
                     selTarget = optStrictString(req, "target");
-                    selDesc = optStrictString(req, "content_desc");
+                    selDesc = resolveAliasedStrictSelector(req, "content_desc", "desc");
                     selResId = optStrictString(req, "resource_id");
-                    selRef = optStrictString(req, "node_ref");
+                    selRef = resolveAliasedStrictSelector(req, "node_ref", "ref");
                     boolean parsedExact = false;
                     if (req.has("exact") && !req.isNull("exact")) {
                         Object rawExact = req.opt("exact");
@@ -2799,6 +2799,16 @@ public final class ChaosBgUserService extends IChaosBgService.Stub {
             throw new IllegalArgumentException("INVALID_SELECTOR: '" + key + "' must be a string");
         }
         return (String) raw;
+    }
+
+    static String resolveAliasedStrictSelector(JSONObject req, String primaryKey, String aliasKey) {
+        String primary = optStrictString(req, primaryKey);
+        String alias = optStrictString(req, aliasKey);
+        if (!safeTrim(primary).isEmpty() && !safeTrim(alias).isEmpty() && !primary.equals(alias)) {
+            throw new IllegalArgumentException(
+                    "Conflicting selector alias values for '" + primaryKey + "' and '" + aliasKey + "'");
+        }
+        return !safeTrim(primary).isEmpty() ? primary : alias;
     }
 
     static Set<String> extractExcludedPackages(JSONObject req) {

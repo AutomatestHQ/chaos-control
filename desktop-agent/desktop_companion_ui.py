@@ -287,8 +287,6 @@ def _parse_flag_secure(value: Any) -> bool:
         norm = value.strip().lower()
         if norm in ("", "false", "0", "no"):
             return False
-        if norm in ("true", "1", "yes"):
-            return True
         return True
     raise ValueError("FRAME_FLAG_SECURE_INVALID")
 
@@ -957,11 +955,24 @@ class _WsClient:
                 except OSError:
                     pass
 
-    def send_json(self, doc: dict[str, Any], *, frame_gen: int | None = None) -> bool:
+    def send_json(
+        self,
+        doc: dict[str, Any],
+        *,
+        frame_gen: int | None = None,
+        min_frame_gen: int | None = None,
+        min_gen_supplier: Any = None,
+    ) -> bool:
         encoded = json.dumps(doc, separators=(",", ":")).encode("utf-8")
         frame = _ws_encode_frame(encoded, opcode=0x1)
         with self.lock:
+            if min_frame_gen is not None and min_frame_gen > self.last_frame_gen:
+                self.last_frame_gen = min_frame_gen
             if frame_gen is not None:
+                if min_gen_supplier is not None:
+                    floor_gen = int(min_gen_supplier())
+                    if floor_gen > self.last_frame_gen:
+                        self.last_frame_gen = floor_gen
                 if frame_gen <= self.last_frame_gen:
                     return True
                 self.last_frame_gen = frame_gen
@@ -3112,6 +3123,7 @@ class DesktopCompanionServer:
         self._frames: collections.deque[dict[str, Any]] = collections.deque(maxlen=MAX_FRAME_BUFFER)
         self._frame_count = 0
         self._frame_gen = 0
+        self._min_accepted_frame_gen = 0
         self._last_cached_frame_gen = 0
         self._last_fps = 0.0
         self._last_frame_ts = 0.0
@@ -3219,13 +3231,16 @@ class DesktopCompanionServer:
             prev_id = self._active_device_id
             self._active_device_id = clean_id
             self._streaming = True
+            status_min_gen: int | None = None
             if prev_id != clean_id:
                 with self._frame_lock:
                     self._frames.clear()
                     self._frame_gen += 1
+                    status_min_gen = self._frame_gen
+                    self._min_accepted_frame_gen = status_min_gen
                     self._last_cached_frame_gen = 0
                     self._last_fps = 0.0
-            self.broadcast_event({"type": "stream.status", **res})
+            self.broadcast_event({"type": "stream.status", **res}, min_frame_gen=status_min_gen)
         return res
 
     def stop_stream(self) -> dict[str, Any]:
@@ -3236,9 +3251,11 @@ class DesktopCompanionServer:
             with self._frame_lock:
                 self._frames.clear()
                 self._frame_gen += 1
+                status_min_gen = self._frame_gen
+                self._min_accepted_frame_gen = status_min_gen
                 self._last_cached_frame_gen = 0
                 self._last_fps = 0.0
-            self.broadcast_event({"type": "stream.status", **res})
+            self.broadcast_event({"type": "stream.status", **res}, min_frame_gen=status_min_gen)
         return res
 
     def push_frame(self, frame: dict[str, Any]) -> int:
@@ -3269,13 +3286,29 @@ class DesktopCompanionServer:
             return 0
         return self.broadcast_event({"type": "fleet.update", "devices": devices})
 
-    def broadcast_event(self, doc: dict[str, Any], *, frame_gen: int | None = None) -> int:
+    def _get_min_accepted_frame_gen(self) -> int:
+        with self._frame_lock:
+            return self._min_accepted_frame_gen
+
+    def broadcast_event(
+        self,
+        doc: dict[str, Any],
+        *,
+        frame_gen: int | None = None,
+        min_frame_gen: int | None = None,
+    ) -> int:
         with self._ws_lock:
             clients = list(self._ws_clients)
         sent = 0
         dead: list[_WsClient] = []
+        supplier = self._get_min_accepted_frame_gen if frame_gen is not None else None
         for client in clients:
-            if client.send_json(doc, frame_gen=frame_gen):
+            if client.send_json(
+                doc,
+                frame_gen=frame_gen,
+                min_frame_gen=min_frame_gen,
+                min_gen_supplier=supplier,
+            ):
                 sent += 1
             else:
                 dead.append(client)
@@ -3302,7 +3335,7 @@ class DesktopCompanionServer:
         return doc
 
     def reserve_ws_client(self, sock: socket.socket) -> _WsClient | None:
-        client = _WsClient(sock)
+        client = _WsClient(sock, last_frame_gen=self._get_min_accepted_frame_gen())
         with self._ws_lock:
             if len(self._ws_clients) >= MAX_WS_CLIENTS:
                 return None
@@ -3329,8 +3362,17 @@ class DesktopCompanionServer:
             with self._frame_lock:
                 recent = list(self._frames)[-1:] if self._frames else []
                 recent_gen = self._last_cached_frame_gen if recent else 0
+                current_gen = self._frame_gen
+            if not recent and current_gen > 0:
+                with client.lock:
+                    if current_gen > client.last_frame_gen:
+                        client.last_frame_gen = current_gen
             for frame in recent:
-                if not client.send_json(frame, frame_gen=recent_gen):
+                if not client.send_json(
+                    frame,
+                    frame_gen=recent_gen,
+                    min_gen_supplier=self._get_min_accepted_frame_gen,
+                ):
                     return
             while True:
                 try:

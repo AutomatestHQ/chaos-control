@@ -688,13 +688,13 @@ class TestPdca2LiveMirrorMultideviceE2E(unittest.TestCase):
                 host="127.0.0.1",
                 port=0,
             )
-            companion.start()
 
             viewer_ws: _BufferedWsSocket | None = None
             comp_ws_1: _BufferedWsSocket | None = None
             comp_ws_2: _BufferedWsSocket | None = None
             wait_ev = threading.Event()
             try:
+                companion.start()
                 # Wait for desktop peer online in relay
                 deadline = time.monotonic() + 8.0
                 while time.monotonic() < deadline:
@@ -1175,6 +1175,112 @@ public class Hints290Driver {
                 )
                 self.assertEqual(run_h.returncode, 0, run_h.stderr)
                 self.assertIn("HINTS_290_OK", run_h.stdout)
+
+    def test_05_inflight_frame_suppressed_on_device_switch_and_stop_stream_480(self) -> None:
+        class _StubBackend:
+            def start_stream(self, device_id: str, *, display_index: int = 0) -> dict[str, Any]:
+                return {"ok": True, "device_id": device_id, "display_index": display_index, "streaming": True}
+
+            def stop_stream(self) -> dict[str, Any]:
+                return {"ok": True, "streaming": False}
+
+        srv = _COMPANION_MOD.DesktopCompanionServer(backend=_StubBackend(), host="127.0.0.1", port=0)
+        s_srv, s_cli = socket.socketpair()
+        try:
+            ws_client = srv.reserve_ws_client(s_srv)
+            assert ws_client is not None
+            buf_cli = _BufferedWsSocket(s_cli)
+
+            # Start on dev-a and push frame gen=2 (gen=1 was stream.start dev-a switch from None)
+            self.assertTrue(srv.start_stream("dev-a")["ok"])
+            m0 = _ws_recv_json(buf_cli, timeout=2.0)
+            self.assertEqual(m0["type"], "stream.status")
+            self.assertEqual(ws_client.last_frame_gen, 1)
+
+            # Simulate an in-flight push_frame for dev-a capturing gen=2 before device switch
+            with srv._frame_lock:
+                srv._frame_gen += 1
+                stale_dev_a_gen = srv._frame_gen
+            self.assertEqual(stale_dev_a_gen, 2)
+
+            # Device switch to dev-b advances _frame_gen to 3 and advances ws_client.last_frame_gen to 3
+            self.assertTrue(srv.start_stream("dev-b")["ok"])
+            m1 = _ws_recv_json(buf_cli, timeout=2.0)
+            self.assertEqual(m1["type"], "stream.status")
+            self.assertEqual(m1["device_id"], "dev-b")
+            self.assertEqual(ws_client.last_frame_gen, 3)
+
+            # Stale dev-a frame (gen=2) arriving after device switch MUST be dropped
+            srv.broadcast_event({"type": "stream.frame", "seq": 1, "device": "dev-a"}, frame_gen=stale_dev_a_gen)
+
+            # Post-switch dev-b frame (gen=4) MUST be delivered
+            with srv._frame_lock:
+                srv._frame_gen += 1
+                fresh_dev_b_gen = srv._frame_gen
+            srv.broadcast_event({"type": "stream.frame", "seq": 2, "device": "dev-b"}, frame_gen=fresh_dev_b_gen)
+            m2 = _ws_recv_json(buf_cli, timeout=2.0)
+            self.assertEqual(m2["type"], "stream.frame")
+            self.assertEqual(m2["device"], "dev-b")
+            self.assertEqual(m2["seq"], 2)
+
+            # Simulate in-flight frame (gen=5) captured right before stop_stream (gen=6)
+            with srv._frame_lock:
+                srv._frame_gen += 1
+                stale_pre_stop_gen = srv._frame_gen
+            self.assertTrue(srv.stop_stream()["ok"])
+            m3 = _ws_recv_json(buf_cli, timeout=2.0)
+            self.assertEqual(m3["type"], "stream.status")
+            self.assertFalse(m3["streaming"])
+            self.assertEqual(ws_client.last_frame_gen, 6)
+
+            # Stale pre-stop frame (gen=5) MUST be dropped; next status MUST still be delivered even if min_frame_gen < last_frame_gen
+            srv.broadcast_event({"type": "stream.frame", "seq": 3, "device": "dev-b"}, frame_gen=stale_pre_stop_gen)
+            srv.broadcast_event({"type": "stream.status", "ok": True, "streaming": False}, min_frame_gen=1)
+            m4 = _ws_recv_json(buf_cli, timeout=2.0)
+            self.assertEqual(m4["type"], "stream.status")
+
+            # Simulate concurrent interleaving BEFORE stream.status reaches a client:
+            # server bumps _min_accepted_frame_gen under _frame_lock while existing client has not yet
+            # received stream.status; stale frame (gen < _min_accepted_frame_gen) MUST be dropped atomically.
+            with srv._frame_lock:
+                srv._frame_gen += 1
+                racing_stale_gen = srv._frame_gen
+                srv._frame_gen += 1
+                srv._min_accepted_frame_gen = srv._frame_gen
+            srv.broadcast_event({"type": "stream.frame", "seq": 99, "device": "dev-old"}, frame_gen=racing_stale_gen)
+            self.assertEqual(ws_client.last_frame_gen, 8)
+            srv.broadcast_event({"type": "stream.status", "ok": True, "streaming": False}, min_frame_gen=8)
+            m5 = _ws_recv_json(buf_cli, timeout=2.0)
+            self.assertEqual(m5["type"], "stream.status")
+
+            # Newly reserved client inherits _min_accepted_frame_gen immediately on registration
+            s_srv2, s_cli2 = socket.socketpair()
+            try:
+                ws_client2 = srv.reserve_ws_client(s_srv2)
+                assert ws_client2 is not None
+                self.assertEqual(ws_client2.last_frame_gen, 8)
+            finally:
+                s_srv2.close()
+                s_cli2.close()
+
+            # Verify _parse_flag_secure strict fail-closed semantics
+            self.assertFalse(_COMPANION_MOD._parse_flag_secure(""))
+            self.assertFalse(_COMPANION_MOD._parse_flag_secure("false"))
+            self.assertFalse(_COMPANION_MOD._parse_flag_secure("0"))
+            self.assertFalse(_COMPANION_MOD._parse_flag_secure("no"))
+            self.assertTrue(_COMPANION_MOD._parse_flag_secure("true"))
+            self.assertTrue(_COMPANION_MOD._parse_flag_secure("1"))
+            self.assertTrue(_COMPANION_MOD._parse_flag_secure("yes"))
+            self.assertTrue(_COMPANION_MOD._parse_flag_secure("unexpected-token"))
+        finally:
+            try:
+                s_srv.close()
+            except OSError:
+                pass
+            try:
+                s_cli.close()
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

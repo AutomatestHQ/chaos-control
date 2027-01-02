@@ -87,6 +87,10 @@ _GRAPHQL_MUTATION_SCHEMAS: dict[str, dict[str, Any]] = {
 _NODE_OWNER_QUERY = (
     "query($id:ID!){node(id:$id){... on Issue{repository{nameWithOwner isArchived isFork}}}}"
 )
+_NODE_BATCH_OWNER_QUERY = (
+    "query($ids:[ID!]!){nodes(ids:$ids){... on Issue{id repository{nameWithOwner isArchived isFork}}}}"
+)
+_MAX_GRAPHQL_NODES_PER_QUERY = 100
 _FORBIDDEN_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"/git(?:/|$)", re.IGNORECASE),
     re.compile(r"/contents(?:/|$)", re.IGNORECASE),
@@ -708,15 +712,74 @@ class GitHubHostBroker:
         atomic_write_regular_file(backup_path, payload, mode=0o600, parent_mode=0o700)
         return backup_path
 
-    def _fetch_graphql_issue_repo_meta(self, node_id: str, context_slug: str) -> dict[str, Any]:
-        """Pre-query GraphQL issue node ownership and return its repository metadata dict."""
+    def _prefetch_graphql_issue_repo_meta(
+        self,
+        operations: Sequence[Mapping[str, Any]],
+        node_meta_cache: dict[str, dict[str, Any]],
+    ) -> None:
+        """Batch-resolve unique Issue node repository metadata once per multi-edge `issue_batch` call."""
+        graphql_ops = 0
+        unique_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for op in operations:
+            if not isinstance(op, Mapping) or str(op.get("op") or "").strip() != "graphql_issue_op":
+                continue
+            graphql_ops += 1
+            mut_name = str(op.get("mutation") or "").strip()
+            schema = _GRAPHQL_MUTATION_SCHEMAS.get(mut_name)
+            variables = op.get("variables")
+            if schema is None or not isinstance(variables, Mapping):
+                continue
+            for id_key in schema["id_keys"]:
+                clean_id = str(variables.get(id_key) or "").strip()
+                if clean_id and clean_id not in seen_ids:
+                    seen_ids.add(clean_id)
+                    unique_ids.append(clean_id)
+        if graphql_ops < 2 or len(unique_ids) < 2:
+            return
+        for start in range(0, len(unique_ids), _MAX_GRAPHQL_NODES_PER_QUERY):
+            chunk = unique_ids[start : start + _MAX_GRAPHQL_NODES_PER_QUERY]
+            st, resp = self._request_json(
+                "POST",
+                "/graphql",
+                body={"query": _NODE_BATCH_OWNER_QUERY, "variables": {"ids": chunk}},
+                require_auth=True,
+            )
+            if st != 200 or not isinstance(resp, dict) or resp.get("errors"):
+                return
+            data = resp.get("data")
+            nodes = data.get("nodes") if isinstance(data, dict) else None
+            if not isinstance(nodes, list) or len(nodes) != len(chunk):
+                return
+            chunk_resolved: dict[str, dict[str, Any]] = {}
+            for expected_id, entry in zip(chunk, nodes):
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("id") != expected_id:
+                    return
+                repo_meta = entry.get("repository")
+                if isinstance(repo_meta, dict):
+                    chunk_resolved[expected_id] = dict(repo_meta)
+            node_meta_cache.update(chunk_resolved)
+
+    def _fetch_graphql_issue_repo_meta(
+        self,
+        node_id: str,
+        context_slug: str,
+        *,
+        node_meta_cache: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Pre-query GraphQL issue node ownership (memoized per `issue_batch` call) and return repository metadata."""
+        clean_id = str(node_id).strip()
+        if node_meta_cache is not None and clean_id in node_meta_cache:
+            return dict(node_meta_cache[clean_id])
         st, resp = self._request_json(
             "POST",
             "/graphql",
-            body={"query": _NODE_OWNER_QUERY, "variables": {"id": node_id}},
+            body={"query": _NODE_OWNER_QUERY, "variables": {"id": clean_id}},
             require_auth=True,
         )
-        if st != 200 or not isinstance(resp, dict):
+        if st != 200 or not isinstance(resp, dict) or resp.get("errors"):
             raise GitHubBrokerError(
                 GITHUB_OPERATION_FORBIDDEN,
                 f"Failed to verify GraphQL node ownership for {node_id!r} (status={st})",
@@ -730,7 +793,10 @@ class GitHubHostBroker:
                 f"GraphQL node {node_id!r} is not an Issue in {context_slug!r}",
                 status_code=403,
             )
-        return repo_meta
+        snapshot = dict(repo_meta)
+        if node_meta_cache is not None and clean_id:
+            node_meta_cache[clean_id] = dict(snapshot)
+        return snapshot
 
     def _assert_repo_meta_writable(self, repo_meta: Mapping[str, Any], node_id: str, actual_slug: str) -> None:
         if repo_meta.get("isArchived") is not False or repo_meta.get("isFork") is not False:
@@ -740,9 +806,17 @@ class GitHubHostBroker:
                 status_code=403,
             )
 
-    def _assert_graphql_node_in_repo(self, node_id: str, expected_slug: str) -> None:
+    def _assert_graphql_node_in_repo(
+        self,
+        node_id: str,
+        expected_slug: str,
+        *,
+        node_meta_cache: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         """Pre-query GraphQL issue node ownership to pin mutated nodes to expected_slug."""
-        repo_meta = self._fetch_graphql_issue_repo_meta(node_id, expected_slug)
+        repo_meta = self._fetch_graphql_issue_repo_meta(
+            node_id, expected_slug, node_meta_cache=node_meta_cache
+        )
         actual_slug = str(repo_meta.get("nameWithOwner") or "").strip().lower()
         if actual_slug != expected_slug.lower():
             raise GitHubBrokerError(
@@ -758,9 +832,12 @@ class GitHubHostBroker:
         *,
         expected_slug: str,
         peer_patterns: Sequence[str],
+        node_meta_cache: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         """Validate cross-repo peer blocker nodes against broker allowlist and immutable lease peer scope."""
-        repo_meta = self._fetch_graphql_issue_repo_meta(node_id, expected_slug)
+        repo_meta = self._fetch_graphql_issue_repo_meta(
+            node_id, expected_slug, node_meta_cache=node_meta_cache
+        )
         raw_name = repo_meta.get("nameWithOwner")
         if not isinstance(raw_name, str):
             raise GitHubBrokerError(
@@ -1051,7 +1128,9 @@ class GitHubHostBroker:
         backups: list[str] = []
         error_code: str | None = None
         receipt_path: Path | None = None
+        node_meta_cache: dict[str, dict[str, Any]] = {}
         try:
+            self._prefetch_graphql_issue_repo_meta(operations, node_meta_cache)
             for idx, op in enumerate(operations):
                 op_type = str(op["op"]).strip()
                 if op_type == "create_issue":
@@ -1102,9 +1181,14 @@ class GitHubHostBroker:
                                 node_val,
                                 expected_slug=slug,
                                 peer_patterns=peer_patterns,
+                                node_meta_cache=node_meta_cache,
                             )
                         else:
-                            self._assert_graphql_node_in_repo(node_val, slug)
+                            self._assert_graphql_node_in_repo(
+                                node_val,
+                                slug,
+                                node_meta_cache=node_meta_cache,
+                            )
                     st, resp = self._request_json(
                         "POST",
                         "/graphql",
